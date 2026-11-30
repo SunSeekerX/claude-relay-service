@@ -12,6 +12,7 @@ import { httpRequestStats } from './http_request_stats.js'
 import { env } from '../../config/env.js'
 import { consoleLogFormat } from '../../config/logging.js'
 import { createStartupProgress, formatConsoleEntry } from './console_output.js'
+import { maskToken } from './token_mask.js'
 
 // 安全的 JSON 序列化函数，处理循环引用和特殊字符
 const safeStringify = (obj, maxDepth = Infinity) => {
@@ -121,8 +122,8 @@ const safeStringify = (obj, maxDepth = Infinity) => {
 
 // 去掉 emoji / 杂项符号（日志纯文本，避免终端乱码与噪音）
 const stripEmoji = (value) => {
-  if (value === null) {
-    return value
+  if (value === null || value === undefined) {
+    return ''
   }
   const text = String(value)
   return (
@@ -440,15 +441,41 @@ const securityLogger = winston.createLogger({
   silent: false,
 })
 
-// 创建专门的认证详细日志记录器（记录完整的认证响应）
+const AUTH_SENSITIVE_KEY_RE = /pass(word)?|secret|token|authorization|api[_-]?key|cookie|credential|session[_-]?key/i
+
+const isDevelopmentEnv = () => env.NODE_ENV === 'development' || env.NODE_ENV === 'dev' || env.APP_ENV === 'development'
+
+const sanitizeAuthDetailData = (value, seen = new WeakSet()) => {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value
+  }
+  if (seen.has(value)) {
+    return '[Circular]'
+  }
+  seen.add(value)
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeAuthDetailData(item, seen))
+  }
+  const out = {}
+  for (const [key, child] of Object.entries(value)) {
+    if (AUTH_SENSITIVE_KEY_RE.test(key) && typeof child === 'string') {
+      out[key] = maskToken(child, 30)
+    } else {
+      out[key] = sanitizeAuthDetailData(child, seen)
+    }
+  }
+  return out
+}
+
+// 创建专门的认证详细日志记录器（开发环境保留完整响应便于排障，非开发环境脱敏敏感字段）
 const authDetailLogger = winston.createLogger({
   level: 'info',
   format: winston.format.combine(
     winston.format.timestamp({ format: () => formatDateWithTimezone(new Date(), false) }),
     winston.format.printf(({ level, message, timestamp, data }) => {
-      // 使用更深的深度和格式化的JSON输出
-      const jsonData = data ? JSON.stringify(data, null, 2) : '{}'
-      return `[${timestamp}] ${level.toUpperCase()}: ${message}\n${jsonData}\n${'='.repeat(80)}`
+      const safeData = data && !isDevelopmentEnv() ? sanitizeAuthDetailData(data) : data
+      const jsonData = safeData ? JSON.stringify(safeData, null, 2) : '{}'
+      return `[${timestamp}] ${level.toUpperCase()}: ${stripEmoji(message)}\n${jsonData}\n${'='.repeat(80)}`
     }),
   ),
   transports: [createRotateTransport('claude-relay-auth-detail-%DATE%.log', 'info')],
@@ -535,7 +562,7 @@ logger.api = (message, metadata = {}) => {
 logger.security = (message, metadata = {}) => {
   const securityData = {
     type: 'security',
-    timestamp: new Date().toISOString(),
+    eventTime: new Date().toISOString(),
     pid: process.pid,
     hostname: os.hostname(),
     ...metadata,
@@ -564,7 +591,7 @@ logger.performance = (message, metadata = {}) => {
 logger.audit = (message, metadata = {}) => {
   logger.info(message, {
     type: 'audit',
-    timestamp: new Date().toISOString(),
+    eventTime: new Date().toISOString(),
     pid: process.pid,
     ...metadata,
   })

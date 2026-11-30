@@ -30,8 +30,8 @@
 
         <div class="flex min-h-0 flex-1 flex-col overflow-hidden p-3 sm:p-4">
           <ApiKeyUsageRecordsPanel
-            class="min-h-0 flex-1"
             :api-key-name="apiKeyName"
+            class="min-h-0 flex-1"
             :fetch-api="fetchApi"
             :key-id="keyId"
             :show-account-column="showAccountColumn"
@@ -46,10 +46,12 @@
 </template>
 
 <script setup>
+import { onBeforeUnmount, watch } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import ApiKeyUsageRecordsPanel from '@/components/api_keys/api_key_usage_records_panel.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 
-defineProps({
+const props = defineProps({
   show: {
     type: Boolean,
     default: false
@@ -68,7 +70,7 @@ defineProps({
   },
   title: {
     type: String,
-    default: 'API Key 请求详情时间线'
+    default: 'API Key 请求日志'
   },
   showAccountColumn: {
     type: Boolean,
@@ -81,4 +83,26 @@ defineProps({
 })
 
 const emit = defineEmits(['close'])
+
+let unregisterEscape = null
+const clearEscape = () => {
+  unregisterEscape?.()
+  unregisterEscape = null
+}
+
+watch(
+  () => props.show,
+  (visible) => {
+    clearEscape()
+    if (visible) {
+      unregisterEscape = registerModalEscape(() => {
+        emit('close')
+        return true
+      })
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(clearEscape)
 </script>

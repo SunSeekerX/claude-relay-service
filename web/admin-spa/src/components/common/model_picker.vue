@@ -52,8 +52,8 @@
                 'is-highlighted': index === highlightIndex
               }"
               type="button"
-              @mouseenter="highlightIndex = index"
               @mousedown.prevent="select(item.value)"
+              @mouseenter="highlightIndex = index"
             >
               <span class="model-picker__option-body">
                 <span class="model-picker__option-main">
@@ -69,8 +69,8 @@
               </span>
               <span
                 v-if="item.value === text"
-                class="model-picker__check"
                 aria-hidden="true"
+                class="model-picker__check"
               >
                 <i class="i-lucide-check" />
               </span>
@@ -109,6 +109,26 @@ const inputRef = ref(null)
 const panelRef = ref(null)
 const panelStyle = ref({})
 const highlightIndex = ref(0)
+let blurTimer = null
+let selectTimer = null
+
+const clearPendingTimers = () => {
+  if (blurTimer) {
+    window.clearTimeout(blurTimer)
+    blurTimer = null
+  }
+  if (selectTimer) {
+    window.clearTimeout(selectTimer)
+    selectTimer = null
+  }
+}
+
+const scrollHighlightedIntoView = () => {
+  nextTick(() => {
+    const options = panelRef.value?.querySelectorAll('.model-picker__option')
+    options?.[highlightIndex.value]?.scrollIntoView({ block: 'nearest' })
+  })
+}
 
 watch(
   () => props.modelValue,
@@ -177,6 +197,7 @@ const updatePanelPosition = () => {
 
 const openPanel = async () => {
   if (props.disabled) return
+  clearPendingTimers()
   open.value = true
   highlightIndex.value = 0
   await nextTick()
@@ -185,6 +206,7 @@ const openPanel = async () => {
 }
 
 const closePanel = () => {
+  clearPendingTimers()
   open.value = false
   highlightIndex.value = 0
 }
@@ -194,6 +216,7 @@ const onFocus = () => {
 }
 
 const onInput = (event) => {
+  clearPendingTimers()
   text.value = event.target.value
   emit('update:modelValue', event.target.value)
   open.value = true
@@ -202,17 +225,21 @@ const onInput = (event) => {
 }
 
 const onBlur = () => {
+  clearPendingTimers()
   // 延迟关闭：候选项 mousedown + leave 动画
-  window.setTimeout(() => {
+  blurTimer = window.setTimeout(() => {
+    blurTimer = null
     closePanel()
   }, 180)
 }
 
 const select = (value) => {
+  clearPendingTimers()
   text.value = value
   emit('update:modelValue', value)
   // 稍留选中勾动画再收起
-  window.setTimeout(() => {
+  selectTimer = window.setTimeout(() => {
+    selectTimer = null
     closePanel()
   }, 160)
 }
@@ -229,6 +256,7 @@ const toggle = () => {
 
 const onKeydown = (event) => {
   if (!open.value && (event.key === 'ArrowDown' || event.key === 'Enter')) {
+    event.preventDefault()
     openPanel()
     return
   }
@@ -237,17 +265,20 @@ const onKeydown = (event) => {
     event.preventDefault()
     if (!visible.value.length) return
     highlightIndex.value = (highlightIndex.value + 1) % visible.value.length
+    scrollHighlightedIntoView()
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     if (!visible.value.length) return
     highlightIndex.value =
       (highlightIndex.value - 1 + visible.value.length) % visible.value.length
+    scrollHighlightedIntoView()
   } else if (event.key === 'Enter') {
     event.preventDefault()
     const item = visible.value[highlightIndex.value]
     if (item) select(item.value)
   } else if (event.key === 'Escape') {
     event.preventDefault()
+    event.stopPropagation()
     closePanel()
   }
 }
@@ -266,6 +297,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearPendingTimers()
   window.removeEventListener('scroll', onScroll, true)
   window.removeEventListener('resize', onResize)
 })
@@ -390,7 +422,7 @@ onBeforeUnmount(() => {
 .model-picker__option-label {
   overflow: hidden;
   color: rgb(31 41 55);
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -407,7 +439,7 @@ onBeforeUnmount(() => {
   background: rgb(243 244 246);
   padding: 0.05rem 0.35rem;
   color: rgb(107 114 128);
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   line-height: 1.25;
 }
 
@@ -421,7 +453,7 @@ onBeforeUnmount(() => {
   border-radius: 9999px;
   background: color-mix(in srgb, var(--primary-color, #3b82f6) 16%, transparent);
   color: var(--primary-color, #3b82f6);
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   animation: model-picker-check-pop 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
@@ -429,7 +461,7 @@ onBeforeUnmount(() => {
   max-width: 100%;
   overflow: hidden;
   color: rgb(107 114 128);
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -438,7 +470,7 @@ onBeforeUnmount(() => {
 .model-picker__more {
   padding: 0.65rem 0.75rem;
   color: rgb(156 163 175);
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
 }
 
 .model-picker__more {

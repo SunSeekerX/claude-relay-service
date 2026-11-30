@@ -35,17 +35,57 @@ export const auditGeminiCacheFile = async (inputPath) => {
   return report
 }
 
+const HELP_TEXT = `Gemini 缓存用量对账脚本（只读输入 JSONL，输出 JSON 报告）
+
+用法:
+  node scripts/audit-gemini-cache-usage.js --input=<sanitized.jsonl> --output=<report.json> [--json]
+
+选项:
+  --input <path>   脱敏后的 JSONL 输入文件路径（必填）
+  --output <path>  对账报告输出路径，目标文件不得已存在（必填）
+  --json           标准输出仅打印摘要 JSON，方便脚本解析
+  -h, --help       显示帮助信息
+`
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { values } = parseArgs({
-    options: { input: { type: 'string' }, output: { type: 'string' } },
-  })
-  if (!values.input || !values.output) {
-    throw new Error('Usage: node scripts/audit-gemini-cache-usage.js --input=<sanitized.jsonl> --output=<report.json>')
+  const startedAt = Date.now()
+  try {
+    const { values } = parseArgs({
+      options: {
+        input: { type: 'string' },
+        output: { type: 'string' },
+        json: { type: 'boolean', default: false },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    })
+    if (values.help) {
+      process.stdout.write(HELP_TEXT)
+    } else if (!values.input || !values.output) {
+      console.error(
+        '[参数错误] 缺少必填参数 --input 或 --output。\n用法: node scripts/audit-gemini-cache-usage.js --input=<sanitized.jsonl> --output=<report.json>',
+      )
+      process.exitCode = 2
+    } else {
+      const report = await auditGeminiCacheFile(values.input)
+      await writeFile(values.output, `${JSON.stringify(report, null, 2)}\n`, {
+        flag: 'wx',
+        mode: 0o600,
+      })
+      if (values.json) {
+        console.log(JSON.stringify(report.summary))
+      } else {
+        const s = report.summary
+        console.log('Gemini 缓存用量对账完成')
+        console.log(`  输入文件: ${values.input}`)
+        console.log(`  报告产物: ${values.output}`)
+        console.log(
+          `  总记录数: ${s.records} | 匹配: ${s.matched} | 缺原始用量: ${s.missingRawUsage} | Token 差异: ${s.tokenDifferences}`,
+        )
+        console.log(`  耗时: ${Date.now() - startedAt} ms`)
+      }
+    }
+  } catch (error) {
+    console.error(`[对账失败] ${error?.message || error}`)
+    process.exitCode = 1
   }
-  const report = await auditGeminiCacheFile(values.input)
-  await writeFile(values.output, `${JSON.stringify(report, null, 2)}\n`, {
-    flag: 'wx',
-    mode: 0o600,
-  })
-  console.log(JSON.stringify(report.summary))
 }

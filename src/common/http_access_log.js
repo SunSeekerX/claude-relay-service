@@ -154,12 +154,23 @@ const summarizeModelsList = (models) => {
   }
 }
 
+const MESSAGE_TYPE_RE =
+  /^(message|text|input_|output_|tool_use|tool_result|function_call|function_call_output|reasoning|item_reference)/
+
 const looksLikeMessageArray = (arr) =>
   Array.isArray(arr) &&
   arr.length > 0 &&
   arr.every(
-    (item) => item && typeof item === 'object' && (item.role !== null || item.content !== null || item.type !== null),
+    (item) =>
+      item &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      (typeof item.role === 'string' ||
+        item.content !== undefined ||
+        (typeof item.type === 'string' && MESSAGE_TYPE_RE.test(item.type))),
   )
+
+const isPresent = (value) => value !== null && value !== undefined
 
 const looksLikeModelArray = (arr) =>
   Array.isArray(arr) &&
@@ -168,8 +179,12 @@ const looksLikeModelArray = (arr) =>
     (item) =>
       item &&
       typeof item === 'object' &&
-      (item.id !== null || item.name !== null) &&
-      (item.provider !== null || item.mode !== null || item.inputCostPerToken !== null),
+      !Array.isArray(item) &&
+      (isPresent(item.id) || isPresent(item.name)) &&
+      (isPresent(item.provider) ||
+        isPresent(item.litellm_provider) ||
+        isPresent(item.mode) ||
+        isPresent(item.inputCostPerToken)),
   )
 
 /**
@@ -365,22 +380,40 @@ export const buildAccessLogPayload = ({
       consoleMeta.res = summarizeForLog(responseBody, 'console')
     }
   } else if (responseBody && typeof responseBody === 'object') {
-    // 安静 GET：只留一行摘要
+    // 安静 GET：只留一行摘要（兼容管理信封 { code, msg, data } 与旧 { success, data }）
     const summary = summarizeForLog(responseBody, 'console')
+    const hasEnvelopeCode = typeof responseBody.code === 'number'
+    const hasSuccess = typeof responseBody.success === 'boolean'
     if (summary && typeof summary === 'object') {
       if (summary.data?.models?._summary === 'models') {
         consoleMeta.res = {
-          success: responseBody.success,
+          ...(hasEnvelopeCode ? { code: responseBody.code } : {}),
+          ...(hasSuccess ? { success: responseBody.success } : {}),
           models: summary.data.models.count ?? summary.data.models.length,
         }
       } else if (summary.models?._summary === 'models') {
         consoleMeta.res = { models: summary.models.count }
       } else if (Array.isArray(responseBody?.data?.models)) {
         consoleMeta.res = {
-          success: responseBody.success,
+          ...(hasEnvelopeCode ? { code: responseBody.code } : {}),
+          ...(hasSuccess ? { success: responseBody.success } : {}),
           models: responseBody.data.models.length,
         }
-      } else if (responseBody.success !== null) {
+      } else if (hasEnvelopeCode) {
+        const { data } = responseBody
+        const count = Array.isArray(data)
+          ? data.length
+          : data && typeof data === 'object'
+            ? (['items', 'records', 'rows', 'list', 'accounts', 'keys', 'users', 'orders']
+                .map((key) => (Array.isArray(data[key]) ? data[key].length : null))
+                .find((len) => len !== null) ?? undefined)
+            : undefined
+        consoleMeta.res = {
+          code: responseBody.code,
+          ...(count !== undefined ? { count } : {}),
+          ...(responseBody.msg && responseBody.msg !== 'Ok' ? { msg: responseBody.msg } : {}),
+        }
+      } else if (hasSuccess) {
         consoleMeta.res = { success: responseBody.success }
       }
     }

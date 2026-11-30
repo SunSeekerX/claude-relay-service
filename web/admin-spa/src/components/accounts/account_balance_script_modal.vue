@@ -8,12 +8,30 @@
       <div
         class="modal-content flex h-[min(92dvh,900px)] w-full max-w-[720px] flex-col overflow-hidden rounded-2xl bg-white shadow-xl dark:bg-gray-900"
       >
-        <div class="shrink-0 border-b border-gray-200 px-5 py-4 dark:border-gray-700">
-          <h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 border-b border-gray-200 px-5 py-4 dark:border-gray-700"
+        >
+          <h3 class="truncate text-lg font-bold text-gray-900 dark:text-gray-100">
             配置余额脚本 - {{ account?.name || '' }}
           </h3>
+          <button
+            aria-label="关闭"
+            class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 disabled:opacity-50 dark:hover:bg-gray-800 dark:hover:text-gray-200"
+            :disabled="saving"
+            type="button"
+            @click="emitClose"
+          >
+            <i class="i-lucide-x text-lg" />
+          </button>
         </div>
-    <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div
+          v-if="loadingConfig"
+          class="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-5 py-8 text-sm text-gray-500 dark:text-gray-400"
+        >
+          <i class="i-lucide-loader-circle animate-spin text-2xl text-indigo-500" />
+          <span>正在加载余额脚本配置...</span>
+        </div>
+        <div v-else class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
       <div class="grid gap-3 md:grid-cols-2">
         <div class="space-y-2">
           <label class="text-sm font-medium text-gray-700 dark:text-gray-200">API Key</label>
@@ -71,7 +89,7 @@
         </div>
         <textarea
           v-model="form.scriptBody"
-          class="min-h-[260px] w-full rounded-xl bg-gray-900 font-mono text-sm text-gray-100 shadow-inner focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          class="min-h-[260px] w-full rounded-xl bg-gray-900 p-3 font-mono text-sm text-gray-100 shadow-inner focus:outline-none focus:ring-2 focus:ring-indigo-500"
           spellcheck="false"
         ></textarea>
         <div class="mt-1 text-sm text-gray-500 dark:text-gray-400">
@@ -90,7 +108,7 @@
                 : 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-200'
             ]"
           >
-            {{ testResult.mapped?.status || 'unknown' }}
+            {{ formatTestStatus(testResult.mapped?.status) }}
           </span>
         </div>
         <div class="mt-2 text-sm text-gray-600 dark:text-gray-300">
@@ -117,9 +135,10 @@
     </div>
 
     <div class="flex shrink-0 items-center gap-2 border-t border-gray-200 px-5 py-3 dark:border-gray-700">
-        <button class="inline-flex h-10 items-center justify-center rounded-lg border border-gray-200 px-4 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800" :disabled="testing" type="button" @click="testScript"><i v-if="testing" class="i-lucide-loader-circle animate-spin mr-1" />测试脚本</button>
+        <button class="inline-flex h-10 items-center justify-center rounded-lg border border-gray-200 px-4 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800" :disabled="loadingConfig || testing || saving" type="button" @click="testScript"><i v-if="testing" class="i-lucide-loader-circle animate-spin mr-1" />测试脚本</button>
         <DialogSaveActions
           class="ml-auto"
+          :disabled="loadingConfig"
           :loading="saving"
           @cancel="emitClose"
           @save="saveConfig"
@@ -132,7 +151,7 @@
 
 <script setup>
 import ModalTransition from '@/components/common/modal_transition.vue'
-import { reactive, ref, watch } from 'vue'
+import { onUnmounted, reactive, ref, watch } from 'vue'
 
 import {
   getAccountBalanceScriptApi,
@@ -140,6 +159,7 @@ import {
   testAccountBalanceScriptApi
 } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { showToast } from '@/libs/tools'
 
 const props = defineProps({
@@ -149,9 +169,11 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'saved'])
 
+const loadingConfig = ref(false)
 const saving = ref(false)
 const testing = ref(false)
 const testResult = ref(null)
+let loadSeq = 0
 
 const presetScript = `({
   request: {
@@ -216,9 +238,18 @@ const resetForm = () => {
 
 const loadConfig = async () => {
   if (!props.account?.id || !props.account?.platform) return
-  const res = await getAccountBalanceScriptApi(props.account.id, props.account.platform)
-  if (isOk(res) && res.data) {
-    Object.assign(form, res.data)
+  const seq = ++loadSeq
+  loadingConfig.value = true
+  try {
+    const res = await getAccountBalanceScriptApi(props.account.id, props.account.platform)
+    if (seq !== loadSeq) return
+    if (isOk(res) && res.data) {
+      Object.assign(form, res.data)
+    } else if (!isOk(res)) {
+      showToast(msgOf(res, '加载余额脚本配置失败'), 'error')
+    }
+  } finally {
+    if (seq === loadSeq) loadingConfig.value = false
   }
 }
 
@@ -262,6 +293,16 @@ const displayAmount = (val) => {
   return Number(val).toFixed(2)
 }
 
+const TEST_STATUS_LABELS = {
+  success: '成功',
+  failed: '失败',
+  error: '错误',
+  invalid: '无效',
+  timeout: '超时',
+  unknown: '未知'
+}
+const formatTestStatus = (status) => TEST_STATUS_LABELS[status] || status || '未知'
+
 const formatJson = (data) => {
   try {
     return JSON.stringify(data, null, 2)
@@ -270,15 +311,28 @@ const formatJson = (data) => {
   }
 }
 
+let releaseEsc = null
 watch(
   () => props.show,
   (val) => {
     if (val) {
+      if (!releaseEsc) releaseEsc = registerModalEscape(emitClose)
       resetForm()
       loadConfig()
+    } else if (releaseEsc) {
+      releaseEsc()
+      releaseEsc = null
     }
-  }
+  },
+  { immediate: true }
 )
+
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
 </script>
 
 <style scoped>

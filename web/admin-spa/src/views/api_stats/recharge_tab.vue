@@ -52,7 +52,7 @@ const { loadStatsWithApiId } = apiStatsStore
   justify-items: center;
   gap: 12px;
   padding: 24px 8px;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   text-align: center;
   color: var(--text-secondary);
 }
@@ -84,7 +84,7 @@ const { loadStatsWithApiId } = apiStatsStore
   z-index: 1;
 }
 
-:global(.dark) .glass-strong {
+.dark .glass-strong {
   box-shadow:
     0 25px 50px -12px rgba(0, 0, 0, 0.7),
     0 0 0 1px rgba(55, 65, 81, 0.3),

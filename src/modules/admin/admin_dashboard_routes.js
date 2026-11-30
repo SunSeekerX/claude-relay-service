@@ -459,12 +459,12 @@ router.get(
       const end = new Date(endDate)
 
       if (start > end) {
-        throw badRequest('Start date must be before or equal to end date')
+        throw badRequest('开始日期不能晚于结束日期')
       }
 
       const daysDiff = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1
       if (daysDiff > 365) {
-        throw badRequest('Date range cannot exceed 365 days')
+        throw badRequest('日期范围不能超过 365 天')
       }
 
       const currentDate = new Date(start)
@@ -609,7 +609,7 @@ router.get(
     // 按总费用排序
     modelStats.sort((a, b) => b.costs.total - a.costs.total)
 
-    logger.info(`Returning ${modelStats.length} global model stats for period ${period}:`, modelStats)
+    logger.debug(`Returning ${modelStats.length} global model stats for period ${period}`)
 
     return modelStats
   }),

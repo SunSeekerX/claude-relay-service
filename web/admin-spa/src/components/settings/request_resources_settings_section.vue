@@ -1,92 +1,171 @@
 <template>
-  <section class="max-w-3xl rounded-xl border p-4" style="border-color: var(--divider-color)">
-    <h3 class="mb-2 text-base font-semibold t-text">实例资源保护</h3>
-    <p class="mb-4 text-sm t-text-secondary">
-      两项默认均不限制。填写正整数启用对应上限，保存后动态生效；已有请求继续完成。
-    </p>
-    <p v-if="loading" class="mb-3 text-sm t-text-secondary" role="status">正在加载配置...</p>
-    <p v-if="loadError" class="mb-3 text-sm text-red-600 dark:text-red-400" role="alert">
-      {{ loadError }}
-    </p>
-    <form @submit.prevent="save">
-      <fieldset
-        class="grid grid-cols-1 gap-4 border-0 p-0 sm:grid-cols-2"
-        :disabled="!ready || loading || saving"
-      >
-        <label class="block text-sm t-text">
-          <span class="mb-1 block font-medium">最大在途请求数</span>
-          <input
-            v-model.number="form.maxRequests"
-            aria-describedby="request-count-help"
-            class="form-input block w-full"
-            min="0"
-            required
-            step="1"
-            type="number"
-          />
-          <span id="request-count-help" class="mt-1 block t-text-secondary"
-            >0 表示不限制；单位：个。</span
-          >
-        </label>
-        <label class="block text-sm t-text">
-          <span class="mb-1 block font-medium">在途请求体总预算（MiB）</span>
-          <input
-            v-model.number="form.maxInflightBodyMiB"
-            aria-describedby="request-body-help"
-            class="form-input block w-full"
-            min="0"
-            required
-            step="1"
-            type="number"
-          />
-          <span id="request-body-help" class="mt-1 block t-text-secondary"
-            >0 表示不限制；按解压后的正文大小计算。</span
-          >
-        </label>
-      </fieldset>
-      <p class="mt-3 text-sm t-text-secondary">
-        上限分别作用于每个服务进程，与 Key、账户并发限制同时生效。容量不足时返回
-        503，客户端可稍后重试。
-      </p>
-      <div class="mt-4 flex flex-wrap items-center gap-1">
+  <section class="rr-panel max-w-4xl space-y-4 text-sm">
+    <!-- 顶栏：说明 + 未保存 + 刷新/保存 -->
+    <div class="rr-topbar">
+      <div class="rr-topbar__left">
+        <span class="t-text-secondary">
+          单进程独立生效，0 表示不限制；超限时返回 503，在途请求不受影响。
+        </span>
+        <span v-if="dirty" class="rr-dirty-badge">未保存</span>
+      </div>
+      <div class="rr-topbar__right">
         <button
-          class="btn btn-primary h-9 px-3 text-sm"
-          :disabled="!ready || loading || saving || !dirty"
-          type="submit"
-        >
-          <i
-            class="mr-1.5"
-            :class="saving ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-save'"
-          />
-          {{ saving ? '保存中...' : '保存设置' }}
-        </button>
-        <button
-          class="btn btn-secondary h-9 px-3 text-sm"
+          class="btn btn-secondary h-8 px-3 text-sm"
           :disabled="loading || saving || dirty"
           type="button"
           @click="load"
         >
-          <i class="i-lucide-refresh-cw mr-1.5" />
-          重新加载
+          <i :class="loading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'" />
+          刷新
         </button>
-        <span v-if="dirty" class="ml-2 text-sm t-text-secondary">有未保存的修改</span>
+        <button
+          class="btn btn-primary h-8 px-3 text-sm"
+          :disabled="!ready || loading || saving || !dirty"
+          type="button"
+          @click="save"
+        >
+          <i :class="saving ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-save'" />
+          {{ saving ? '保存中...' : '保存设置' }}
+        </button>
       </div>
-    </form>
-    <div
-      v-if="ready"
-      class="mt-4 border-t pt-3 text-sm t-text-secondary"
-      style="border-color: var(--divider-color)"
-    >
-      <div class="flex flex-wrap gap-x-4 gap-y-1">
-        <span>当前请求：{{ runtime.activeRequests }} 个</span>
-        <span>当前正文预留：{{ bodyMiB }} MiB</span>
-      </div>
-      <p class="mt-1">运行用量在重新加载时刷新；请求体预算不等同于服务总内存。</p>
-      <p v-if="saved.updatedAt" class="mt-1">
-        最后更新：{{ settingsStore.formatDateTime(saved.updatedAt)
-        }}<span v-if="saved.updatedBy"> · {{ saved.updatedBy }}</span>
-      </p>
     </div>
+
+    <div
+      v-if="loadError"
+      class="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300"
+      role="alert"
+    >
+      <span>{{ loadError }}</span>
+      <button class="btn btn-secondary h-7 px-2.5 text-sm" type="button" @click="load">重试</button>
+    </div>
+
+    <div v-if="loading && !ready" class="py-12 text-center" role="status">
+      <div class="loading-spinner mx-auto mb-3"></div>
+      <p class="t-text-secondary">正在加载配置...</p>
+    </div>
+
+    <template v-else-if="ready">
+      <!-- 运行态实时指标 -->
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div class="rr-metric-card">
+          <div class="rr-metric-head">
+            <span class="rr-metric-label">
+              <i class="i-lucide-activity text-blue-500" />
+              当前在途请求
+            </span>
+            <span class="rr-metric-cap">
+              {{ saved.maxRequests > 0 ? `上限 ${saved.maxRequests} 个` : '不限制' }}
+            </span>
+          </div>
+          <div class="rr-metric-value">
+            <strong>{{ runtime.activeRequests }}</strong>
+            <span>个</span>
+          </div>
+          <div v-if="saved.maxRequests > 0" class="rr-bar">
+            <div class="rr-bar__fill" :style="{ width: `${requestUsagePercent}%` }" />
+          </div>
+        </div>
+
+        <div class="rr-metric-card">
+          <div class="rr-metric-head">
+            <span class="rr-metric-label">
+              <i class="i-lucide-hard-drive text-indigo-500" />
+              当前正文预留
+            </span>
+            <span class="rr-metric-cap">
+              {{ saved.maxInflightBodyMiB > 0 ? `上限 ${saved.maxInflightBodyMiB} MiB` : '不限制' }}
+            </span>
+          </div>
+          <div class="rr-metric-value">
+            <strong>{{ bodyMiB }}</strong>
+            <span>MiB</span>
+          </div>
+          <div v-if="saved.maxInflightBodyMiB > 0" class="rr-bar">
+            <div class="rr-bar__fill" :style="{ width: `${bodyUsagePercent}%` }" />
+          </div>
+        </div>
+      </div>
+
+      <!-- 阈值配置卡片 -->
+      <form class="rr-card" @submit.prevent="save">
+        <fieldset
+          class="grid grid-cols-1 gap-4 border-0 p-4 sm:grid-cols-2"
+          :disabled="!ready || loading || saving"
+        >
+          <div class="rr-field-box">
+            <label class="rr-field-title" for="rr-max-requests">最大在途请求数</label>
+            <p id="request-count-help" class="rr-field-desc">
+              填写正整数启用上限，0 表示不限制；与 Key 及账户并发限制同时生效。
+            </p>
+            <div class="rr-input-group">
+              <input
+                id="rr-max-requests"
+                v-model.number="form.maxRequests"
+                aria-describedby="request-count-help"
+                class="form-input rr-input"
+                min="0"
+                required
+                step="1"
+                type="number"
+              />
+              <span class="rr-unit">个</span>
+            </div>
+            <div class="rr-presets">
+              <button
+                v-for="val in [0, 100, 300, 500]"
+                :key="`req-${val}`"
+                class="rr-preset-pill"
+                :class="{ 'is-active': form.maxRequests === val }"
+                type="button"
+                @click="form.maxRequests = val"
+              >
+                {{ val === 0 ? '不限制' : `${val}` }}
+              </button>
+            </div>
+          </div>
+
+          <div class="rr-field-box">
+            <label class="rr-field-title" for="rr-max-body">在途请求体总预算</label>
+            <p id="request-body-help" class="rr-field-desc">
+              按解压后的请求正文大小累计，0 表示不限制；不等同于服务进程总内存。
+            </p>
+            <div class="rr-input-group">
+              <input
+                id="rr-max-body"
+                v-model.number="form.maxInflightBodyMiB"
+                aria-describedby="request-body-help"
+                class="form-input rr-input"
+                min="0"
+                required
+                step="1"
+                type="number"
+              />
+              <span class="rr-unit">MiB</span>
+            </div>
+            <div class="rr-presets">
+              <button
+                v-for="val in [0, 128, 256, 512]"
+                :key="`body-${val}`"
+                class="rr-preset-pill"
+                :class="{ 'is-active': form.maxInflightBodyMiB === val }"
+                type="button"
+                @click="form.maxInflightBodyMiB = val"
+              >
+                {{ val === 0 ? '不限制' : `${val} MiB` }}
+              </button>
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="rr-card__foot">
+          <span>运行用量在点击「刷新」或保存时同步。</span>
+          <span v-if="saved.updatedAt" class="tabular-nums">
+            最后更新：{{ settingsStore.formatDateTime(saved.updatedAt) }}
+            <span v-if="saved.updatedBy">· {{ saved.updatedBy }}</span>
+          </span>
+        </div>
+      </form>
+    </template>
   </section>
 </template>
 
@@ -106,16 +185,27 @@ const loadError = ref('')
 const form = reactive({ maxRequests: 0, maxInflightBodyMiB: 0 })
 const saved = ref({ maxRequests: 0, maxInflightBodyMiB: 0, updatedAt: null, updatedBy: null })
 const runtime = ref({ activeRequests: 0, activeBodyBytes: 0 })
+
 const dirty = computed(
   () =>
     form.maxRequests !== saved.value.maxRequests ||
     form.maxInflightBodyMiB !== saved.value.maxInflightBodyMiB
 )
+
+const activeBodyMiBNum = computed(() => runtime.value.activeBodyBytes / 1024 / 1024)
 const bodyMiB = computed(() =>
-  (runtime.value.activeBodyBytes / 1024 / 1024).toLocaleString(undefined, {
-    maximumFractionDigits: 1
-  })
+  activeBodyMiBNum.value.toLocaleString(undefined, { maximumFractionDigits: 1 })
 )
+
+const requestUsagePercent = computed(() => {
+  if (!saved.value.maxRequests) return 0
+  return Math.min(100, Math.round((runtime.value.activeRequests / saved.value.maxRequests) * 100))
+})
+
+const bodyUsagePercent = computed(() => {
+  if (!saved.value.maxInflightBodyMiB) return 0
+  return Math.min(100, Math.round((activeBodyMiBNum.value / saved.value.maxInflightBodyMiB) * 100))
+})
 
 const apply = (data) => {
   saved.value = data.config
@@ -169,3 +259,179 @@ const save = async () => {
 onMounted(load)
 onBeforeUnmount(() => controller.abort())
 </script>
+
+<style scoped>
+.rr-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--divider-color);
+}
+.rr-topbar__left,
+.rr-topbar__right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rr-dirty-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-size: 13px;
+  font-weight: 500;
+}
+html.dark .rr-dirty-badge {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+.rr-metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-color);
+}
+.rr-metric-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rr-metric-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.rr-metric-cap {
+  padding: 1px 8px;
+  border-radius: 9999px;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.rr-metric-value {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.rr-metric-value strong {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--text-primary);
+}
+.rr-metric-value span {
+  color: var(--text-secondary);
+}
+.rr-bar {
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+.rr-bar__fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--primary-color);
+  transition: width 0.2s ease;
+}
+.rr-card {
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-color);
+}
+.rr-field-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-muted);
+}
+.rr-field-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.rr-field-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.rr-input-group {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-color);
+  overflow: hidden;
+}
+.rr-input {
+  min-width: 0;
+  flex: 1;
+  height: 34px;
+  border: 0 !important;
+  box-shadow: none !important;
+  background: transparent;
+}
+.rr-unit {
+  padding: 0 12px;
+  border-left: 1px solid var(--divider-color);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.rr-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rr-preset-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-color);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+.rr-preset-pill:hover {
+  color: var(--text-primary);
+}
+.rr-preset-pill.is-active {
+  border-color: var(--primary-color);
+  background: color-mix(in srgb, var(--primary-color) 12%, var(--surface-color));
+  color: var(--primary-color);
+}
+.rr-card__foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--divider-color);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+</style>

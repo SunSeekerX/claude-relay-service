@@ -564,7 +564,7 @@
               @click="refreshAllData()"
             >
               <i :class="['i-lucide-refresh-cw text-sm', { 'animate-spin': isRefreshing }]" />
-              <span class="hidden sm:inline">{{ isRefreshing ? '刷新中' : '刷新' }}</span>
+              <span>{{ isRefreshing ? '刷新中' : '刷新' }}</span>
             </button>
           </div>
         </div>
@@ -626,7 +626,7 @@
                   class="hover:bg-gray-50 dark:hover:bg-gray-700"
                 >
                   <td class="px-2 py-2 text-sm text-gray-900 dark:text-gray-100 sm:px-4 sm:text-sm">
-                    <span class="block max-w-[100px] truncate sm:max-w-none" :title="stat.model">
+                    <span class="block break-all sm:break-normal" :title="stat.model">
                       {{ stat.model }}
                     </span>
                   </td>
@@ -757,6 +757,7 @@ import { useDashboardStore } from '@/stores/dashboard'
 import { useThemeStore } from '@/stores/theme'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
 import { formatNumber, showToast } from '@/libs/tools'
+import { formatLocalDateTime } from '@/libs/time'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { getBalanceSummaryApi } from '@/libs/http_apis'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
@@ -824,6 +825,8 @@ const getBalancePlatformLabel = (platform) => {
     'claude-console': 'Claude Console',
     gemini: 'Gemini',
     'gemini-api': 'Gemini API',
+    antigravity: 'Antigravity',
+    'gemini-antigravity': 'Antigravity',
     openai: 'OpenAI',
     'openai-responses': 'OpenAI Responses',
     azure_openai: 'Azure OpenAI',
@@ -874,9 +877,7 @@ const formatCurrencyUsd = (amount) => {
 
 const formatLastUpdate = (isoString) => {
   if (!isoString) return '未知'
-  const date = new Date(isoString)
-  if (Number.isNaN(date.getTime())) return '未知'
-  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  return formatLocalDateTime(isoString, 'HH:mm') || '未知'
 }
 
 const loadBalanceSummary = async () => {
@@ -1181,7 +1182,7 @@ function createUsageTrendChart() {
           display: true,
           title: {
             display: true,
-            text: trendGranularity === 'hour' ? '时间' : '日期',
+            text: trendGranularity.value === 'hour' ? '时间' : '日期',
             color: chartColors.value.text
           },
           ticks: {
@@ -1405,7 +1406,7 @@ function createApiKeysUsageTrendChart() {
           display: true,
           title: {
             display: true,
-            text: trendGranularity === 'hour' ? '时间' : '日期',
+            text: trendGranularity.value === 'hour' ? '时间' : '日期',
             color: chartColors.value.text
           },
           ticks: {

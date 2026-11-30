@@ -39,6 +39,7 @@ import { sanitizeOpenAICapacityShedForClient } from './relay_openai_capacity_she
 import { applyOpenAIServiceTierAlias } from './relay_openai_compact_v2.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
+import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
 import {
   extractUpstreamErrorCode,
   extractSafeMessage,
@@ -450,7 +451,15 @@ const relayOneHttpTurn = async ({
 
   let upstream
   try {
-    upstream = await axios.post(upstreamUrl, body, axiosConfig)
+    upstream = await sendResponsesWithToolRecovery({
+      body,
+      signal: contextAbortSignal,
+      timeoutMs: axiosConfig.timeout,
+      send: (outbound, timeout) => {
+        body = outbound
+        return axios.post(upstreamUrl, outbound, { ...axiosConfig, timeout })
+      },
+    })
   } catch (error) {
     console.error(error)
     proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, error)

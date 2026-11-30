@@ -21,7 +21,7 @@
               :src="authStore.oemSettings.siteIconData || authStore.oemSettings.siteIcon"
               @error="(e) => (e.target.style.display = 'none')"
             />
-            <i v-else class="i-lucide-cloud text-2xl text-gray-700" />
+            <i v-else class="i-lucide-cloud text-2xl text-gray-700 dark:text-gray-200" />
           </template>
           <div v-else class="h-9 w-9 animate-pulse rounded bg-gray-300/50" />
         </div>

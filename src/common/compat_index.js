@@ -21,5 +21,7 @@ export * from './compat_api_key_hash.js'
 // account model CSV: remove after all historical nonempty Redis ranges have been saved as JSON.
 // Console/CCR mapping-derived ranges: remove once every account has an explicit allowedModels field.
 export * from './compat_account_models.js'
-// tokenizer absolute paths: remove after every applied.json has been saved with relative blob paths.
+// tokenizer absolute paths: remove after all applied assets use relative blob paths.
 export * from './compat_tokenizer_path.js'
+// tokenizer state v1: tokenizer_assets.js/readTokenizerState imports legacy applied.json on the first v2 write.
+// Remove this upgrade read after every installed data directory and retained recovery backup uses manifest schema v2.

@@ -20,7 +20,7 @@ afterAll(closeTokenizerWorkers)
 describe('ported ctok reference vectors', () => {
   test('retains the llysc 1.3.0 reference costs across vocabulary families', () => {
     const fixture = JSON.parse(readFileSync(new URL('./fixtures/claude_ctok_1_3_0.json', import.meta.url), 'utf8'))
-    expect(ctokVersion).toBe('1.3.0')
+    expect(ctokVersion).toBe('1.4.0')
     for (const model of ['claude-opus-4-5', 'claude-opus-4-7']) {
       for (const row of fixture.marks) {
         if (row.content !== null) {
@@ -32,6 +32,115 @@ describe('ported ctok reference vectors', () => {
       expect(countContentCtok(row.text, row.version === '3.0' ? 'claude-opus-4-5' : 'claude-opus-4-7')).toBe(
         row.content,
       )
+    }
+  })
+
+  test('matches sanderland/ctok 1.4.0 stream regressions across v3, v4.7 and v4.8', () => {
+    const modelFor = { '3.0': 'claude-opus-4-5', 4.7: 'claude-opus-4-7', 4.8: 'claude-opus-4-8' }
+    const ns = 'ant' + 'ml:'
+    const rows = [
+      ['3.0', 'a  \u2153\ufe00 .', 10],
+      ['3.0', 'a \u2153\ufe00 .', 9],
+      ['3.0', 'a  \u2460\u0ed6 .', 8],
+      ['3.0', 'a \u0967\ufe00 .', 6],
+      ['4.7', 'a  \u2153\ufe00 .', 10],
+      ['4.7', 'a \u2153\ufe00 .', 9],
+      ['4.7', 'a  \u2460\u0ed6 .', 8],
+      ['4.7', 'a  \u00b2\ufe0f .', 7],
+      ['4.8', ' \u2153\ufe00 .', 9],
+      ['4.8', '\u2153\ufe00 .', 7],
+      ['4.8', ' \u2460\u0ed6 .', 7],
+      ['4.8', 'a  \u2153\ufe00 .', 10],
+      ['3.0', '\u0bf0\u0ed6 \u4e2d .', 10],
+      ['3.0', '\u2153\uff16 \u92fc .', 12],
+      ['4.7', '\u0bf0\u0ed6 \u4e2d .', 10],
+      ['4.7', '\u2153\uff16 \u92fc .', 12],
+      ['4.8', '\u0bf0\u0ed6 \u4e2d .', 9],
+      ['3.0', '\u302c \u499c .', 9],
+      ['3.0', 'a  \u302c .', 6],
+      ['4.7', '\u302c \u499c .', 9],
+      ['4.7', 'a  \u302c .', 6],
+      ['4.8', '\u302c \u499c .', 8],
+      ['4.8', ' \u302e .', 5],
+      ['4.8', 'a  \u302c .', 6],
+      ['3.0', 'A\u1e9e', 5],
+      ['3.0', '\u1ef2\u1e9e', 7],
+      ['3.0', '\u1e9ea', 4],
+      ['3.0', 'A\u1e9eA', 4],
+      ['4.7', 'A\u1e9e', 5],
+      ['4.7', '\u1ef2\u1e9e', 7],
+      ['4.7', '\u1e9ea', 4],
+      ['4.7', 'A\u1e9eA', 4],
+      ['4.8', 'A\u1e9e', 5],
+      ['4.8', 'Y\u1e9ea', 5],
+      ['3.0', `<${ns}invoke>`, 3],
+      ['4.7', `<${ns}invoke>`, 5],
+      ['4.8', `<${ns}invoke>`, 5],
+      ['3.0', `</${ns}invoke>`, 3],
+      ['4.7', `</${ns}invoke>`, 5],
+      ['4.8', `</${ns}invoke>`, 5],
+      ['3.0', `x <${ns} y`, 3],
+      ['4.7', `x <${ns} y`, 3],
+      ['4.8', `x <${ns} y`, 3],
+      ['3.0', `x </${ns} y`, 4],
+      ['4.7', `x </${ns} y`, 4],
+      ['4.8', `x </${ns} y`, 4],
+      ['3.0', `x <${ns}/`, 2],
+      ['4.7', `x <${ns}/`, 2],
+      ['4.8', `x <${ns}/`, 2],
+      ['3.0', `x <//${ns}y`, 3],
+      ['4.7', `x <//${ns}y`, 3],
+      ['4.8', `x <//${ns}y`, 3],
+      ['4.7', `x <${ns.toUpperCase()}y`, 3],
+      ['4.8', `x <${ns.toUpperCase()}y`, 3],
+      ['3.0', `x <${ns}>`, 6],
+      ['4.7', `x <${ns}>`, 6],
+      ['4.8', `x <${ns}>`, 6],
+      ['4.7', `x <${ns}`, 5],
+      ['4.8', `x <${ns}`, 5],
+      ['3.0', `x <///${ns}y`, 7],
+      ['4.7', `x <///${ns}y`, 7],
+      ['4.8', `x <///${ns}y`, 7],
+      ['3.0', 'x\n\nHuman: y', 5],
+      ['4.7', 'x\n\nHuman: y', 5],
+      ['4.8', 'x\n\nHuman: y', 6],
+      ['3.0', 'x\n\nASSISTANT: y', 5],
+      ['4.7', 'x\n\nASSISTANT: y', 5],
+      ['4.8', 'x\n\nASSISTANT: y', 11],
+      ['3.0', 'x\n\n\nassistant:y', 5],
+      ['4.7', 'x\n\n\nassistant:y', 5],
+      ['4.7', 'x\n\nHuman:: y', 6],
+      ['4.7', 'x\nHuman: y', 6],
+      ['4.7', 'x\n\nUser: y', 5],
+      ['3.0', 'x \ua7cc .', 8],
+      ['4.7', 'x \ua7cc .', 8],
+      ['4.8', 'x \ua7cc .', 8],
+      ['3.0', '1\ua7cc2', 9],
+      ['4.7', '1\ua7cc2', 9],
+      ['4.8', '1\ua7cc2', 8],
+      ['4.7', 'ab\ua7da', 5],
+      ['4.7', '\ua7dc\ua7db', 8],
+      ['3.0', "x \ua7cd's", 7],
+      ['4.7', "x \ua7cd's", 7],
+      ['4.8', "x \u1c8a's", 7],
+    ]
+    for (const [version, text, content] of rows) {
+      expect(countContentCtok(text, modelFor[version])).toBe(content)
+    }
+    for (const version of ['3.0', '4.7', '4.8']) {
+      for (const [text, rewritten] of [
+        ['<antml:antml:x', '<x'],
+        ['<antml:/antml:/', '</'],
+        ['</antml:/antml:/', '<//'],
+        ['<antml:antml:>', '<antml:>'],
+        ['<antml:antml:', '<antml:'],
+        ['<antml:\x1f', '<'],
+        ['<antml:\ue000', '<'],
+      ]) {
+        expect(countContentCtok(text, modelFor[version])).toBe(countContentCtok(rewritten, modelFor[version]))
+      }
+      expect(countContentCtok('\ufdd5', modelFor[version])).toBeGreaterThan(0)
+      expect(countContentCtok('\ufdd6', modelFor[version])).toBeGreaterThan(0)
     }
   })
 

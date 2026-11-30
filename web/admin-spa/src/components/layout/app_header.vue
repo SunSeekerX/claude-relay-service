@@ -65,8 +65,11 @@
         <!-- 用户菜单 -->
         <div class="user-menu-container relative">
           <button
+            :aria-expanded="userMenuOpen"
+            aria-haspopup="menu"
             aria-label="用户菜单"
             class="user-menu-button flex h-10 w-10 items-center justify-center gap-2 rounded-2xl text-sm font-semibold text-white shadow-lg transition-all duration-200 hover:scale-105 hover:shadow-xl active:scale-95 md:h-auto md:w-auto md:px-4 md:py-2.5"
+            type="button"
             @click="userMenuOpen = !userMenuOpen"
           >
             <i class="i-lucide-circle-user text-sm sm:text-base" />
@@ -224,33 +227,62 @@
         <label class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300"
           >新密码</label
         >
-        <input
-          v-model="changePasswordForm.newPassword"
-          class="form-input w-full"
-          placeholder="请输入新密码（至少 8 位）"
-          required
-          type="password"
-        />
+        <div class="relative">
+          <input
+            v-model="changePasswordForm.newPassword"
+            class="form-input form-input--with-icon w-full"
+            placeholder="请输入新密码（至少 8 位）"
+            required
+            :type="showNewPassword ? 'text' : 'password'"
+          />
+          <button
+            :aria-label="showNewPassword ? '隐藏新密码' : '显示新密码'"
+            class="password-toggle"
+            type="button"
+            @click="showNewPassword = !showNewPassword"
+          >
+            <i :class="showNewPassword ? 'i-lucide-eye-off' : 'i-lucide-eye'" />
+          </button>
+        </div>
       </div>
 
       <div>
         <label class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300"
           >确认新密码</label
         >
-        <input
-          v-model="changePasswordForm.confirmPassword"
-          class="form-input w-full"
-          placeholder="请再次输入新密码"
-          required
-          type="password"
-        />
+        <div class="relative">
+          <input
+            v-model="changePasswordForm.confirmPassword"
+            class="form-input form-input--with-icon w-full"
+            placeholder="请再次输入新密码"
+            required
+            :type="showConfirmPassword ? 'text' : 'password'"
+          />
+          <button
+            :aria-label="showConfirmPassword ? '隐藏确认密码' : '显示确认密码'"
+            class="password-toggle"
+            type="button"
+            @click="showConfirmPassword = !showConfirmPassword"
+          >
+            <i :class="showConfirmPassword ? 'i-lucide-eye-off' : 'i-lucide-eye'" />
+          </button>
+        </div>
       </div>
     </form>
 
     <template #footer>
+      <button
+        v-if="passwordSaved"
+        class="btn btn-primary ml-auto px-4 py-2 text-sm"
+        type="button"
+        @click="closeChangePasswordModal"
+      >
+        重新登录
+      </button>
       <DialogSaveActions
+        v-else
         class="w-full"
-        :form="passwordSaved ? undefined : 'change-password-form'"
+        form="change-password-form"
         :loading="changePasswordLoading"
         @cancel="closeChangePasswordModal"
         @save="changePassword"
@@ -315,6 +347,8 @@ const showChangePasswordModal = ref(false)
 const changePasswordLoading = ref(false)
 const passwordSaved = ref(false)
 const showCurrentPassword = ref(false)
+const showNewPassword = ref(false)
+const showConfirmPassword = ref(false)
 const changePasswordForm = reactive({
   currentPassword: '',
   newPassword: '',
@@ -417,6 +451,9 @@ const checkForUpdates = async () => {
 // 打开修改密码弹窗
 const openChangePasswordModal = () => {
   passwordSaved.value = false
+  showCurrentPassword.value = false
+  showNewPassword.value = false
+  showConfirmPassword.value = false
   changePasswordForm.currentPassword = ''
   changePasswordForm.newPassword = ''
   changePasswordForm.confirmPassword = ''
@@ -501,19 +538,34 @@ const handleClickOutside = (event) => {
   }
 }
 
+const handleMenuKeydown = (event) => {
+  if (event.key === 'Escape' && userMenuOpen.value) {
+    event.preventDefault()
+    userMenuOpen.value = false
+  }
+}
+
+let updateCheckTimer = null
+
 onMounted(() => {
   checkForUpdates()
 
   // 设置自动检查更新（每小时检查一次）
-  setInterval(() => {
+  updateCheckTimer = setInterval(() => {
     checkForUpdates()
-  }, 3600000) // 1小时
+  }, 3600000)
 
   document.addEventListener('click', handleClickOutside)
+  document.addEventListener('keydown', handleMenuKeydown)
 })
 
 onUnmounted(() => {
+  if (updateCheckTimer) {
+    clearInterval(updateCheckTimer)
+    updateCheckTimer = null
+  }
   document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('keydown', handleMenuKeydown)
 })
 </script>
 

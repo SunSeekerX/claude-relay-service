@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-10-23T03:35:33.480413+00:00",
+  "generatedAt": "2026-11-30T05:31:00.000000+00:00",
   "bundles": [
     {
       "id": "deepseek_v3",
@@ -613,7 +613,7 @@
       "family": "Gemini",
       "format": "huggingface",
       "repository": "google/gemma-4-E4B-it",
-      "revision": "ee0ef6023621cff504d758262d4e04895a5af4a2",
+      "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
       "models": [
         "gemini-3.5-flash",
         "gemini-3.1-flash-lite",
@@ -624,7 +624,7 @@
       "files": [
         {
           "name": "README.md",
-          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/ee0ef6023621cff504d758262d4e04895a5af4a2/README.md",
+          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/README.md",
           "path": "blobs/b21e4f69614ccd77baa2f3797d05311040dee07b989cb9f0d25111aa4b605b2c.md",
           "sha256": "b21e4f69614ccd77baa2f3797d05311040dee07b989cb9f0d25111aa4b605b2c",
           "gitBlobSha1": "0a4a3bf163f3a4248d7c46ca32b96dcabd1ab2f4",
@@ -632,7 +632,7 @@
         },
         {
           "name": "chat_template.jinja",
-          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/ee0ef6023621cff504d758262d4e04895a5af4a2/chat_template.jinja",
+          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/chat_template.jinja",
           "path": "blobs/0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5.jinja",
           "sha256": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5",
           "gitBlobSha1": "fbe3b59b625cd1b8850ea592d4203df6ec04684b",
@@ -640,7 +640,7 @@
         },
         {
           "name": "processor_config.json",
-          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/ee0ef6023621cff504d758262d4e04895a5af4a2/processor_config.json",
+          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/processor_config.json",
           "path": "blobs/32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c.json",
           "sha256": "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c",
           "gitBlobSha1": "5465974d23e1eca2c46c2809b26c997946ce0d90",
@@ -648,15 +648,15 @@
         },
         {
           "name": "tokenizer.json",
-          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/ee0ef6023621cff504d758262d4e04895a5af4a2/tokenizer.json",
-          "path": "blobs/cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f.json",
-          "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
-          "gitBlobSha1": "c7c5ee3d681ef0152087345da5165560cba9df1d",
-          "sizeBytes": 32169626
+          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/tokenizer.json",
+          "path": "blobs/91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc.json",
+          "sha256": "91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc",
+          "gitBlobSha1": "ba6ad815b64caa48b94801f0020c427574520d12",
+          "sizeBytes": 32156428
         },
         {
           "name": "tokenizer_config.json",
-          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/ee0ef6023621cff504d758262d4e04895a5af4a2/tokenizer_config.json",
+          "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/resolve/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c/tokenizer_config.json",
           "path": "blobs/9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633.json",
           "sha256": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633",
           "gitBlobSha1": "6068e357379d36f823c377e30efb101fa2c67fe4",
@@ -664,10 +664,10 @@
         }
       ],
       "errors": [],
-      "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/tree/ee0ef6023621cff504d758262d4e04895a5af4a2",
+      "sourceURL": "https://huggingface.co/google/gemma-4-E4B-it/tree/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
       "license": "apache-2.0",
       "status": "complete",
-      "downloadedAt": "2026-10-22T17:36:03.662144+00:00"
+      "downloadedAt": "2026-11-30T05:31:00.000000+00:00"
     },
     {
       "id": "grok2",
@@ -948,7 +948,7 @@
       "family": "Claude",
       "format": "ctok",
       "repository": "sanderland/ctok",
-      "revision": "8c43ffd3c7be467622a540f025516e49ef78d8b1",
+      "revision": "07b303129759284e2cc13369453b69aeb569a278",
       "models": [
         "claude-opus-4-6",
         "claude-opus-4-7",
@@ -957,19 +957,19 @@
         "claude-fable-5"
       ],
       "precision": "reconstructed",
-      "notes": "非官方逆向资源。下载不会替换已内嵌的算法和词表；算法升级仍须同步发布，不承诺新型号或完整请求准确性。",
+      "notes": "非官方逆向词表。下载校验后可应用到内置 ctok 1.4.0 算法；算法升级仍须同步发布，不承诺新型号或完整请求准确性。",
       "files": [
         {
           "name": "pieces_v3.json",
-          "sourceURL": "https://raw.githubusercontent.com/sanderland/ctok/8c43ffd3c7be467622a540f025516e49ef78d8b1/ctok/data/pieces_v3.json",
-          "path": "blobs/4c6db216062ef01e70ba033ff52ad3b97f886e79877235f2c7bbbd40d09ffb9b.json",
-          "sha256": "4c6db216062ef01e70ba033ff52ad3b97f886e79877235f2c7bbbd40d09ffb9b",
-          "gitBlobSha1": "dbef41b259d4dafc76f0146c56b5f73f7c78e3b5",
-          "sizeBytes": 3639018
+          "sourceURL": "https://raw.githubusercontent.com/sanderland/ctok/07b303129759284e2cc13369453b69aeb569a278/ctok/data/pieces_v3.json",
+          "path": "blobs/ecc7d2a2ebc5049c9a225a2972012fa78627c460c773a8a2266bbe764a7ad621.json",
+          "sha256": "ecc7d2a2ebc5049c9a225a2972012fa78627c460c773a8a2266bbe764a7ad621",
+          "gitBlobSha1": "c0ba7c6607d8f68f672a27022429d05822c0cedb",
+          "sizeBytes": 3640853
         },
         {
           "name": "pieces_v4_7.json",
-          "sourceURL": "https://raw.githubusercontent.com/sanderland/ctok/8c43ffd3c7be467622a540f025516e49ef78d8b1/ctok/data/pieces_v4_7.json",
+          "sourceURL": "https://raw.githubusercontent.com/sanderland/ctok/07b303129759284e2cc13369453b69aeb569a278/ctok/data/pieces_v4_7.json",
           "path": "blobs/a785fc240010c855f3d9a498fbd422ee389752dd151f1d5eef57ca8c85c19993.json",
           "sha256": "a785fc240010c855f3d9a498fbd422ee389752dd151f1d5eef57ca8c85c19993",
           "gitBlobSha1": "bb3e7b53e056e0c9a9afefda3dfc0be7a61f6264",
@@ -977,7 +977,7 @@
         },
         {
           "name": "LICENSE",
-          "sourceURL": "https://raw.githubusercontent.com/sanderland/ctok/8c43ffd3c7be467622a540f025516e49ef78d8b1/LICENSE",
+          "sourceURL": "https://raw.githubusercontent.com/sanderland/ctok/07b303129759284e2cc13369453b69aeb569a278/LICENSE",
           "path": "blobs/5607d5baf3f475f490487e7c9c3ddbf39a96f8c16c41ff0d563f483615b430f3.txt",
           "sha256": "5607d5baf3f475f490487e7c9c3ddbf39a96f8c16c41ff0d563f483615b430f3",
           "gitBlobSha1": "5be4017428954a009f91480fc1e2e902488c6ad8",
@@ -985,8 +985,8 @@
         }
       ],
       "errors": [],
-      "downloadedAt": "2026-10-22T18:07:57.276235+00:00",
-      "sourceURL": "https://github.com/sanderland/ctok/tree/8c43ffd3c7be467622a540f025516e49ef78d8b1",
+      "downloadedAt": "2026-11-30T05:31:00.000000+00:00",
+      "sourceURL": "https://github.com/sanderland/ctok/tree/07b303129759284e2cc13369453b69aeb569a278",
       "status": "complete"
     },
     {
@@ -1270,14 +1270,14 @@
       "id": "claude_ctok",
       "family": "Claude",
       "sourceURL": "https://github.com/sanderland/ctok",
-      "revision": "8c43ffd3c7be467622a540f025516e49ef78d8b1",
-      "version": "1.3.0",
+      "revision": "07b303129759284e2cc13369453b69aeb569a278",
+      "version": "1.4.0",
       "precision": "reconstructed",
       "files": [
         {
           "repositoryPath": "resources/tokenizers/embedded/pieces_v3.json",
-          "sha256": "446e56993a38f25c6c14da088914b47393e60bb1067a2f224fbf8d1c200ee888",
-          "sizeBytes": 3687887
+          "sha256": "ecc7d2a2ebc5049c9a225a2972012fa78627c460c773a8a2266bbe764a7ad621",
+          "sizeBytes": 3640853
         },
         {
           "repositoryPath": "resources/tokenizers/embedded/pieces_v4_7.json",

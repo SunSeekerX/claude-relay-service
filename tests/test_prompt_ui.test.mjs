@@ -93,7 +93,7 @@ const mount = async (file, props, deps) => {
     'Vue',
     'deps',
     imports(script.content).replace('export default', 'return')
-  )(Vue, { ...envelope, ...helpers, Stub: { render: () => null }, ...deps })
+  )(Vue, { ...envelope, ...helpers, registerModalEscape: () => () => {}, Stub: { render: () => null }, ...deps })
   component.render = () => Vue.h('div')
   const app = renderer.createApp({ render: () => Vue.h(component, props) })
   app.mount({})

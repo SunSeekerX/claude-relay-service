@@ -38,7 +38,7 @@ import TutorialView from '@/views/tutorial_view.vue'
   z-index: 1;
 }
 
-:global(.dark) .glass-strong {
+.dark .glass-strong {
   box-shadow:
     0 25px 50px -12px rgba(0, 0, 0, 0.7),
     0 0 0 1px rgba(55, 65, 81, 0.3),

@@ -9,23 +9,43 @@ import { pricingSource } from '../config/pricingSource.js'
  * 从价格镜像分支下载最新的模型价格和上下文窗口信息
  */
 
-// 颜色输出
-const colors = {
-  reset: '\x1b[0m',
-  bright: '\x1b[1m',
-  red: '\x1b[31m',
-  green: '\x1b[32m',
-  yellow: '\x1b[33m',
-  blue: '\x1b[36m',
-  magenta: '\x1b[35m',
-}
+const isTty = Boolean(process.stdout.isTTY)
+
+// 颜色输出（仅 TTY 启用 ANSI 转义）
+const colors = isTty
+  ? {
+      reset: '\x1b[0m',
+      bright: '\x1b[1m',
+      red: '\x1b[31m',
+      green: '\x1b[32m',
+      yellow: '\x1b[33m',
+      blue: '\x1b[36m',
+    }
+  : {
+      reset: '',
+      bright: '',
+      red: '',
+      green: '',
+      yellow: '',
+      blue: '',
+    }
+
+const HELP_TEXT = `手动更新模型价格数据脚本
+
+用法:
+  pnpm run update:pricing [-- --allow-fallback]
+
+选项:
+  --allow-fallback   下载失败时允许覆盖为仓库内置兜底价表（默认保留现有备份并返回非 0）
+  -h, --help         显示帮助信息
+`
 
 // 日志函数
 const log = {
-  info: (msg) => console.log(`${colors.blue}[INFO]${colors.reset} ${msg}`),
-  success: (msg) => console.log(`${colors.green}[SUCCESS]${colors.reset} ${msg}`),
-  error: (msg) => console.error(`${colors.red}[ERROR]${colors.reset} ${msg}`),
-  warn: (msg) => console.warn(`${colors.yellow}[WARNING]${colors.reset} ${msg}`),
+  info: (msg) => console.log(`${colors.blue}[信息]${colors.reset} ${msg}`),
+  success: (msg) => console.log(`${colors.green}[成功]${colors.reset} ${msg}`),
+  error: (msg) => console.error(`${colors.red}[错误]${colors.reset} ${msg}`),
+  warn: (msg) => console.warn(`${colors.yellow}[注意]${colors.reset} ${msg}`),
 }
 
 // 配置
@@ -43,7 +63,7 @@ const config = {
 function ensureDataDir() {
   if (!fs.existsSync(config.dataDir)) {
     fs.mkdirSync(config.dataDir, { recursive: true })
-    log.info('Created data directory')
+    log.info('已创建 data 目录')
   }
 }
 
@@ -52,11 +72,10 @@ function backupExistingFile() {
   if (fs.existsSync(config.pricingFile)) {
     try {
       fs.copyFileSync(config.pricingFile, config.backupFile)
-      log.info('Backed up existing pricing file')
+      log.info('已备份当前定价文件')
       return true
     } catch (error) {
-      log.warn(`Failed to backup existing file: ${error.message}`)
-      return false
+      throw new Error(`备份当前定价文件失败，已中止更新，原文件未改动: ${error.message}`, { cause: error })
     }
   }
   return false
@@ -67,10 +86,11 @@ function restoreBackup() {
   if (fs.existsSync(config.backupFile)) {
     try {
       fs.copyFileSync(config.backupFile, config.pricingFile)
-      log.info('Restored from backup')
+      fs.unlinkSync(config.backupFile)
+      log.info('已恢复原有定价文件，未发生数据回退')
       return true
     } catch (error) {
-      log.error(`Failed to restore backup: ${error.message}`)
+      log.error(`恢复原有定价文件失败: ${error.message}`)
       return false
     }
   }
@@ -80,11 +100,12 @@ function restoreBackup() {
 // 下载价格数据
 function downloadPricingData() {
   return new Promise((resolve, reject) => {
-    log.info('正在从价格镜像分支拉取最新的模型价格数据...')
+    log.info('正在从价格镜像源拉取最新模型定价...')
     log.info(`拉取地址: ${config.pricingUrl}`)
 
     const request = https.get(config.pricingUrl, (response) => {
       if (response.statusCode !== 200) {
+        response.resume()
         reject(new Error(`HTTP ${response.statusCode}: ${response.statusMessage}`))
         return
       }
@@ -95,18 +116,21 @@ function downloadPricingData() {
       response.on('data', (chunk) => {
         data += chunk
         downloadedBytes += chunk.length
-        // 显示下载进度
-        process.stdout.write(`\rDownloading... ${Math.round(downloadedBytes / 1024)}KB`)
+        if (isTty) {
+          process.stdout.write(`\r正在下载... ${Math.round(downloadedBytes / 1024)} KB`)
+        }
       })
 
       response.on('end', () => {
-        process.stdout.write('\n') // 换行
+        if (isTty) {
+          process.stdout.write('\n')
+        }
         try {
           const jsonData = JSON.parse(data)
 
           // 验证数据结构
-          if (typeof jsonData !== 'object' || Object.keys(jsonData).length === 0) {
-            throw new Error('Invalid pricing data structure')
+          if (typeof jsonData !== 'object' || jsonData === null || Object.keys(jsonData).length === 0) {
+            throw new Error('定价数据结构无效或为空')
           }
 
           // 保存到文件
@@ -119,43 +143,40 @@ function downloadPricingData() {
           const modelCount = Object.keys(jsonData).length
           const fileSize = Math.round(fs.statSync(config.pricingFile).size / 1024)
 
-          log.success(`Downloaded pricing data for ${modelCount} models (${fileSize}KB)`)
+          log.success(`已更新 ${modelCount} 个模型的价格数据 (${fileSize} KB)`)
 
-          // 显示一些统计信息
           const claudeModels = Object.keys(jsonData).filter((k) => k.includes('claude')).length
           const gptModels = Object.keys(jsonData).filter((k) => k.includes('gpt')).length
           const geminiModels = Object.keys(jsonData).filter((k) => k.includes('gemini')).length
 
-          log.info('Model breakdown:')
-          log.info(`  - Claude models: ${claudeModels}`)
-          log.info(`  - GPT models: ${gptModels}`)
-          log.info(`  - Gemini models: ${geminiModels}`)
-          log.info(`  - Other models: ${modelCount - claudeModels - gptModels - geminiModels}`)
+          log.info(
+            `模型分布: Claude ${claudeModels} / GPT ${gptModels} / Gemini ${geminiModels} / 其他 ${modelCount - claudeModels - gptModels - geminiModels}`,
+          )
 
           resolve(jsonData)
         } catch (error) {
-          reject(new Error(`Failed to parse pricing data: ${error.message}`))
+          reject(new Error(`解析定价数据失败: ${error.message}`))
         }
       })
     })
 
     request.on('error', (error) => {
-      reject(new Error(`Network error: ${error.message}`))
+      reject(new Error(`网络错误: ${error.message}`))
     })
 
     request.setTimeout(config.timeout, () => {
       request.destroy()
-      reject(new Error(`Download timeout after ${config.timeout / 1000} seconds`))
+      reject(new Error(`下载超时（超过 ${config.timeout / 1000} 秒）`))
     })
   })
 }
 
 // 使用 fallback 文件
 function useFallback() {
-  log.warn('Attempting to use fallback pricing data...')
+  log.warn('正在写入仓库内置兜底价表...')
 
   if (!fs.existsSync(config.fallbackFile)) {
-    log.error(`Fallback file not found: ${config.fallbackFile}`)
+    log.error(`内置兜底价表不存在: ${config.fallbackFile}`)
     return false
   }
 
@@ -163,16 +184,16 @@ function useFallback() {
     const fallbackData = fs.readFileSync(config.fallbackFile, 'utf8')
     const jsonData = JSON.parse(fallbackData)
 
-    // 保存到data目录
     fs.writeFileSync(config.pricingFile, JSON.stringify(jsonData, null, 2))
 
     const modelCount = Object.keys(jsonData).length
-    log.warn(`Using fallback pricing data for ${modelCount} models`)
-    log.info('Note: Fallback data may be outdated. Try updating again later.')
+    log.warn(
+      `已写入内置兜底价表，共 ${modelCount} 个模型（数据可能偏旧，建议网络恢复后重新执行 pnpm run update:pricing）`,
+    )
 
     return true
   } catch (error) {
-    log.error(`Failed to use fallback: ${error.message}`)
+    log.error(`写入兜底价表失败: ${error.message}`)
     return false
   }
 }
@@ -185,81 +206,92 @@ function showCurrentStatus() {
     const ageInHours = Math.round(fileAge / (60 * 60 * 1000))
     const ageInDays = Math.floor(ageInHours / 24)
 
-    const ageString =
-      ageInDays > 0
-        ? `${ageInDays} day${ageInDays > 1 ? 's' : ''} and ${ageInHours % 24} hour${ageInHours % 24 !== 1 ? 's' : ''}`
-        : `${ageInHours} hour${ageInHours !== 1 ? 's' : ''}`
+    const ageString = ageInDays > 0 ? `${ageInDays} 天 ${ageInHours % 24} 小时` : `${ageInHours} 小时`
 
-    log.info(`Current pricing file age: ${ageString}`)
+    log.info(`当前定价文件距上次更新: ${ageString}`)
 
     try {
       const data = JSON.parse(fs.readFileSync(config.pricingFile, 'utf8'))
-      log.info(`Current file contains ${Object.keys(data).length} models`)
+      log.info(`当前定价文件包含 ${Object.keys(data).length} 个模型`)
     } catch (error) {
-      log.warn('Current file exists but could not be parsed')
+      log.warn('当前定价文件存在但解析失败')
     }
   } else {
-    log.info('No existing pricing file found')
+    log.info('当前尚未存在本地定价文件 data/model_pricing.json')
   }
 }
 
 // 主函数
 async function main() {
-  console.log(`${colors.bright}${colors.blue}======================================${colors.reset}`)
-  console.log(`${colors.bright}  Model Pricing Update Tool${colors.reset}`)
-  console.log(`${colors.bright}${colors.blue}======================================${colors.reset}\n`)
+  const args = process.argv.slice(2)
+  if (args.includes('--help') || args.includes('-h')) {
+    process.stdout.write(HELP_TEXT)
+    return
+  }
+  const allowFallback = args.includes('--allow-fallback')
+  const startedAt = Date.now()
 
-  // 显示当前状态
+  console.log(`${colors.bright}${colors.blue}模型价格更新工具${colors.reset}\n`)
+
   showCurrentStatus()
   console.log('')
 
-  // 确保数据目录存在
   ensureDataDir()
 
-  // 备份现有文件
   const hasBackup = backupExistingFile()
 
   try {
-    // 尝试下载最新数据
     await downloadPricingData()
 
-    // 清理备份文件（成功下载后）
     if (hasBackup && fs.existsSync(config.backupFile)) {
       fs.unlinkSync(config.backupFile)
-      log.info('Cleaned up backup file')
     }
 
-    console.log(`\n${colors.green}Model pricing updated successfully!${colors.reset}`)
-    process.exit(0)
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2)
+    log.success(`模型定价更新完成（耗时 ${elapsedSec} 秒，产物: data/model_pricing.json）`)
+    log.info('下一步: 若后端服务正在运行，请重启服务或通过管理后台刷新以加载最新定价。')
   } catch (error) {
-    log.error(`Download failed: ${error.message}`)
+    log.error(`远端拉取失败: ${error.message}`)
 
-    // 尝试恢复备份
-    if (hasBackup) {
+    if (hasBackup && !allowFallback) {
       if (restoreBackup()) {
-        log.info('Original file restored')
+        log.warn('已保留原有 data/model_pricing.json，未覆盖为内置旧版兜底价表。')
+      } else {
+        log.error(`恢复原有价表失败，请使用备份文件恢复: ${config.backupFile}`)
       }
+      log.info('处理建议: 检查网络/代理后重试；若确需强制使用内置兜底价表，请附加 --allow-fallback。')
+      process.exitCode = 1
+      return
     }
 
-    // 尝试使用 fallback
     if (useFallback()) {
-      console.log(`\n${colors.yellow}Using fallback data (update completed with warnings)${colors.reset}`)
-      process.exit(0)
+      if (hasBackup && fs.existsSync(config.backupFile)) {
+        fs.unlinkSync(config.backupFile)
+      }
+      log.warn(
+        hasBackup ? '已按 --allow-fallback 写入内置兜底价表' : '因本地无既有定价文件，已使用内置兜底价表完成初始化',
+      )
+      if (!allowFallback) {
+        process.exitCode = 1
+      }
     } else {
-      console.log(`\n${colors.red}Failed to update model pricing${colors.reset}`)
-      process.exit(1)
+      if (hasBackup) {
+        restoreBackup()
+      }
+      log.error('模型定价更新失败')
+      process.exitCode = 1
     }
   }
 }
 
 // 处理未捕获的错误
 process.on('unhandledRejection', (error) => {
-  log.error(`Unhandled error: ${error.message}`)
-  process.exit(1)
+  log.error(`未处理异常: ${error?.message || error}`)
+  process.exitCode = 1
 })
 
 // 运行主函数
 main().catch((error) => {
-  log.error(`Fatal error: ${error.message}`)
-  process.exit(1)
+  log.error(`执行失败: ${error?.message || error}`)
+  process.exitCode = 1
 })

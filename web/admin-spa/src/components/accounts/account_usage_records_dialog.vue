@@ -44,10 +44,12 @@
 </template>
 
 <script setup>
+import { onBeforeUnmount, watch } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import AccountUsageRecordsPanel from '@/components/accounts/account_usage_records_panel.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 
-defineProps({
+const props = defineProps({
   show: {
     type: Boolean,
     default: false
@@ -70,9 +72,31 @@ defineProps({
   },
   title: {
     type: String,
-    default: '账户请求时间线'
+    default: '账户请求日志'
   }
 })
 
 const emit = defineEmits(['close'])
+
+let unregisterEscape = null
+const clearEscape = () => {
+  unregisterEscape?.()
+  unregisterEscape = null
+}
+
+watch(
+  () => props.show,
+  (visible) => {
+    clearEscape()
+    if (visible) {
+      unregisterEscape = registerModalEscape(() => {
+        emit('close')
+        return true
+      })
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(clearEscape)
 </script>

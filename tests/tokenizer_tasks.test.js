@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, expect, jest, test } from '@jest/globals'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
 
 let lock
+let lockDir
 const tasks = new Map()
 const cancelFlags = new Map()
 let startedResolve
 let started
+const tokenConfig = { dataRoot: '' }
 const perform = jest.fn(async ({ signal }) => {
   startedResolve()
   await new Promise((_resolve, reject) =>
@@ -32,6 +36,7 @@ const client = {
     return 1
   },
 }
+await jest.unstable_mockModule('../config/tokenizers.js', () => ({ tokenizerConfig: tokenConfig }))
 await jest.unstable_mockModule('../src/infra/redis.js', () => ({
   redis: {
     getClientSafe: () => client,
@@ -44,11 +49,22 @@ await jest.unstable_mockModule('../src/common/logger.js', () => ({ logger: { err
 await jest.unstable_mockModule('../src/modules/tokenizer/tokenizer_assets.js', () => ({
   loadTokenizerAssets: async () => ({ plan: { bundles: [{ id: 'fixture' }] } }),
   performTokenizerAssetTask: perform,
-  readTokenizerJson: jest.fn(),
+  readTokenizerJson: async (_filename, fallback = undefined) => {
+    if (fallback !== undefined) {
+      return fallback
+    }
+    const err = new Error('ENOENT')
+    err.code = 'ENOENT'
+    throw err
+  },
 }))
 const { startTokenizerTask, cancelTokenizerTask, stopTokenizerTasks, getTokenizerTasks } =
   await import('../src/modules/tokenizer/tokenizer_tasks.js')
-beforeEach(() => {
+beforeEach(async () => {
+  const base = path.resolve('.agent_tmp/20261025_named_routes')
+  await fs.mkdir(base, { recursive: true })
+  lockDir = await fs.mkdtemp(path.join(base, 'tasks-'))
+  tokenConfig.dataRoot = lockDir
   lock = null
   tasks.clear()
   cancelFlags.clear()
@@ -57,7 +73,12 @@ beforeEach(() => {
     startedResolve = resolve
   })
 })
-afterEach(stopTokenizerTasks)
+afterEach(async () => {
+  await stopTokenizerTasks()
+  if (lockDir) {
+    await fs.rm(lockDir, { recursive: true, force: true })
+  }
+})
 
 test('only one task owns execution; cancelling stops the actual runner and releases its lease', async () => {
   const task = await startTokenizerTask({ operation: 'verify', ids: ['fixture'] })
@@ -76,4 +97,20 @@ test('expired execution ownership is reported as unconfirmed interruption and is
   expect(result[0]).toMatchObject({ state: 'interrupted' })
   expect(result[0].message).toContain('未确认完成')
   expect(perform).not.toHaveBeenCalled()
+})
+
+test('update-and-apply is accepted as a locked tokenizer task operation', async () => {
+  perform.mockImplementationOnce(async ({ ids }) => {
+    startedResolve()
+    return { installed: ids, applied: ids, skippedApply: [] }
+  })
+  const task = await startTokenizerTask({ operation: 'update-and-apply', ids: ['fixture'] })
+  await started
+  await stopTokenizerTasks()
+  expect(tasks.get(task.id)).toMatchObject({
+    operation: 'update-and-apply',
+    state: 'complete',
+    result: { installed: ['fixture'], applied: ['fixture'], skippedApply: [] },
+  })
+  expect(lock).toBeNull()
 })

@@ -82,9 +82,11 @@ const accountTypeNames = {
   'openai-responses': 'OpenAI Responses',
   gemini: 'Gemini',
   'gemini-api': 'Gemini API',
+  'gemini-antigravity': 'Gemini Antigravity',
   'azure-openai': 'Azure OpenAI',
   azure_openai: 'Azure OpenAI',
   droid: 'Droid',
+  grok: 'Grok',
   bedrock: 'AWS Bedrock',
   unknown: '未知渠道',
 }
@@ -95,11 +97,13 @@ const resolveAccountByPlatform = async (accountId, platform) => {
     'claude-console': claudeConsoleAccountService,
     gemini: geminiAccountService,
     'gemini-api': geminiApiAccountService,
+    'gemini-antigravity': geminiAccountService,
     openai: openaiAccountService,
     'openai-responses': openaiResponsesAccountService,
     'azure-openai': azureOpenaiAccountService,
     azure_openai: azureOpenaiAccountService,
     droid: droidAccountService,
+    grok: grokAccountService,
     ccr: ccrAccountService,
     bedrock: bedrockAccountService,
   }
@@ -1145,7 +1149,7 @@ router.get(
     // 按总token数降序排列
     modelStats.sort((a, b) => b.allTokens - a.allTokens)
 
-    logger.info(`Returning ${modelStats.length} model stats for API key ${keyId}:`, modelStats)
+    logger.debug(`Returning ${modelStats.length} model stats for API key ${keyId}`)
 
     return modelStats
   }),

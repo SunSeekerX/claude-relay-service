@@ -51,7 +51,7 @@
   min-height: 34px;
   padding-inline: 10px;
   border-radius: var(--radius-sm);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .admin-actions :where(button):disabled {
   cursor: not-allowed;
@@ -68,7 +68,7 @@
 }
 .admin-list-page .admin-result-count {
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .workspace-content .admin-section-heading {
   display: flex;
@@ -109,12 +109,12 @@
 .admin-empty-state {
   padding: 28px 16px;
   text-align: center;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   color: var(--text-secondary);
 }
 .admin-inline-label {
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .workspace-shell .settings-content {
   min-width: 0;
@@ -165,7 +165,7 @@
   border-radius: var(--radius-sm);
   background: var(--surface-color);
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .admin-layout-trigger:hover {
   color: var(--primary-color);

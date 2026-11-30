@@ -125,13 +125,15 @@ pnpm run logs -- --ssh crs-prod --file /data/docker_data/crs/logs/claude-relay-2
 --prod              复用 dev_tools 现有密码，在隔离容器查询生产主日志及归档
 --port <number>     SSH 端口；不填沿用 SSH 配置
 --level <level>     最低严重度，例如 warn 包含 warn/error
---since <time>      起始时间：30m / 2h / 带时区 ISO；默认不限制本地文件时间
+--since <time>      起始时间：30m / 2h / 带时区 ISO / YYYY-MM-DD HH:MM:SS；
+                    --prod 与 --docker 默认 30m，本地文件与 --stdin 默认不限制
 --until <time>      截止时间，格式同 --since
 --request-id <id>   按请求 ID 精确筛选
 --status <code>     HTTP 状态码（结构化文件日志）
 --search <text>     按消息和上下文做字面检索，不执行正则
 --limit <number>    最后多少条匹配结果，默认 100，最大 10000
---tail <number>     原始行数上限：文件分别限制，--prod 合计限制；默认 10000，最大 100000
+--tail <number>     原始行数上限：--docker/--ssh 按来源限制，--prod 合计限制，本地文件不限制；
+                    默认 10000，最大 100000
 --json              输出 NDJSON；机器管道推荐直接 node scripts/logs.js
 --fields <names>    --json 只输出指定顶层字段，用逗号分隔，方便 Agent 短查询
 
@@ -148,8 +150,28 @@ const numberOption = (value, name, maximum) => {
   return result
 }
 
+const formatDockerTimeArg = (raw, parsedMs) => {
+  if (!raw) {
+    return undefined
+  }
+  if (/^\d+(?:s|m|h|d)$/.test(raw)) {
+    return raw
+  }
+  return parsedMs !== null ? new Date(parsedMs).toISOString() : raw
+}
+
 const localFiles = async () => {
-  const names = await readdir(config.logging.dirname)
+  let names
+  try {
+    names = await readdir(config.logging.dirname)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`日志目录不存在: ${config.logging.dirname}；请先启动服务或用 --file 指定日志`, {
+        cause: error,
+      })
+    }
+    throw error
+  }
   const files = await Promise.all(
     names
       .filter((name) => /^claude-relay-\d{4}-\d\d-\d\d\.log(?:\.\d+)?(?:\.gz)?$/.test(name))
@@ -166,6 +188,7 @@ const localFiles = async () => {
 }
 
 const main = async () => {
+  const startedAt = Date.now()
   const cliArgs = process.argv.slice(2)
   if (cliArgs[0] === '--prod' && cliArgs[1] === '--') {
     cliArgs.splice(1, 1)
@@ -230,17 +253,20 @@ const main = async () => {
     throw new Error('Docker 容器名无效')
   }
   const now = Date.now()
+  const effectiveSinceRaw = values.since ?? (values.prod || values.docker ? '30m' : undefined)
   const filters = {
     level: values.level,
     requestId: values['request-id'],
     search: values.search,
     status: values.status ? numberOption(values.status, '--status', 599) : null,
-    since: parseLogTime(values.since ?? (values.prod ? '30m' : undefined), now),
+    since: parseLogTime(effectiveSinceRaw, now),
     until: parseLogTime(values.until, now),
   }
   if (filters.since !== null && filters.until !== null && filters.since > filters.until) {
     throw new Error('--since 不能晚于 --until')
   }
+  let sourceSummary = '本地文件'
+  let localFileCount = 0
   const results = []
   const accept = (entry) => {
     if (!entry || !matchesLogEntry(entry, filters)) {
@@ -281,12 +307,15 @@ const main = async () => {
   }
   if (values.docker || values.ssh || values.prod) {
     let command = 'docker'
-    let args = ['logs', '--timestamps', '--tail', String(tail), '--since', values.since ?? '30m']
-    if (values.until) {
-      args.push('--until', values.until)
+    const dockerSince = formatDockerTimeArg(effectiveSinceRaw ?? '30m', filters.since)
+    const dockerUntil = formatDockerTimeArg(values.until, filters.until)
+    let args = ['logs', '--timestamps', '--tail', String(tail), '--since', dockerSince]
+    if (dockerUntil) {
+      args.push('--until', dockerUntil)
     }
     if (values.docker) {
       args.push(values.docker)
+      sourceSummary = `Docker 容器 ${values.docker}`
     }
     if (values.ssh) {
       const remote = values.docker ? ['docker', ...args] : ['tail', '-q', '-n', String(tail), '--', ...values.file]
@@ -294,6 +323,7 @@ const main = async () => {
         throw new Error('远程 --file 必须是绝对路径，不支持换行')
       }
       command = 'ssh'
+      sourceSummary = values.docker ? `SSH ${values.ssh} / Docker ${values.docker}` : `SSH ${values.ssh} 文件`
       args = [
         '-o',
         'BatchMode=yes',
@@ -311,6 +341,7 @@ const main = async () => {
     }
     if (values.prod) {
       const compose = fileURLToPath(new URL('../dev_tools/sync.compose.yml', import.meta.url))
+      sourceSummary = '生产 crs'
       args = [
         'compose',
         '-f',
@@ -325,12 +356,26 @@ const main = async () => {
         'query_prod_logs.sh',
         String(tail),
       ]
-      console.error(`[日志] 正在只读查询生产 crs，最多读取 ${tail} 行...`)
+      console.error(`[日志] 正在只读查询生产 crs（时间窗: ${effectiveSinceRaw}，原始上限: ${tail} 行）...`)
     }
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     const completion = new Promise((resolve, reject) => {
-      child.on('error', reject)
-      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${command} 查询失败，退出码 ${code}`))))
+      child.on('error', (error) => {
+        if (error?.code === 'ENOENT' && command === 'docker') {
+          reject(new Error('未检测到 docker 命令，请先安装并启动 Docker Desktop'))
+          return
+        }
+        reject(error)
+      })
+      child.on('close', (code) => {
+        if (code === 0) {
+          resolve()
+          return
+        }
+        const hint =
+          command === 'docker' ? '；请确认 Docker Desktop 已启动且容器/配置可用' : '；请检查 SSH 连通性与远程路径'
+        reject(new Error(`${command} 查询失败，退出码 ${code}${hint}`))
+      })
     })
     if (command === 'docker' && !values.prod) {
       // docker logs 把容器 stderr 写入本进程 stderr；两路都必须参与筛选。
@@ -340,9 +385,15 @@ const main = async () => {
       await Promise.all([read(child.stdout), completion])
     }
   } else if (values.stdin) {
+    sourceSummary = '标准输入'
     await read(process.stdin)
   } else {
     const files = values.file ?? (await localFiles())
+    localFileCount = files.length
+    sourceSummary = values.file ? `指定文件 (${files.length} 个)` : `本地主日志 (${files.length} 个)`
+    if (files.length === 0) {
+      console.error(`[日志] 未在 ${config.logging.dirname} 找到主日志文件，可用 --file 指定其他日志`)
+    }
     for (const file of files) {
       const input = createReadStream(file)
       if (file.endsWith('.gz')) {
@@ -372,8 +423,17 @@ const main = async () => {
         })
     process.stdout.write(`${output}\n`)
   }
+  const elapsedMs = Date.now() - startedAt
+  const windowInfo = effectiveSinceRaw ? `，时间窗 ${effectiveSinceRaw}` : ''
+  const tailInfo = values.docker || values.ssh || values.prod ? `，原始读取上限 ${tail} 行` : ''
+  const emptyHint =
+    results.length === 0 && (localFileCount > 0 || values.docker || values.ssh || values.prod || values.stdin)
+      ? effectiveSinceRaw
+        ? '；提示：无匹配时可调大 --since（如 --since 6h）或放宽筛选条件'
+        : '；提示：可放宽 --level/--search/--status 筛选条件'
+      : ''
   console.error(
-    `[日志] 显示最后 ${results.length} 条匹配；来源只读${values.docker || values.ssh || values.prod ? `，每个来源原始读取上限 ${tail} 行` : ''}`,
+    `[日志] 显示最后 ${results.length} 条匹配（来源: ${sourceSummary}，只读${windowInfo}${tailInfo}，耗时 ${elapsedMs}ms）${emptyHint}`,
   )
 }
 

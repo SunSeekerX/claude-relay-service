@@ -14,13 +14,32 @@ import { pricingService } from '../pricing/pricing_service.js'
 import { modelService } from '../pricing/pricing_model_service.js'
 import { initTranslatorRegistry, listTranslators } from '../relay/translator/relay_translator_index.js'
 import { asyncRoute } from '../../common/route_handler.js'
-import { ok, badRequest, notFound } from '../../common/http_result.js'
+import { HttpError, ok, badRequest, notFound } from '../../common/http_result.js'
 import { parseObjectBody } from '../../common/parse_body.js'
 import { requestDetailService } from '../relay/relay_request_detail_service.js'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
 export const router = express.Router()
+
+const SYSTEM_ERROR_CODES = new Set(['EACCES', 'EPERM', 'ENOENT', 'EROFS', 'ENOSPC', 'ECONNREFUSED', 'ETIMEDOUT'])
+
+const rethrowAsClientOrServerError = (error, label) => {
+  if (error instanceof HttpError) {
+    throw error
+  }
+  if (
+    error instanceof TypeError ||
+    error instanceof RangeError ||
+    error instanceof SyntaxError ||
+    SYSTEM_ERROR_CODES.has(error?.code)
+  ) {
+    logger.error(`${label}:`, error)
+    throw error
+  }
+  logger.warn(`${label}: ${error?.message || error}`)
+  throw badRequest(error?.message || label)
+}
 
 // === Claude Code Headers 管理 ===
 
@@ -288,20 +307,20 @@ router.put(
 
     // 验证输入
     if (!siteName || typeof siteName !== 'string' || siteName.trim().length === 0) {
-      throw badRequest('Site name is required')
+      throw badRequest('站点名称不能为空')
     }
 
     // 站点名会用于浏览器标题、页面头部和日志，收敛内部换行/连续空白为单个空格，避免多行注入日志与显示异常
     const normalizedSiteName = siteName.replace(/\s+/g, ' ').trim()
 
     if (normalizedSiteName.length > 100) {
-      throw badRequest('Site name must be less than 100 characters')
+      throw badRequest('站点名称长度不能超过 100 个字符')
     }
 
     // 验证图标数据大小（如果是base64）
     if (siteIconData && siteIconData.length > 500000) {
       // 约375KB
-      throw badRequest('Icon file must be less than 350KB')
+      throw badRequest('图标文件大小不能超过 350KB')
     }
 
     // 验证图标URL（如果提供）
@@ -310,7 +329,7 @@ router.put(
       try {
         new URL(siteIcon)
       } catch (err) {
-        throw badRequest('Invalid icon URL format')
+        throw badRequest('图标 URL 格式无效')
       }
     }
 
@@ -410,8 +429,7 @@ router.put(
       const { pricingUrl, hashUrl } = parseObjectBody(req.body, '定价数据源')
       return await pricingService.setSource({ pricingUrl, hashUrl })
     } catch (error) {
-      console.error(error)
-      throw badRequest(error.message)
+      rethrowAsClientOrServerError(error, '保存定价数据源失败')
     }
   }),
 )
@@ -425,7 +443,7 @@ router.post(
     const result = await pricingService.forceUpdate()
     const status = pricingService.getStatus()
     if (!result.success) {
-      throw badRequest(result.message || 'Failed to import pricing')
+      throw badRequest(result.message || '拉取模型定价失败')
     }
     return ok({ modelCount: status.modelCount, source: status.source }, result.message)
   }),
@@ -438,7 +456,7 @@ router.post(
   asyncRoute('Failed to refresh pricing', async () => {
     const result = await pricingService.forceUpdate()
     if (!result.success) {
-      throw badRequest(result.message || 'Failed to refresh pricing')
+      throw badRequest(result.message || '刷新模型定价失败')
     }
     return ok(undefined, result.message)
   }),
@@ -472,8 +490,7 @@ router.post(
       }
       return await modelService.importModels(models, pricingService.getEffectivePricingData())
     } catch (error) {
-      console.error(error)
-      throw badRequest(error.message)
+      rethrowAsClientOrServerError(error, '导入模型失败')
     }
   }),
 )
@@ -487,8 +504,7 @@ router.delete(
       const { models } = parseObjectBody(req.body, '移除导入模型')
       return await modelService.removeImportedModels(models)
     } catch (error) {
-      console.error(error)
-      throw badRequest(error.message)
+      rethrowAsClientOrServerError(error, '移除导入模型失败')
     }
   }),
 )
@@ -531,8 +547,7 @@ router.post(
         asCopy: !!asCopy,
       })
     } catch (error) {
-      console.error(error)
-      throw badRequest(error.message)
+      rethrowAsClientOrServerError(error, '从种子构建模型失败')
     }
   }),
 )
@@ -545,8 +560,7 @@ router.post(
     try {
       return await modelService.createInternalModel(parseObjectBody(req.body, '创建内部模型'))
     } catch (error) {
-      console.error(error)
-      throw badRequest(error.message)
+      rethrowAsClientOrServerError(error, '创建内部模型失败')
     }
   }),
 )
@@ -560,8 +574,7 @@ router.put(
       const body = { ...parseObjectBody(req.body, '保存内部模型'), name: req.params.name }
       return await modelService.saveInternalModel(body)
     } catch (error) {
-      console.error(error)
-      throw badRequest(error.message)
+      rethrowAsClientOrServerError(error, '保存内部模型失败')
     }
   }),
 )

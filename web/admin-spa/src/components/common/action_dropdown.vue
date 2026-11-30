@@ -3,12 +3,16 @@
     <!-- 触发器按钮 -->
     <button
       ref="triggerRef"
+      :aria-expanded="isOpen"
+      aria-haspopup="menu"
+      aria-label="更多操作"
       class="flex h-8 w-8 items-center justify-center rounded-lg border border-gray-200 bg-white text-gray-600 transition-all duration-200 hover:border-gray-300 hover:bg-gray-50 hover:text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-400 dark:hover:border-gray-500 dark:hover:bg-gray-700 dark:hover:text-gray-200"
       :class="[
         isOpen &&
           'border-blue-400 bg-blue-50 text-blue-600 dark:border-blue-500 dark:bg-blue-900/30 dark:text-blue-400'
       ]"
       title="更多操作"
+      type="button"
       @click.stop="toggleDropdown"
     >
       <i class="i-lucide-ellipsis-vertical text-sm"></i>
@@ -27,7 +31,8 @@
         <div
           v-if="isOpen"
           ref="dropdownRef"
-          class="fixed z-[9999] min-w-[140px] overflow-hidden rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-gray-600 dark:bg-gray-800"
+          class="fixed z-[9999] min-w-[140px] overflow-hidden rounded-lg border border-gray-200 py-1 shadow-lg dark:border-gray-600"
+          role="menu"
           :style="dropdownStyle"
         >
           <button
@@ -35,6 +40,8 @@
             :key="action.key"
             class="flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-sm transition-colors duration-150"
             :class="getActionClass(action)"
+            role="menuitem"
+            type="button"
             @click.stop="handleAction(action)"
           >
             <i :class="[action.icon, 'w-4 text-center text-sm']"></i>
@@ -115,40 +122,49 @@ const updateDropdownPosition = () => {
   if (!triggerRef.value || !isOpen.value) return
 
   const trigger = triggerRef.value.getBoundingClientRect()
-  const dropdownHeight = 200 // 预估高度
-  const dropdownWidth = 180 // 预估宽度，略大以减少遮挡
-  const gap = 8
+  const menuRect = dropdownRef.value?.getBoundingClientRect()
+  const dropdownHeight = menuRect?.height || 200
+  const dropdownWidth = menuRect?.width || 160
+  const gap = 6
+  const margin = 10
   const spaceBelow = window.innerHeight - trigger.bottom
   const spaceAbove = trigger.top
   const spaceRight = window.innerWidth - trigger.right
   const spaceLeft = trigger.left
 
-  let top, left
+  let top
+  let left
 
-  // 计算垂直位置
-  if (spaceBelow >= dropdownHeight || spaceBelow >= spaceAbove) {
+  if (spaceBelow >= dropdownHeight + gap || spaceBelow >= spaceAbove) {
     top = trigger.bottom + gap
   } else {
     top = trigger.top - dropdownHeight - gap
   }
 
-  // 计算水平位置 - 优先向右展开，避免遮挡左侧内容
   if (spaceRight >= dropdownWidth + gap) {
     left = trigger.right + gap
   } else if (spaceLeft >= dropdownWidth + gap) {
-    left = trigger.left - dropdownWidth - gap + trigger.width
+    left = trigger.right - dropdownWidth
   } else {
-    left = window.innerWidth - dropdownWidth - 10
+    left = window.innerWidth - dropdownWidth - margin
   }
 
-  // 确保不超出边界
-  if (left < 10) left = 10
-  if (top < 10) top = 10
+  left = Math.max(margin, Math.min(left, window.innerWidth - dropdownWidth - margin))
+  top = Math.max(margin, Math.min(top, window.innerHeight - dropdownHeight - margin))
 
   dropdownStyle.value = {
     top: `${top}px`,
-    left: `${left}px`
+    left: `${left}px`,
+    background: 'var(--popover-bg, var(--surface-color, #fff))'
   }
+}
+
+const handleKeydown = (event) => {
+  if (!isOpen.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopPropagation()
+  closeDropdown()
+  triggerRef.value?.focus()
 }
 
 const handleScroll = () => {
@@ -179,6 +195,7 @@ onMounted(() => {
   window.addEventListener('scroll', handleScroll, true)
   window.addEventListener('resize', handleResize)
   document.addEventListener('click', handleClickOutside)
+  document.addEventListener('keydown', handleKeydown, true)
   window.addEventListener('action-dropdown-open', handleGlobalOpen)
 })
 
@@ -186,6 +203,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', handleScroll, true)
   window.removeEventListener('resize', handleResize)
   document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('keydown', handleKeydown, true)
   window.removeEventListener('action-dropdown-open', handleGlobalOpen)
 })
 </script>

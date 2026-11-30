@@ -30,14 +30,17 @@ import { quotaCardService } from '../payment/payment_quota_card_service.js'
 import { getPublicKeyRouting, resolveKeyModelTestTarget } from '../relay/relay_routing_service.js'
 import { pipeModelTestStream, rejectModelTestResponse, modelTestSignal } from '../relay/relay_model_test_stream.js'
 import { asyncRoute, SEND_RAW } from '../../common/route_handler.js'
-import { badRequest, notFound, unauthorized, forbidden, tooManyRequests } from '../../common/http_result.js'
+import { HttpError, badRequest, notFound, unauthorized, forbidden, tooManyRequests } from '../../common/http_result.js'
 
 export const router = express.Router()
 
-router.post('/api/key-credential-history', asyncRoute('换 Key 记录查询失败', (req) => {
-  const { apiKey, page, pageSize, sortOrder } = parseObjectBody(req.body, '换 Key 记录')
-  return queryCustomerCredentialHistory({ apiKey, page, pageSize, sortOrder, ip: req.ip })
-}))
+router.post(
+  '/api/key-credential-history',
+  asyncRoute('换 Key 记录查询失败', (req) => {
+    const { apiKey, page, pageSize, sortOrder } = parseObjectBody(req.body, '换 Key 记录')
+    return queryCustomerCredentialHistory({ apiKey, page, pageSize, sortOrder, ip: req.ip })
+  }),
+)
 
 router.post(
   '/api/regenerate-key',
@@ -117,12 +120,12 @@ router.post(
     const { apiKey } = parseObjectBody(req.body, 'API Key 查询')
 
     if (!apiKey) {
-      throw badRequest('Please provide your API Key')
+      throw badRequest('请输入 API Key')
     }
 
     // 基本API Key格式验证
     if (typeof apiKey !== 'string' || apiKey.length < 10 || apiKey.length > 512) {
-      throw badRequest('API key format is invalid')
+      throw badRequest('API Key 格式无效')
     }
 
     // 验证API Key（使用不触发激活的验证方法）
@@ -157,7 +160,7 @@ router.post(
         typeof apiId !== 'string' ||
         !apiId.match(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i)
       ) {
-        throw badRequest('API ID must be a valid UUID')
+        throw badRequest('API ID 必须是有效的 UUID')
       }
 
       // 直接通过 ID 获取 API Key 数据
@@ -233,7 +236,7 @@ router.post(
       // 通过 apiKey 查询（保持向后兼容）
       if (typeof apiKey !== 'string' || apiKey.length < 10 || apiKey.length > 512) {
         logger.security(`Invalid API key format in user stats query from ${req.ip || 'unknown'}`)
-        throw badRequest('API key format is invalid')
+        throw badRequest('API Key 格式无效')
       }
 
       // 验证API Key（使用不触发激活的验证方法）
@@ -250,7 +253,7 @@ router.post(
       keyId = keyData.id
     } else {
       logger.security(`Missing API key or ID in user stats query from ${req.ip || 'unknown'}`)
-      throw badRequest('Please provide your API Key or API ID')
+      throw badRequest('请提供 API Key 或 API ID')
     }
 
     // 记录合法查询
@@ -582,7 +585,7 @@ router.get(
     const { apiId, page = 1, pageSize = 50, startDate, endDate, model, sortOrder = 'desc' } = req.query
 
     if (typeof apiId !== 'string' || !apiId.match(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i)) {
-      throw badRequest('API ID must be a valid UUID')
+      throw badRequest('API ID 必须是有效的 UUID')
     }
 
     const pageNumber = Math.max(parseInt(page, 10) || 1, 1)
@@ -593,11 +596,11 @@ router.get(
     const endTime = parseDateTimeQuery(endDate)
 
     if ((startDate && Number.isNaN(startTime?.getTime())) || (endDate && Number.isNaN(endTime?.getTime()))) {
-      throw badRequest('Invalid date range')
+      throw badRequest('日期范围无效')
     }
 
     if (startTime && endTime && startTime > endTime) {
-      throw badRequest('Start date must be before or equal to end date')
+      throw badRequest('开始日期不能晚于结束日期')
     }
 
     const keyData = await redis.getApiKey(apiId)
@@ -815,12 +818,12 @@ router.post(
 
     // 验证输入
     if (!apiIds || !Array.isArray(apiIds) || apiIds.length === 0) {
-      throw badRequest('API IDs array is required')
+      throw badRequest('请提供 API ID 列表')
     }
 
     // 限制最多查询 30 个
     if (apiIds.length > 30) {
-      throw badRequest('Maximum 30 API keys can be queried at once')
+      throw badRequest('单次最多查询 30 个 API Key')
     }
 
     // 验证所有 ID 格式
@@ -999,12 +1002,12 @@ router.post(
 
     // 验证输入
     if (!apiIds || !Array.isArray(apiIds) || apiIds.length === 0) {
-      throw badRequest('API IDs array is required')
+      throw badRequest('请提供 API ID 列表')
     }
 
     // 限制最多查询 30 个
     if (apiIds.length > 30) {
-      throw badRequest('Maximum 30 API keys can be queried at once')
+      throw badRequest('单次最多查询 30 个 API Key')
     }
 
     const _client = redis.getClientSafe()
@@ -1141,11 +1144,11 @@ router.post(
     const maxTokens = sanitizeMaxTokens(body.maxTokens)
 
     if (!apiKey) {
-      throw badRequest('Please provide your API Key')
+      throw badRequest('请输入 API Key')
     }
 
     if (typeof apiKey !== 'string' || apiKey.length < 10 || apiKey.length > 512) {
-      throw badRequest('API key format is invalid')
+      throw badRequest('API Key 格式无效')
     }
 
     const validation = await apiKeyService.validateApiKeyForStats(apiKey)
@@ -1205,11 +1208,11 @@ router.post(
     const maxTokens = sanitizeMaxTokens(body.maxTokens)
 
     if (!apiKey) {
-      throw badRequest('Please provide your API Key')
+      throw badRequest('请输入 API Key')
     }
 
     if (typeof apiKey !== 'string' || apiKey.length < 10 || apiKey.length > 512) {
-      throw badRequest('API key format is invalid')
+      throw badRequest('API Key 格式无效')
     }
 
     const validation = await apiKeyService.validateApiKeyForStats(apiKey)
@@ -1277,11 +1280,11 @@ router.post(
     const maxTokens = sanitizeMaxTokens(body.maxTokens)
 
     if (!apiKey) {
-      throw badRequest('Please provide your API Key')
+      throw badRequest('请输入 API Key')
     }
 
     if (typeof apiKey !== 'string' || apiKey.length < 10 || apiKey.length > 512) {
-      throw badRequest('API key format is invalid')
+      throw badRequest('API Key 格式无效')
     }
 
     const validation = await apiKeyService.validateApiKeyForStats(apiKey)
@@ -1358,7 +1361,7 @@ router.post(
         typeof apiId !== 'string' ||
         !apiId.match(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i)
       ) {
-        throw badRequest('API ID must be a valid UUID')
+        throw badRequest('API ID 必须是有效的 UUID')
       }
 
       // 直接通过 ID 获取 API Key 数据
@@ -1396,7 +1399,7 @@ router.post(
       keyId = keyData.id
     } else {
       logger.security(`Missing API key or ID in user model stats query from ${req.ip || 'unknown'}`)
-      throw badRequest('Please provide your API Key or API ID')
+      throw badRequest('请提供 API Key 或 API ID')
     }
 
     logger.api(`User model stats query from key: ${keyData.name} (${keyId}) for period: ${period}`)
@@ -1594,18 +1597,20 @@ router.post(
       const result = await quotaCardService.redeemCard(code, apiId, null, keyData.name || 'API Stats')
 
       // 成功时清除失败计数（静默处理，不影响成功响应）
-      clearRedeemCardFail(clientIP).catch((e) => console.error(e))
+      clearRedeemCardFail(clientIP).catch((e) => logger.warn('Failed to clear redeem card fail counter:', e))
 
       logger.api(`Card redeemed via API Stats: ${code} -> ${apiId}`)
 
       return result
     } catch (error) {
-      console.error(error)
       // 失败时增加失败计数（静默处理，不影响错误响应）
-      recordRedeemCardFail(clientIP).catch((e) => console.error(e))
+      recordRedeemCardFail(clientIP).catch((e) => logger.warn('Failed to record redeem card fail counter:', e))
 
-      logger.error('Failed to redeem card:', error)
-      throw badRequest(error.message)
+      logger.warn(`Failed to redeem card: ${error?.message || error}`)
+      if (error instanceof HttpError) {
+        throw error
+      }
+      throw badRequest(error?.message || '兑换失败')
     }
   }),
 )

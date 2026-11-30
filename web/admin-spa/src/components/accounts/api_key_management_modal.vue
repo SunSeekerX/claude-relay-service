@@ -1,10 +1,14 @@
 <template>
   <ModalTransition>
-    <div v-if="show" class="modal fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-4">
+    <div
+      v-if="show"
+      class="modal fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-4"
+      @click.self="emit('close')"
+    >
       <div
-        class="modal-content custom-scrollbar mx-auto max-h-[90vh] w-full max-w-4xl overflow-y-auto p-3 sm:p-4"
+        class="modal-content mx-auto flex h-[min(88dvh,860px)] w-full max-w-4xl flex-col overflow-hidden p-3 sm:p-4"
       >
-        <div class="mb-3 flex items-center justify-between">
+        <div class="mb-3 flex shrink-0 items-center justify-between">
           <div class="flex items-center gap-2 sm:gap-3">
             <div
               class="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-purple-500 to-purple-600 sm:h-10 sm:w-10 sm:rounded-xl"
@@ -45,7 +49,7 @@
         </div>
 
         <!-- 加载状态 -->
-        <div v-if="loading" class="py-5 text-center">
+        <div v-if="loading" class="flex min-h-0 flex-1 flex-col items-center justify-center py-5 text-center">
           <div class="loading-spinner-lg mx-auto mb-4" />
           <p class="text-gray-500 dark:text-gray-400">加载中...</p>
         </div>
@@ -53,16 +57,16 @@
         <!-- 空状态：没有加载且没有 API Key -->
         <div
           v-if="!loading && apiKeys.length === 0"
-          class="rounded-lg bg-gray-50 py-5 text-center dark:bg-gray-800"
+          class="flex min-h-0 flex-1 flex-col items-center justify-center rounded-lg bg-gray-50 py-5 text-center dark:bg-gray-800"
         >
           <i class="i-lucide-key mb-4 text-4xl text-gray-300 dark:text-gray-600" />
           <p class="text-gray-500 dark:text-gray-400">暂无 API Key</p>
         </div>
 
         <!-- 有 API Key 时显示菜单和列表 -->
-        <div v-if="!loading && apiKeys.length > 0">
+        <div v-if="!loading && apiKeys.length > 0" class="flex min-h-0 flex-1 flex-col">
           <!-- 菜单栏 -->
-          <div class="mb-4 space-y-3">
+          <div class="mb-3 shrink-0 space-y-3">
             <!-- 工具栏：筛选、搜索和操作 -->
             <div
               class="rounded-lg border border-gray-200 bg-white p-3 shadow-sm dark:border-gray-700 dark:bg-gray-800"
@@ -217,166 +221,156 @@
               </div>
             </div>
           </div>
-          <!-- API Key 网格布局 -->
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <!-- API Key 网格布局（内部滚动） -->
+          <div class="custom-scrollbar min-h-0 flex-1 overflow-y-auto pr-1">
             <div
-              v-for="(apiKey, index) in paginatedApiKeys"
-              :key="index"
-              class="relative rounded-lg border border-gray-200 bg-white p-4 transition-all hover:shadow-md dark:border-gray-700 dark:bg-gray-800"
+              v-if="filteredApiKeys.length === 0"
+              class="rounded-lg border border-dashed border-gray-200 py-10 text-center text-sm text-gray-500 dark:border-gray-700 dark:text-gray-400"
             >
-              <!-- 左上角错误状态码角标 -->
+              当前筛选条件下暂无匹配的 API Key
+            </div>
+            <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <div
-                v-if="
-                  (apiKey.status === 'error' || apiKey.status === 'disabled') && apiKey.errorMessage
-                "
-                class="absolute -left-2 -top-2 z-10"
+                v-for="(apiKey, index) in paginatedApiKeys"
+                :key="apiKey.key || index"
+                class="relative rounded-lg border border-gray-200 bg-white p-4 transition-all hover:shadow-md dark:border-gray-700 dark:bg-gray-800"
               >
-                <span
-                  class="inline-flex items-center justify-center rounded-full px-2 py-0.5 text-sm font-semibold shadow-sm"
-                  :class="[
-                    apiKey.status === 'error'
-                      ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
-                      : 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
-                  ]"
-                  :title="`错误状态码: ${apiKey.errorMessage}`"
+                <!-- 左上角错误状态码角标 -->
+                <div
+                  v-if="
+                    (apiKey.status === 'error' || apiKey.status === 'disabled') &&
+                    apiKey.errorMessage
+                  "
+                  class="absolute -left-2 -top-2 z-10"
                 >
-                  {{ apiKey.errorMessage }}
-                </span>
-              </div>
-
-              <div class="flex flex-col gap-3">
-                <!-- API Key 信息 -->
-                <div class="flex items-start justify-between gap-2">
                   <span
-                    class="flex-1 break-all font-mono text-sm font-medium text-gray-900 dark:text-gray-100"
-                    :title="apiKey.key"
+                    class="inline-flex items-center justify-center rounded-full px-2 py-0.5 text-sm font-semibold shadow-sm"
+                    :class="[
+                      apiKey.status === 'error'
+                        ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
+                        : 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
+                    ]"
+                    :title="`错误状态码: ${apiKey.errorMessage}`"
                   >
-                    {{ maskApiKey(apiKey.key) }}
+                    {{ apiKey.errorMessage }}
                   </span>
-                  <div class="flex items-center gap-1">
+                </div>
+
+                <div class="flex flex-col gap-3">
+                  <!-- API Key 信息 -->
+                  <div class="flex items-start justify-between gap-2">
+                    <span
+                      class="flex-1 break-all font-mono text-sm font-medium text-gray-900 dark:text-gray-100"
+                      :title="apiKey.key"
+                    >
+                      {{ maskApiKey(apiKey.key) }}
+                    </span>
+                  </div>
+
+                  <!-- 统计信息（一行显示） -->
+                  <div
+                    class="flex flex-wrap items-center gap-3 text-sm text-gray-600 dark:text-gray-400"
+                  >
+                    <div>
+                      <span
+                        :class="[
+                          apiKey.status === 'active'
+                            ? 'text-green-600 dark:text-green-400'
+                            : apiKey.status === 'error'
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-yellow-600 dark:text-yellow-400'
+                        ]"
+                      >
+                        <i
+                          class="mr-1"
+                          :class="[
+                            apiKey.status === 'active'
+                              ? 'i-lucide-circle-check'
+                              : apiKey.status === 'error'
+                                ? 'i-lucide-triangle-alert'
+                                : 'i-lucide-circle-alert'
+                          ]"
+                        />
+                        {{
+                          apiKey.status === 'active'
+                            ? '正常'
+                            : apiKey.status === 'error'
+                              ? '异常'
+                              : apiKey.status === 'disabled'
+                                ? '禁用'
+                                : apiKey.status || '未知'
+                        }}
+                      </span>
+                    </div>
+                    <div>
+                      <span
+                        >使用: <strong>{{ apiKey.usageCount || 0 }}</strong
+                        >次</span
+                      >
+                    </div>
+                    <div v-if="apiKey.lastUsedAt" class="whitespace-nowrap">
+                      <span>{{ formatTime(apiKey.lastUsedAt) }}</span>
+                    </div>
+                  </div>
+
+                  <!-- 操作按钮 -->
+                  <div
+                    class="flex flex-wrap items-center gap-1 border-t border-gray-100 pt-2 dark:border-gray-700/70"
+                  >
                     <button
-                      class="text-sm text-gray-500 transition-colors hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                      class="inline-flex items-center gap-1 rounded px-2 py-1 text-sm text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-700 dark:hover:text-gray-100"
                       title="复制 API Key"
+                      type="button"
                       @click="copyApiKey(apiKey.key)"
                     >
                       <i class="i-lucide-copy" />
+                      <span>复制</span>
                     </button>
                     <button
                       v-if="apiKey.status === 'error' || apiKey.status === 'disabled'"
-                      class="text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                      class="inline-flex items-center gap-1 rounded px-2 py-1 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50"
                       :class="[
                         apiKey.status === 'error'
-                          ? 'text-orange-500 hover:text-orange-700 dark:text-orange-400 dark:hover:text-orange-300'
-                          : 'text-yellow-500 hover:text-yellow-700 dark:text-yellow-400 dark:hover:text-yellow-300'
+                          ? 'text-orange-600 hover:bg-orange-50 dark:text-orange-400 dark:hover:bg-orange-900/20'
+                          : 'text-yellow-600 hover:bg-yellow-50 dark:text-yellow-400 dark:hover:bg-yellow-900/20'
                       ]"
                       :disabled="resetting === apiKey.key"
                       title="重置状态"
+                      type="button"
                       @click="resetApiKeyStatus(apiKey)"
                     >
                       <div v-if="resetting === apiKey.key" class="loading-spinner-sm" />
-                      <i v-else class="i-lucide-redo-2"></i>
+                      <i v-else class="i-lucide-redo-2" />
+                      <span>重置</span>
                     </button>
                     <button
-                      class="text-sm text-red-500 transition-colors hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400 dark:hover:text-red-600"
+                      class="inline-flex items-center gap-1 rounded px-2 py-1 text-sm text-red-600 transition-colors hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-900/20"
                       :disabled="deleting === apiKey.key"
+                      title="删除 API Key"
+                      type="button"
                       @click="deleteApiKey(apiKey)"
                     >
                       <div v-if="deleting === apiKey.key" class="loading-spinner-sm" />
                       <i v-else class="i-lucide-trash-2" />
+                      <span>删除</span>
                     </button>
-                  </div>
-                </div>
-
-                <!-- 统计信息（一行显示） -->
-                <div
-                  class="flex flex-wrap items-center gap-3 text-sm text-gray-600 dark:text-gray-400"
-                >
-                  <div>
-                    <span
-                      :class="[
-                        apiKey.status === 'active'
-                          ? 'text-green-600 dark:text-green-400'
-                          : apiKey.status === 'error'
-                            ? 'text-red-600 dark:text-red-400'
-                            : 'text-yellow-600 dark:text-yellow-400'
-                      ]"
-                    >
-                      <i
-                        class="mr-1"
-                        :class="[
-                          apiKey.status === 'active'
-                            ? 'i-lucide-circle-check'
-                            : apiKey.status === 'error'
-                              ? 'i-lucide-triangle-alert'
-                              : 'i-lucide-circle-alert'
-                        ]"
-                      />
-                      {{
-                        apiKey.status === 'active'
-                          ? '正常'
-                          : apiKey.status === 'error'
-                            ? '异常'
-                            : apiKey.status === 'disabled'
-                              ? '禁用'
-                              : apiKey.status || '未知'
-                      }}
-                    </span>
-                  </div>
-                  <div>
-                    <span
-                      >使用: <strong>{{ apiKey.usageCount || 0 }}</strong
-                      >次</span
-                    >
-                  </div>
-                  <div v-if="apiKey.lastUsedAt">
-                    <span>{{ formatTime(apiKey.lastUsedAt) }}</span>
                   </div>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- 分页控制（底部） -->
-          <div v-if="totalPages > 1" class="mt-4 flex items-center justify-between">
-            <div class="text-sm text-gray-600 dark:text-gray-400">
-              显示 {{ (currentPage - 1) * pageSize + 1 }}-{{
-                Math.min(currentPage * pageSize, totalItems)
-              }}
-              项，共 {{ totalItems }} 项
-            </div>
-            <div class="flex items-center gap-2">
-              <button
-                class="rounded-lg bg-gray-100 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
-                :disabled="currentPage === 1"
-                @click="currentPage = 1"
-              >
-                <i class="i-lucide-chevrons-left" />
-              </button>
-              <button
-                class="rounded-lg bg-gray-100 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
-                :disabled="currentPage === 1"
-                @click="currentPage--"
-              >
-                <i class="i-lucide-chevron-left" />
-              </button>
-              <span class="px-3 py-1.5 text-sm font-medium text-gray-700 dark:text-gray-300">
-                {{ currentPage }} / {{ totalPages }}
-              </span>
-              <button
-                class="rounded-lg bg-gray-100 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
-                :disabled="currentPage === totalPages"
-                @click="currentPage++"
-              >
-                <i class="i-lucide-chevron-right" />
-              </button>
-              <button
-                class="rounded-lg bg-gray-100 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-200 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
-                :disabled="currentPage === totalPages"
-                @click="currentPage = totalPages"
-              >
-                <i class="i-lucide-chevrons-right" />
-              </button>
-            </div>
+          <!-- 分页控制（底部常驻） -->
+          <div
+            v-if="totalItems > 0"
+            class="mt-3 shrink-0 border-t border-gray-200 pt-2 dark:border-gray-700"
+          >
+            <AppPagination
+              v-model:current-page="currentPage"
+              v-model:page-size="pageSize"
+              :page-sizes="[15, 30, 60]"
+              :total="totalItems"
+            />
           </div>
         </div>
       </div>
@@ -396,10 +390,12 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import AppPagination from '@/components/common/app_pagination.vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
-import { showToast } from '@/libs/tools'
-import { toLocalDateString } from '@/libs/time'
+import { registerModalEscape } from '@/libs/modal_escape'
+import { copyText, showToast } from '@/libs/tools'
+import { formatLocalDateTime, toLocalDateString } from '@/libs/time'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { getDroidAccountByIdApi, updateDroidAccountApi } from '@/libs/http_apis'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
@@ -502,11 +498,14 @@ const filteredApiKeys = computed(() => {
 
 // 计算属性
 const totalItems = computed(() => filteredApiKeys.value.length)
-const totalPages = computed(() => Math.ceil(totalItems.value / pageSize.value))
 const paginatedApiKeys = computed(() => {
   const start = (currentPage.value - 1) * pageSize.value
   const end = start + pageSize.value
   return filteredApiKeys.value.slice(start, end)
+})
+
+watch([statusFilter, searchQuery, searchMode, pageSize], () => {
+  currentPage.value = 1
 })
 
 // 统计数量
@@ -789,53 +788,9 @@ const exportKeys = (type) => {
   showToast(`成功导出 ${keysToExport.length} 个 API Key`, 'success')
 }
 
-// 写入剪贴板（带回退逻辑）
-const writeToClipboard = async (text) => {
-  const canUseClipboardApi =
-    typeof navigator !== 'undefined' &&
-    navigator.clipboard &&
-    typeof navigator.clipboard.writeText === 'function' &&
-    (typeof window === 'undefined' || window.isSecureContext !== false)
-
-  if (canUseClipboardApi) {
-    await navigator.clipboard.writeText(text)
-    return
-  }
-
-  if (typeof document === 'undefined') {
-    throw new Error('clipboard unavailable')
-  }
-
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  textarea.style.pointerEvents = 'none'
-  document.body.appendChild(textarea)
-  textarea.select()
-
-  try {
-    const success = document.execCommand('copy')
-    document.body.removeChild(textarea)
-    if (!success) {
-      throw new Error('execCommand failed')
-    }
-  } catch (error) {
-    document.body.removeChild(textarea)
-    throw error
-  }
-}
-
 // 复制 API Key
 const copyApiKey = async (key) => {
-  try {
-    await writeToClipboard(key)
-    showToast('API Key 已复制', 'success')
-  } catch (error) {
-    console.error('Failed to copy:', error)
-    showToast('复制失败，请手动复制', 'error')
-  }
+  await copyText(key, 'API Key 已复制')
 }
 
 // 复制全部 API Key
@@ -847,11 +802,7 @@ const copyAllApiKeys = async () => {
   copyingAll.value = true
   try {
     const allKeysText = apiKeys.value.map((item) => item.key).join('\n')
-    await writeToClipboard(allKeysText)
-    showToast(`已复制 ${apiKeys.value.length} 条 API Key`, 'success')
-  } catch (error) {
-    console.error('Failed to copy all keys:', error)
-    showToast('复制全部 API Key 失败，请手动复制', 'error')
+    await copyText(allKeysText, `已复制 ${apiKeys.value.length} 条 API Key`)
   } finally {
     copyingAll.value = false
   }
@@ -860,21 +811,18 @@ const copyAllApiKeys = async () => {
 // 格式化时间
 const formatTime = (timestamp) => {
   if (!timestamp) return '-'
-  try {
-    const date = new Date(timestamp)
-    return date.toLocaleString('zh-CN', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit'
-    })
-  } catch (error) {
-    return '-'
-  }
+  return formatLocalDateTime(timestamp, 'YYYY-MM-DD HH:mm') || '-'
 }
 
+let releaseEsc = null
 onMounted(() => {
+  releaseEsc = registerModalEscape(() => emit('close'))
   loadApiKeys()
+})
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
 })
 </script>

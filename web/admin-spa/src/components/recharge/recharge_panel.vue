@@ -80,7 +80,8 @@
           </button>
           <button
             class="text-sm text-gray-500 underline hover:text-gray-700 dark:text-gray-400"
-            @click="handleCancel(order.id, true)"
+            type="button"
+            @click="requestCancel(order.id, order.outTradeNo, true)"
           >
             取消支付
           </button>
@@ -229,7 +230,7 @@
                   {{ o.outTradeNo }}
                 </td>
                 <td class="whitespace-nowrap px-3 py-2 text-sm text-gray-600 dark:text-gray-300">
-                  {{ o.payAmount }}
+                  {{ o.payAmount }} {{ o.currency || 'CNY' }}
                 </td>
                 <td class="whitespace-nowrap px-3 py-2 text-sm text-green-600 dark:text-green-400">
                   ${{ o.quotaAmount }}
@@ -248,7 +249,8 @@
                   <button
                     v-if="o.status === 'pending'"
                     class="text-sm text-red-500 hover:text-red-600"
-                    @click="handleCancel(o.id, false)"
+                    type="button"
+                    @click="requestCancel(o.id, o.outTradeNo, false)"
                   >
                     取消
                   </button>
@@ -258,12 +260,28 @@
 </VirtualTable>
       </div>
     </div>
+
+    <ConfirmModal
+      cancel-text="再想想"
+      confirm-text="确认取消"
+      :message="
+        pendingCancel?.outTradeNo
+          ? `确定取消订单 ${pendingCancel.outTradeNo} 吗？取消后无法继续使用该订单支付。`
+          : '确定取消该笔待支付订单吗？取消后无法继续支付。'
+      "
+      :show="Boolean(pendingCancel)"
+      title="确认取消订单"
+      type="warning"
+      @cancel="pendingCancel = null"
+      @confirm="confirmCancel"
+    />
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 
+import ConfirmModal from '@/components/common/confirm_modal.vue'
 import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
 import { isOk, msgOf, reasonOf } from '@/libs/http_envelope'
@@ -313,6 +331,7 @@ const pay = ref({})
 const orders = ref([])
 const ordersLoading = ref(false)
 const showOrders = ref(false)
+const pendingCancel = ref(null)
 
 let pollTimer = null
 let countdownTimer = null
@@ -346,6 +365,10 @@ const STATUS = {
   pending: ['待支付', 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-300'],
   paid: ['已支付', 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'],
   completed: ['已完成', 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'],
+  expired: ['已过期', 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300'],
+  cancelled: ['已取消', 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300'],
+  failed: ['支付失败', 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'],
+  refunding: ['退款中', 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'],
   refunded: ['已退款', 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300']
 }
 const statusLabel = (s) => (STATUS[s] ? STATUS[s][0] : s)
@@ -488,6 +511,17 @@ const openPayUrl = () => {
   if (pay.value.payUrl) window.open(pay.value.payUrl, '_blank')
 }
 
+const requestCancel = (id, outTradeNo, backToSelect) => {
+  pendingCancel.value = { id, outTradeNo, backToSelect }
+}
+
+const confirmCancel = async () => {
+  const target = pendingCancel.value
+  pendingCancel.value = null
+  if (!target) return
+  await handleCancel(target.id, target.backToSelect)
+}
+
 const handleCancel = async (id, backToSelect) => {
   const res = await withSession((t) => cancelPaymentOrderApi(id, t))
   if (!isOk(res)) return showToast(msgOf(res, '取消失败'), 'error')
@@ -506,6 +540,26 @@ const resetToSelect = () => {
   isCustom.value = false
   customQuota.value = 0
 }
+
+watch(
+  () => props.apiKey,
+  (nextKey, prevKey) => {
+    if (nextKey === prevKey) return
+    clearTimers()
+    token.value = ''
+    balance.value = '0.00'
+    orders.value = []
+    order.value = {}
+    pay.value = {}
+    pendingCancel.value = null
+    payState.value = 'select'
+    if (nextKey) {
+      loadConfig()
+      loadBalance()
+      if (showOrders.value) loadOrders()
+    }
+  }
+)
 
 onMounted(() => {
   if (!props.apiKey) return

@@ -1,10 +1,8 @@
 <template>
-  <div class="flex flex-wrap items-center justify-start gap-3 text-sm text-gray-700 dark:text-gray-200">
-    <div v-if="showTotal" class="text-gray-500 dark:text-gray-400">
-      共 <span class="font-medium text-gray-800 dark:text-gray-100">{{ total }}</span> 条
-    </div>
+  <div class="flex flex-wrap items-center justify-start gap-3 py-1 text-sm text-gray-700 dark:text-gray-200">
     <div class="flex flex-wrap items-center gap-2">
       <button
+        aria-label="上一页"
         class="rounded-lg border border-gray-200 px-3 py-1.5 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-700 dark:hover:bg-gray-800"
         :disabled="currentPage <= 1"
         type="button"
@@ -16,6 +14,7 @@
         {{ currentPage }} / {{ pageCount }}
       </span>
       <button
+        aria-label="下一页"
         class="rounded-lg border border-gray-200 px-3 py-1.5 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-700 dark:hover:bg-gray-800"
         :disabled="currentPage >= pageCount"
         type="button"
@@ -25,14 +24,17 @@
       </button>
       <div v-if="pageSizes?.length" class="w-[7.5rem]">
         <CustomDropdown
-          :model-value="pageSize"
           accent="gray"
           :glow="false"
+          :model-value="pageSize"
           :options="pageSizeOptions"
           size="sm"
           @update:model-value="onSizeChange"
         />
       </div>
+    </div>
+    <div v-if="showTotal" class="text-gray-500 dark:text-gray-400">
+      共 <span class="font-medium text-gray-800 dark:text-gray-100">{{ total }}</span> 条
     </div>
   </div>
 </template>

@@ -72,14 +72,15 @@
             />
           </div>
 
-          <div v-if="shouldShowAccountFilter" class="w-[220px]">
+          <div v-if="showAccountFilter" class="w-[220px]">
             <CustomDropdown
               v-model="filters.accountId"
               accent="purple"
               clearable
+              :disabled="accountDropdownOptions.length === 0"
               icon="i-lucide-server"
               :options="accountDropdownOptions"
-              placeholder="所有账户"
+              :placeholder="accountDropdownOptions.length === 0 ? '暂无可选账户' : '所有账户'"
               searchable
             />
           </div>
@@ -117,8 +118,8 @@
           <i class="i-lucide-inbox text-2xl" />
           <p>暂无记录</p>
         </div>
-        <div v-else class="flex min-h-0 flex-1 flex-col gap-4">
-          <div class="px-4 pb-4">
+        <div v-else class="flex min-h-0 flex-1 flex-col gap-2">
+          <div class="shrink-0 border-b border-gray-200 px-4 py-1 dark:border-gray-800">
             <AppPagination
               v-model:current-page="pagination.currentPage"
               v-model:page-size="pagination.pageSize"
@@ -128,7 +129,13 @@
               @size-change="handleSizeChange"
             />
           </div>
-<VirtualTable class="hidden min-h-0 flex-1 overflow-auto md:block" :class="tableBodyClass" :row-key="(record, index) => buildRecordKey(record, index)" :rows="records">
+<VirtualTable
+            class="hidden min-h-0 flex-1 overflow-auto md:block"
+            :class="tableBodyClass"
+            fill-height
+            :row-key="(record, index) => buildRecordKey(record, index)"
+            :rows="records"
+          >
 <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-800">
               <thead class="sticky top-0 z-[1] bg-gray-50 dark:bg-gray-800">
                 <tr>
@@ -305,7 +312,7 @@ const props = defineProps({
   },
   title: {
     type: String,
-    default: 'API Key 请求详情时间线'
+    default: 'API Key 请求日志'
   },
   showHeader: {
     type: Boolean,
@@ -381,9 +388,6 @@ const apiKeyInfo = reactive({
 
 
 const apiKeyDisplayName = computed(() => apiKeyInfo.name || props.apiKeyName || props.keyId)
-const shouldShowAccountFilter = computed(
-  () => props.showAccountFilter && availableAccounts.value.length > 0
-)
 const dateRangeHint = computed(() => {
   if (!filters.dateRange || filters.dateRange.length !== 2) return ''
   return `${formatDate(filters.dateRange[0])} ~ ${formatDate(filters.dateRange[1])}`
@@ -504,18 +508,28 @@ const syncResponseState = (data) => {
   availableAccounts.value = data.availableFilters?.accounts || []
 }
 
+let fetchSeq = 0
+let suppressFilterWatch = false
+
 const fetchRecords = async (page = pagination.currentPage) => {
   if (!props.keyId) return
 
+  const seq = ++fetchSeq
   loading.value = true
   // request.js 为 resolve-only：失败也 resolve，不会抛异常，必须显式判 isOk
   const response = await props.fetchApi(props.keyId, buildParams(page))
+  if (seq !== fetchSeq) return
   if (!isOk(response)) {
     showToast(`加载请求记录失败：${msgOf(response, '未知错误')}`, 'error')
     loading.value = false
     return
   }
-  syncResponseState(response.data || {})
+  suppressFilterWatch = true
+  try {
+    syncResponseState(response.data || {})
+  } finally {
+    suppressFilterWatch = false
+  }
   loading.value = false
 }
 
@@ -531,11 +545,14 @@ const handleSizeChange = (size) => {
 }
 
 const resetFilters = () => {
+  suppressFilterWatch = true
   filters.model = ''
   filters.accountId = ''
   filters.sortOrder = 'desc'
   pagination.currentPage = 1
   filters.dateRange = buildDateRangePreset('24h')
+  suppressFilterWatch = false
+  fetchRecords(1)
 }
 
 
@@ -611,7 +628,7 @@ const exportCsv = async () => {
       csvRows.push(row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
     })
 
-    const blob = new Blob([csvRows.join('\n')], {
+    const blob = new Blob([`\uFEFF${csvRows.join('\n')}`], {
       type: 'text/csv;charset=utf-8;'
     })
     const url = URL.createObjectURL(blob)
@@ -631,6 +648,7 @@ const exportCsv = async () => {
 watch(
   () => [filters.model, filters.accountId, filters.sortOrder],
   () => {
+    if (suppressFilterWatch) return
     pagination.currentPage = 1
     fetchRecords(1)
   }
@@ -639,6 +657,7 @@ watch(
 watch(
   () => filters.dateRange,
   () => {
+    if (suppressFilterWatch) return
     pagination.currentPage = 1
     fetchRecords(1)
   },
@@ -649,15 +668,21 @@ watch(
   () => props.keyId,
   (nextKeyId, prevKeyId) => {
     if (!nextKeyId || nextKeyId === prevKeyId) return
+    suppressFilterWatch = true
     pagination.currentPage = 1
     filters.model = ''
     filters.accountId = ''
     filters.sortOrder = 'desc'
     filters.dateRange = buildDateRangePreset('24h')
+    suppressFilterWatch = false
+    fetchRecords(1)
   }
 )
 
 onMounted(() => {
+  suppressFilterWatch = true
   filters.dateRange = buildDateRangePreset('24h')
+  suppressFilterWatch = false
+  fetchRecords(1)
 })
 </script>

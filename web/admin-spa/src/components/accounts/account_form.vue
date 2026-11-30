@@ -3474,7 +3474,11 @@ import { ref, computed, watch, onMounted } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import { showToast } from '@/libs/tools'
 import { PLATFORM_ICONS, CLIENT_ICONS } from '@/libs/platform_icons'
-import { toStoreDateTime, localDateTimeInputToISOString } from '@/libs/time'
+import {
+  formatLocalDateTime,
+  toStoreDateTime,
+  localDateTimeInputToISOString
+} from '@/libs/time'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 
@@ -6524,14 +6528,7 @@ const updateAccountCustomExpireAt = () => {
 // 格式化过期日期
 const formatExpireDate = (dateString) => {
   if (!dateString) return ''
-  const date = new Date(dateString)
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
+  return formatLocalDateTime(dateString, 'YYYY-MM-DD HH:mm') || ''
 }
 
 // 组件挂载时获取统一 User-Agent 信息

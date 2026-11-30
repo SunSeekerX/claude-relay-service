@@ -44,6 +44,7 @@ import {
   ensureRemoteCompactionV2BetaHeader,
 } from './relay_openai_compact_v2.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
+import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
 import {
   isNonProtocolUpstreamBody,
@@ -701,23 +702,23 @@ export const handleResponses = async (req, res) => {
       }
     }
 
-    if (isStream) {
-      upstream = await timedUpstreamRequest(req, () =>
-        axios.post(codexEndpoint, outboundBody, {
-          ...axiosConfig,
-          responseType: 'stream',
-        }),
-      )
-    } else {
-      upstream = await timedUpstreamRequest(req, () =>
-        axios.post(codexEndpoint, outboundBody, {
-          ...axiosConfig,
-          responseType: realtimeRoute ? 'arraybuffer' : 'json',
-          // realtime 需要原始状态码/头（含 Location）
-          maxRedirects: 0,
-        }),
-      )
-    }
+    upstream = await sendResponsesWithToolRecovery({
+      body: outboundBody,
+      signal: axiosConfig.signal,
+      timeoutMs: axiosConfig.timeout,
+      isClientGone: () => streamClientGone,
+      send: (body, timeout) => {
+        outboundBody = body
+        return timedUpstreamRequest(req, () =>
+          axios.post(codexEndpoint, body, {
+            ...axiosConfig,
+            timeout,
+            responseType: isStream ? 'stream' : realtimeRoute ? 'arraybuffer' : 'json',
+            ...(!isStream ? { maxRedirects: 0 } : {}),
+          }),
+        )
+      },
+    })
 
     // 被动健康检查：拿到 HTTP 响应即代理传输成功（含 429/4xx/5xx，不归咎代理）
     proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, null)

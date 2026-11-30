@@ -5,7 +5,8 @@
         v-for="toast in toasts"
         :key="toast.id"
         :class="['toast', `toast-${toast.type}`, toast.isVisible ? 'toast-show' : 'toast-hide']"
-        @click="removeToast(toast.id)"
+        @mouseenter="pauseToast(toast)"
+        @mouseleave="resumeToast(toast)"
       >
         <div class="toast-content">
           <div class="toast-icon">
@@ -19,14 +20,23 @@
               {{ toast.message }}
             </div>
           </div>
-          <button class="toast-close" @click.stop="removeToast(toast.id)">
+          <button
+            aria-label="关闭通知"
+            class="toast-close"
+            title="关闭"
+            type="button"
+            @click.stop="removeToast(toast.id)"
+          >
             <i class="i-lucide-x" />
           </button>
         </div>
         <div
           v-if="toast.duration > 0"
           class="toast-progress"
-          :style="{ animationDuration: `${toast.duration}ms` }"
+          :style="{
+            animationDuration: `${toast.duration}ms`,
+            animationPlayState: toast.paused ? 'paused' : 'running'
+          }"
         />
       </div>
     </div>
@@ -60,6 +70,10 @@ const addToast = (message, type = 'info', title = null, duration = 5000) => {
     type,
     title,
     duration,
+    remaining: duration,
+    startedAt: Date.now(),
+    timer: null,
+    paused: false,
     isVisible: false
   }
 
@@ -70,9 +84,10 @@ const addToast = (message, type = 'info', title = null, duration = 5000) => {
     toast.isVisible = true
   }, 10)
 
-  // 自动移除
+  // 自动移除（悬停时暂停，便于阅读与复制错误文案）
   if (duration > 0) {
-    setTimeout(() => {
+    toast.startedAt = Date.now()
+    toast.timer = setTimeout(() => {
       removeToast(id)
     }, duration)
   }
@@ -80,11 +95,32 @@ const addToast = (message, type = 'info', title = null, duration = 5000) => {
   return id
 }
 
+const pauseToast = (toast) => {
+  if (!toast.timer || toast.paused) return
+  clearTimeout(toast.timer)
+  toast.timer = null
+  toast.remaining = Math.max(0, toast.remaining - (Date.now() - toast.startedAt))
+  toast.paused = true
+}
+
+const resumeToast = (toast) => {
+  if (!toast.paused || toast.duration <= 0) return
+  toast.paused = false
+  toast.startedAt = Date.now()
+  toast.timer = setTimeout(() => {
+    removeToast(toast.id)
+  }, Math.max(300, toast.remaining))
+}
+
 // 移除Toast
 const removeToast = (id) => {
   const index = toasts.value.findIndex((toast) => toast.id === id)
   if (index > -1) {
     const toast = toasts.value[index]
+    if (toast.timer) {
+      clearTimeout(toast.timer)
+      toast.timer = null
+    }
     toast.isVisible = false
 
     // 等待动画完成后移除
@@ -155,13 +191,12 @@ defineExpose({
   overflow: hidden;
   position: relative;
   pointer-events: auto;
-  cursor: pointer;
   transform: translateX(100%);
   opacity: 0;
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-:global(.dark) .toast {
+.dark .toast {
   background: var(--bg-gradient-start);
   border: 1px solid var(--border-color);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
@@ -201,15 +236,16 @@ defineExpose({
 
 .toast-title {
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   line-height: 1.4;
   margin-bottom: 4px;
 }
 
 .toast-message {
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   line-height: 1.5;
   word-wrap: break-word;
+  user-select: text;
 }
 
 .toast-close {
@@ -232,7 +268,7 @@ defineExpose({
   color: #6b7280;
 }
 
-:global(.dark) .toast-close:hover {
+.dark .toast-close:hover {
   background: var(--bg-gradient-mid);
   color: var(--text-secondary);
 }
@@ -266,7 +302,7 @@ defineExpose({
   background: #d1fae5;
 }
 
-:global(.dark) .toast-success .toast-icon {
+.dark .toast-success .toast-icon {
   background: #064e3b;
 }
 
@@ -274,7 +310,7 @@ defineExpose({
   color: #065f46;
 }
 
-:global(.dark) .toast-success .toast-title {
+.dark .toast-success .toast-title {
   color: #10b981;
 }
 
@@ -282,7 +318,7 @@ defineExpose({
   color: #047857;
 }
 
-:global(.dark) .toast-success .toast-message {
+.dark .toast-success .toast-message {
   color: #34d399;
 }
 
@@ -300,7 +336,7 @@ defineExpose({
   background: #fee2e2;
 }
 
-:global(.dark) .toast-error .toast-icon {
+.dark .toast-error .toast-icon {
   background: #7f1d1d;
 }
 
@@ -308,7 +344,7 @@ defineExpose({
   color: #991b1b;
 }
 
-:global(.dark) .toast-error .toast-title {
+.dark .toast-error .toast-title {
   color: #ef4444;
 }
 
@@ -316,7 +352,7 @@ defineExpose({
   color: #dc2626;
 }
 
-:global(.dark) .toast-error .toast-message {
+.dark .toast-error .toast-message {
   color: #f87171;
 }
 
@@ -334,7 +370,7 @@ defineExpose({
   background: #fef3c7;
 }
 
-:global(.dark) .toast-warning .toast-icon {
+.dark .toast-warning .toast-icon {
   background: #78350f;
 }
 
@@ -342,7 +378,7 @@ defineExpose({
   color: #92400e;
 }
 
-:global(.dark) .toast-warning .toast-title {
+.dark .toast-warning .toast-title {
   color: #f59e0b;
 }
 
@@ -350,7 +386,7 @@ defineExpose({
   color: #d97706;
 }
 
-:global(.dark) .toast-warning .toast-message {
+.dark .toast-warning .toast-message {
   color: #fbbf24;
 }
 
@@ -368,7 +404,7 @@ defineExpose({
   background: #dbeafe;
 }
 
-:global(.dark) .toast-info .toast-icon {
+.dark .toast-info .toast-icon {
   background: #1e3a8a;
 }
 
@@ -376,7 +412,7 @@ defineExpose({
   color: #1e40af;
 }
 
-:global(.dark) .toast-info .toast-title {
+.dark .toast-info .toast-title {
   color: #3b82f6;
 }
 
@@ -384,7 +420,7 @@ defineExpose({
   color: #2563eb;
 }
 
-:global(.dark) .toast-info .toast-message {
+.dark .toast-info .toast-message {
   color: #60a5fa;
 }
 

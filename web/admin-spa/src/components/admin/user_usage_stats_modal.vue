@@ -1,12 +1,14 @@
 <template>
   <AppDialog
+    body-class="md:flex md:flex-col md:overflow-hidden"
+    fixed-height
     icon="i-lucide-chart-column"
     :model-value="show"
     size="xl"
     :title="`用户使用统计 · ${user?.displayName || user?.username || ''}`"
     @close="emit('close')"
   >
-    <div class="mb-3 flex flex-wrap items-center gap-3">
+    <div class="mb-3 flex shrink-0 flex-wrap items-center gap-3">
       <span class="text-sm t-text-secondary">统计范围</span>
       <div class="w-44">
         <CustomDropdown
@@ -23,7 +25,7 @@
       <i class="i-lucide-loader-circle animate-spin" />正在加载统计...
     </div>
     <template v-else>
-      <div class="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div class="mb-4 grid shrink-0 grid-cols-2 gap-3 lg:grid-cols-4">
         <div class="stat-card">
           <p class="text-sm t-text-secondary">请求数</p>
           <strong>{{ formatNumber(usageStats?.totalRequests ?? 0) }}</strong>
@@ -41,9 +43,15 @@
           <strong>${{ (usageStats?.totalCost ?? 0).toFixed(4) }}</strong>
         </div>
       </div>
-      <h4 class="mb-2 text-sm font-semibold">用户 API Key</h4>
-      <VirtualTable class="admin-table-scroll" :row-key="apiKey => apiKey.id" :rows="userDetails?.apiKeys ?? []">
-<table class="w-full min-w-[640px] text-sm">
+      <h4 class="mb-2 shrink-0 text-sm font-semibold">用户 API Key</h4>
+      <VirtualTable
+        class="admin-table-scroll min-h-0 flex-1"
+        fill-height
+        mobile-fill
+        :row-key="(apiKey) => apiKey.id"
+        :rows="userDetails?.apiKeys ?? []"
+      >
+        <table class="w-full text-sm">
           <thead>
             <tr>
               <th>名称</th>
@@ -79,7 +87,9 @@
                 }}</span>
               </td>
               <td class="text-right">${{ (apiKey.usage?.totalCost ?? 0).toFixed(4) }}</td>
-              <td>{{ apiKey.lastUsedAt ? formatDate(apiKey.lastUsedAt) : '从未使用' }}</td>
+              <td class="whitespace-nowrap">
+                {{ apiKey.lastUsedAt ? formatDate(apiKey.lastUsedAt) : '从未使用' }}
+              </td>
             </tr></VirtualTableRows><tbody v-if="!userDetails?.apiKeys?.length"><tr >
               <td class="admin-empty-state" colspan="6">该用户暂无 API Key</td>
             </tr></tbody>
@@ -128,16 +138,19 @@ const periodOptions = [
 ]
 const usageStats = ref(null)
 const userDetails = ref(null)
+let loadSeq = 0
 
 const loadUsageStats = async () => {
   if (!props.user) return
 
+  const seq = ++loadSeq
   loading.value = true
   try {
     const [statsResponse, userResponse] = await Promise.all([
       getFrontUserUsageStatsApi(props.user.id, { period: selectedPeriod.value }),
       getFrontUserByIdApi(props.user.id)
     ])
+    if (seq !== loadSeq) return
 
     if (isOk(statsResponse)) {
       usageStats.value = dataOf(statsResponse)?.stats
@@ -147,10 +160,11 @@ const loadUsageStats = async () => {
       userDetails.value = dataOf(userResponse)?.user
     }
   } catch (error) {
+    if (seq !== loadSeq) return
     console.error('Failed to load user usage stats:', error)
     showToast('加载使用统计失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

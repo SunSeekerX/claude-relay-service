@@ -2,142 +2,154 @@
   <div class="space-y-6">
     <div class="sm:flex sm:items-center">
       <div class="sm:flex-auto">
-        <h1 class="text-2xl font-semibold text-gray-900 dark:text-gray-100">My API Keys</h1>
+        <h1 class="text-2xl font-semibold text-gray-900 dark:text-gray-100">我的 API Key</h1>
         <p class="mt-2 text-sm text-gray-700 dark:text-gray-200">
-          Manage your API keys to access Claude Relay services
+          管理用于访问中转服务的 API Key，支持查看详情、换 Key 与追踪记录
         </p>
       </div>
       <div class="mt-4 sm:ml-16 sm:mt-0 sm:flex-none">
         <button
           class="inline-flex items-center justify-center rounded-md border border-transparent bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto dark:focus:ring-offset-gray-800"
           :disabled="activeApiKeysCount >= maxApiKeys"
+          type="button"
           @click="showCreateModal = true"
         >
           <i aria-hidden="true" class="i-lucide-plus -ml-1 mr-2 h-4 w-4" />
-          Create API Key
+          新建 API Key
         </button>
       </div>
     </div>
 
-    <!-- API Keys 数量限制提示 -->
+    <!-- API Key 数量限制提示 -->
     <div
       v-if="activeApiKeysCount >= maxApiKeys"
       class="rounded-md border border-yellow-200 bg-yellow-50 p-4 dark:border-yellow-800 dark:bg-yellow-900/20"
     >
       <div class="flex">
         <div class="flex-shrink-0">
-          <i aria-hidden="true" class="i-lucide-triangle-alert h-5 w-5 text-yellow-400" />
+          <i aria-hidden="true" class="i-lucide-triangle-alert h-5 w-5 text-yellow-500" />
         </div>
         <div class="ml-3">
           <p class="text-sm text-yellow-700 dark:text-yellow-300">
-            You have reached the maximum number of API keys ({{ maxApiKeys }}). Please delete an
-            existing key to create a new one.
+            您的可用 API Key 已达到上限（{{ maxApiKeys }} 个）。请先删除不需要的 Key 再新建。
           </p>
         </div>
       </div>
     </div>
 
-    <!-- Loading State -->
+    <!-- 加载中 -->
     <div v-if="loading" class="py-12 text-center">
       <i
         aria-hidden="true"
         class="i-lucide-loader-circle mx-auto h-8 w-8 animate-spin text-blue-600"
       />
-      <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">Loading API keys...</p>
+      <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">正在加载 API Key 列表...</p>
     </div>
 
-    <!-- API Keys List -->
+    <!-- API Key 列表 -->
     <div
       v-else-if="sortedApiKeys.length > 0"
       class="overflow-hidden bg-white shadow sm:rounded-md dark:bg-gray-800"
     >
-      <ul class="divide-y divide-gray-200 dark:divide-gray-700" role="list">
-        <li v-for="apiKey in sortedApiKeys" :key="apiKey.id" class="px-6 py-4">
-          <div class="flex items-center justify-between">
-            <div class="flex items-center">
-              <div class="flex-shrink-0">
+      <ul class="list-none divide-y divide-gray-200 pl-0 dark:divide-gray-700" role="list">
+        <li v-for="apiKey in sortedApiKeys" :key="apiKey.id" class="px-5 py-4">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="flex min-w-0 items-start sm:items-center">
+              <div class="mt-1.5 flex-shrink-0 sm:mt-0">
                 <div
                   :class="[
                     'h-2 w-2 rounded-full',
-                    apiKey.isDeleted === true || apiKey.deletedAt
+                    isKeyDeleted(apiKey)
                       ? 'bg-gray-400'
                       : apiKey.isActive
-                        ? 'bg-green-400'
-                        : 'bg-red-400'
+                        ? 'bg-green-500'
+                        : 'bg-amber-500'
                   ]"
                 ></div>
               </div>
-              <div class="ml-4">
-                <div class="flex items-center">
-                  <p class="text-sm font-medium text-gray-900 dark:text-gray-100">
+              <div class="ml-3.5 min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <p class="truncate text-sm font-medium text-gray-900 dark:text-gray-100">
                     {{ apiKey.name }}
                   </p>
                   <span
-                    v-if="apiKey.isDeleted === true || apiKey.deletedAt"
-                    class="ml-2 inline-flex items-center rounded-full bg-gray-100 px-2.5 py-0.5 text-sm font-medium text-gray-800 dark:bg-gray-700 dark:text-gray-300"
+                    v-if="isKeyDeleted(apiKey)"
+                    class="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-0.5 text-sm font-medium text-gray-800 dark:bg-gray-700 dark:text-gray-300"
                   >
-                    Deleted
+                    已删除
                   </span>
                   <span
                     v-else-if="!apiKey.isActive"
-                    class="ml-2 inline-flex items-center rounded-full bg-red-100 px-2.5 py-0.5 text-sm font-medium text-red-800 dark:bg-red-900/30 dark:text-red-300"
+                    class="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-sm font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
                   >
-                    Deleted
+                    已停用
                   </span>
                 </div>
                 <div class="mt-1">
                   <p class="text-sm text-gray-500 dark:text-gray-400">
-                    {{ apiKey.description || 'No description' }}
+                    {{ apiKey.description || '暂无备注' }}
                   </p>
                   <div
-                    class="mt-1 flex items-center space-x-4 text-sm text-gray-400 dark:text-gray-500"
+                    class="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-500 dark:text-gray-400"
                   >
-                    <span>Created: {{ formatDate(apiKey.createdAt) }}</span>
-                    <span v-if="apiKey.isDeleted === 'true' || apiKey.deletedAt"
-                      >Deleted: {{ formatDate(apiKey.deletedAt) }}</span
+                    <span>创建：{{ formatDate(apiKey.createdAt) || '-' }}</span>
+                    <span v-if="isKeyDeleted(apiKey)"
+                      >删除：{{ formatDate(apiKey.deletedAt) || '-' }}</span
                     >
                     <span v-else-if="apiKey.lastUsedAt"
-                      >Last used: {{ formatDate(apiKey.lastUsedAt) }}</span
+                      >最后使用：{{ formatDate(apiKey.lastUsedAt) }}</span
                     >
-                    <span v-else>Never used</span>
-                    <span
-                      v-if="apiKey.expiresAt && !(apiKey.isDeleted === 'true' || apiKey.deletedAt)"
-                      >Expires: {{ formatDate(apiKey.expiresAt) }}</span
+                    <span v-else>尚未使用</span>
+                    <span v-if="apiKey.expiresAt && !isKeyDeleted(apiKey)"
+                      >过期：{{ formatDate(apiKey.expiresAt) }}</span
                     >
                   </div>
                 </div>
               </div>
             </div>
-            <div class="flex items-center space-x-2">
-              <!-- Usage Stats -->
+            <div class="flex flex-wrap items-center justify-end gap-3">
+              <!-- 用量概览 -->
               <div class="text-right text-sm text-gray-500 dark:text-gray-400">
-                <div>{{ formatNumber(apiKey.usage?.requests || 0) }} requests</div>
-                <div v-if="apiKey.usage?.totalCost">${{ apiKey.usage.totalCost.toFixed(4) }}</div>
+                <div>{{ formatNumber(apiKey.usage?.requests || 0) }} 次请求</div>
+                <div v-if="apiKey.usage?.totalCost">
+                  ${{ Number(apiKey.usage.totalCost).toFixed(4) }}
+                </div>
               </div>
 
-              <!-- Actions -->
-              <div class="flex items-center space-x-1">
-                <button type="button" class="btn btn-secondary rounded-lg border border-solid px-3 py-2 text-sm" :disabled="apiKey.isDeleted === 'true' || !!apiKey.deletedAt" @click="credentialHistory.open(apiKey)">换 Key 记录</button>
-                <button v-if="!apiKey.isDeleted && !apiKey.deletedAt" class="btn btn-secondary" @click="keyRotation.open(apiKey)">更换 Key</button>
+              <!-- 操作 -->
+              <div class="flex flex-wrap items-center gap-1">
                 <button
-                  class="inline-flex items-center rounded border border-transparent p-1 text-gray-400 hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300"
-                  title="View API Key"
+                  class="btn btn-secondary px-2.5 py-1.5 text-sm"
+                  type="button"
                   @click="showApiKey(apiKey)"
                 >
-                  <i aria-hidden="true" class="i-lucide-eye h-4 w-4" />
+                  <i aria-hidden="true" class="i-lucide-eye mr-1" />
+                  详情
                 </button>
-
                 <button
-                  v-if="
-                    !(apiKey.isDeleted === 'true' || apiKey.deletedAt) &&
-                    apiKey.isActive &&
-                    allowUserDeleteApiKeys
-                  "
-                  class="inline-flex items-center rounded border border-transparent p-1 text-red-400 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"
-                  title="Delete API Key"
+                  class="btn btn-secondary px-2.5 py-1.5 text-sm"
+                  :disabled="isKeyDeleted(apiKey)"
+                  type="button"
+                  @click="credentialHistory.open(apiKey)"
+                >
+                  换 Key 记录
+                </button>
+                <button
+                  v-if="!isKeyDeleted(apiKey)"
+                  class="btn btn-secondary px-2.5 py-1.5 text-sm"
+                  type="button"
+                  @click="keyRotation.open(apiKey)"
+                >
+                  更换 Key
+                </button>
+                <button
+                  v-if="!isKeyDeleted(apiKey) && apiKey.isActive && allowUserDeleteApiKeys"
+                  class="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-sm font-medium text-red-600 transition-colors hover:bg-red-100 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-400 dark:hover:bg-red-900/40"
+                  type="button"
                   @click="deleteApiKey(apiKey)"
                 >
-                  <i aria-hidden="true" class="i-lucide-trash-2 h-4 w-4" />
+                  <i aria-hidden="true" class="i-lucide-trash-2 mr-1" />
+                  删除
                 </button>
               </div>
             </div>
@@ -146,28 +158,29 @@
       </ul>
     </div>
 
-    <!-- Empty State -->
+    <!-- 空态 -->
     <div v-else class="py-12 text-center">
       <i
         aria-hidden="true"
         class="i-lucide-key mx-auto h-12 w-12 text-gray-400 dark:text-gray-500"
       />
-      <h3 class="mt-2 text-sm font-medium text-gray-900 dark:text-gray-100">No API keys</h3>
+      <h3 class="mt-2 text-sm font-medium text-gray-900 dark:text-gray-100">暂无 API Key</h3>
       <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-        Get started by creating your first API key.
+        创建一个 API Key 即可开始调用服务。
       </p>
       <div class="mt-6">
         <button
           class="inline-flex items-center rounded-md border border-transparent bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 dark:focus:ring-offset-gray-800"
+          type="button"
           @click="showCreateModal = true"
         >
           <i aria-hidden="true" class="i-lucide-plus -ml-1 mr-2 h-4 w-4" />
-          Create API Key
+          新建 API Key
         </button>
       </div>
     </div>
 
-    <!-- Create API Key Modal -->
+    <!-- 弹窗 -->
     <RotateKeyModal ref="keyRotation" mode="user" @rotated="loadApiKeys" />
     <CustomerCredentialHistoryModal ref="credentialHistory" mode="user" />
     <CreateApiKeyModal
@@ -176,20 +189,19 @@
       @created="handleApiKeyCreated"
     />
 
-    <!-- View API Key Modal -->
     <ViewApiKeyModal
       :api-key="selectedApiKey"
       :show="showViewModal"
       @close="showViewModal = false"
     />
 
-    <!-- Confirm Delete Modal -->
     <ConfirmModal
-      confirm-class="bg-red-600 hover:bg-red-700"
-      confirm-text="Delete"
-      :message="`Are you sure you want to delete '${selectedApiKey?.name}'? This action cannot be undone.`"
+      cancel-text="取消"
+      confirm-text="确认删除"
+      :message="`确定删除 API Key「${selectedApiKey?.name || ''}」吗？删除后该 Key 将立即失效。`"
       :show="showDeleteModal"
-      title="Delete API Key"
+      title="删除 API Key"
+      type="danger"
       @cancel="showDeleteModal = false"
       @confirm="handleDeleteConfirm"
     />
@@ -199,7 +211,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useUserStore } from '@/stores/user'
-import { isOk } from '@/libs/http_envelope'
+import { isOk, msgOf } from '@/libs/http_envelope'
 import { showToast, formatNumber, formatDate } from '@/libs/tools'
 import CreateApiKeyModal from './create_api_key_modal.vue'
 import ViewApiKeyModal from './view_api_key_modal.vue'
@@ -222,27 +234,28 @@ const showViewModal = ref(false)
 const showDeleteModal = ref(false)
 const selectedApiKey = ref(null)
 
-// Computed property to sort API keys by creation time (descending - newest first)
+const isKeyDeleted = (key) =>
+  key?.isDeleted === true || key?.isDeleted === 'true' || Boolean(key?.deletedAt)
+
 const sortedApiKeys = computed(() => {
   return [...apiKeys.value].sort((a, b) => {
     const dateA = new Date(a.createdAt)
     const dateB = new Date(b.createdAt)
-    return dateB - dateA // Descending order
+    return dateB - dateA
   })
 })
 
-// Computed property to count only active (non-deleted) API keys
 const activeApiKeysCount = computed(() => {
-  return apiKeys.value.filter((key) => !(key.isDeleted === 'true' || key.deletedAt)).length
+  return apiKeys.value.filter((key) => !isKeyDeleted(key)).length
 })
 
 const loadApiKeys = async () => {
   loading.value = true
   try {
-    apiKeys.value = await userStore.getUserApiKeys(true) // Include deleted keys
+    apiKeys.value = await userStore.getUserApiKeys(true)
   } catch (error) {
     console.error('Failed to load API keys:', error)
-    showToast('Failed to load API keys', 'error')
+    showToast('加载 API Key 列表失败', 'error')
   } finally {
     loading.value = false
   }
@@ -263,12 +276,14 @@ const handleDeleteConfirm = async () => {
     const result = await userStore.deleteApiKey(selectedApiKey.value.id)
 
     if (isOk(result)) {
-      showToast('API key deleted successfully', 'success')
+      showToast('API Key 已删除', 'success')
       await loadApiKeys()
+    } else {
+      showToast(msgOf(result, '删除 API Key 失败'), 'error')
     }
   } catch (error) {
     console.error('Failed to delete API key:', error)
-    showToast('Failed to delete API key', 'error')
+    showToast('删除 API Key 失败', 'error')
   } finally {
     showDeleteModal.value = false
     selectedApiKey.value = null

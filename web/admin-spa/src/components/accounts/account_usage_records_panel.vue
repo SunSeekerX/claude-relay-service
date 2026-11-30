@@ -151,7 +151,7 @@
         <p>暂无记录</p>
       </div>
       <div v-else class="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <div class="shrink-0 border-t border-gray-200 px-3 py-2 dark:border-gray-800">
+        <div class="shrink-0 border-b border-gray-200 px-3 py-1 dark:border-gray-800">
           <AppPagination
             v-model:current-page="pagination.currentPage"
             v-model:page-size="pagination.pageSize"
@@ -161,7 +161,13 @@
             @size-change="handleSizeChange"
           />
         </div>
-<VirtualTable class="usage-table-scroll hidden min-h-0 flex-1 md:block" :class="tableBodyClass" :row-key="record => record.timestamp + record.model + (record.requestId || '')" :rows="records">
+<VirtualTable
+          class="usage-table-scroll hidden min-h-0 flex-1 md:block"
+          :class="tableBodyClass"
+          fill-height
+          :row-key="(record) => record.timestamp + record.model + (record.requestId || '')"
+          :rows="records"
+        >
 <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-800">
             <thead class="sticky top-0 z-10 bg-gray-50 dark:bg-gray-800">
               <tr>
@@ -224,7 +230,10 @@
                 <td class="whitespace-nowrap px-3 py-2 text-sm text-gray-800 dark:text-gray-100">
                   {{ formatDate(record.timestamp) }}
                 </td>
-                <td class="max-w-[160px] truncate px-3 py-2 text-sm font-medium text-gray-800 dark:text-gray-100">
+                <td
+                  class="max-w-[180px] truncate px-3 py-2 text-sm font-medium text-gray-800 dark:text-gray-100"
+                  :title="record.apiKeyName || record.apiKeyId || '未知 Key'"
+                >
                   {{ record.apiKeyName || record.apiKeyId || '未知 Key' }}
                 </td>
                 <td class="whitespace-nowrap px-3 py-2 text-sm text-gray-800 dark:text-gray-100">
@@ -537,17 +546,27 @@ const syncResponseState = (data) => {
   availableApiKeys.value = data.availableFilters?.apiKeys || []
 }
 
+let fetchSeq = 0
+let suppressFilterWatch = false
+
 const fetchRecords = async (page = pagination.currentPage) => {
   if (!props.accountId) return
+  const seq = ++fetchSeq
   loading.value = true
   // request.js 为 resolve-only：失败也 resolve，不会抛异常，必须显式判 isOk
   const response = await resolveFetchApi()(props.accountId, buildParams(page))
+  if (seq !== fetchSeq) return
   if (!isOk(response)) {
     showToast(`加载请求记录失败：${msgOf(response, '未知错误')}`, 'error')
     loading.value = false
     return
   }
-  syncResponseState(response.data || {})
+  suppressFilterWatch = true
+  try {
+    syncResponseState(response.data || {})
+  } finally {
+    suppressFilterWatch = false
+  }
   loading.value = false
 }
 
@@ -563,11 +582,13 @@ const handleSizeChange = (size) => {
 }
 
 const resetFilters = () => {
+  suppressFilterWatch = true
   filters.model = ''
   filters.apiKeyId = ''
   filters.dateRange = null
   filters.sortOrder = 'desc'
   pagination.currentPage = 1
+  suppressFilterWatch = false
   fetchRecords(1)
 }
 
@@ -632,7 +653,7 @@ const exportCsv = async () => {
       csvRows.push(row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
     })
 
-    const blob = new Blob([csvRows.join('\n')], {
+    const blob = new Blob([`\uFEFF${csvRows.join('\n')}`], {
       type: 'text/csv;charset=utf-8;'
     })
     const url = URL.createObjectURL(blob)
@@ -652,6 +673,7 @@ const exportCsv = async () => {
 watch(
   () => [filters.model, filters.apiKeyId, filters.sortOrder],
   () => {
+    if (suppressFilterWatch) return
     pagination.currentPage = 1
     fetchRecords(1)
   }
@@ -660,6 +682,7 @@ watch(
 watch(
   () => filters.dateRange,
   () => {
+    if (suppressFilterWatch) return
     pagination.currentPage = 1
     fetchRecords(1)
   },
@@ -669,6 +692,7 @@ watch(
 watch(
   () => [props.accountId, props.platform],
   () => {
+    suppressFilterWatch = true
     filters.model = ''
     filters.apiKeyId = ''
     filters.dateRange = null
@@ -677,6 +701,7 @@ watch(
     accountInfo.id = props.accountId
     accountInfo.name = props.accountName || ''
     accountInfo.platform = props.platform || ''
+    suppressFilterWatch = false
     fetchRecords(1)
   }
 )
@@ -700,7 +725,6 @@ onMounted(() => {
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.06);
 }
 
-:global(.dark) .usage-table-scroll thead th,
 .dark .usage-table-scroll thead th {
   background: rgb(31 41 55);
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06);

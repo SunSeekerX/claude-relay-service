@@ -1,7 +1,7 @@
 // Responses WS/HTTP 工具调用修复
 // - 补齐残缺 function_call 参数 JSON
-// - 去掉空 name / 非法 call_id
-// - 保证 function_call_output 能对上 call_id
+// - 保留原始 name / call_id,由目标协议验证真正的关联错误
+// - 无 call_id 的命名通知保留,仅在上游明确拒绝后按共享契约转换
 // - 禁止改写 custom 工具；禁止向下游发送内部字段
 
 import { isPlainObject } from '../../common/common_helper.js'
@@ -61,20 +61,12 @@ const normalizeFunctionCallItem = (item) => {
     return item
   }
   const next = { ...item, type: 'function_call' }
-  if (!next.name || typeof next.name !== 'string') {
-    return null
-  }
-  if (!next.call_id && next.id) {
-    next.call_id = next.id
-  }
-  if (!next.call_id || typeof next.call_id !== 'string') {
-    next.call_id = `call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
-  }
+  // Item IDs and call IDs have different semantics; preserve missing IDs for native validation.
   next.arguments = normalizeArguments(next.arguments ?? next.input ?? next.parameters)
   return next
 }
 
-const normalizeFunctionCallOutput = (item, _knownCallIds) => {
+const normalizeFunctionCallOutput = (item) => {
   if (!isPlainObject(item)) {
     return item
   }
@@ -84,9 +76,6 @@ const normalizeFunctionCallOutput = (item, _knownCallIds) => {
   const next = { ...item, type: 'function_call_output' }
   if (!next.call_id && next.tool_call_id) {
     next.call_id = next.tool_call_id
-  }
-  if (!next.call_id || typeof next.call_id !== 'string') {
-    return null
   }
   // 不匹配也不打内部字段——严格上游会拒 _crs_*
   if (next.output === undefined && next.content !== undefined) {
@@ -111,7 +100,6 @@ const repairInputItems = (items) => {
   if (!Array.isArray(items)) {
     return items
   }
-  const knownCallIds = new Set()
   const out = []
   for (const item of items) {
     if (!isPlainObject(item)) {
@@ -128,12 +116,11 @@ const repairInputItems = (items) => {
       if (!fixed) {
         continue
       }
-      knownCallIds.add(fixed.call_id)
       out.push(fixed)
       continue
     }
     if (item.type === 'function_call_output' || item.type === 'tool_result') {
-      const fixed = normalizeFunctionCallOutput(item, knownCallIds)
+      const fixed = normalizeFunctionCallOutput(item)
       if (!fixed) {
         continue
       }

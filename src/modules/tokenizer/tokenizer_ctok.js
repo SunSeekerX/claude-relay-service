@@ -1,23 +1,39 @@
-// Ported from llysc ctok 1.3.0 implementation; upstream license: resources/tokenizers/embedded/LICENSE.ctok.
+// Ported from sanderland/ctok 1.4.0 implementation; upstream license: resources/tokenizers/embedded/LICENSE.ctok.
 import { fileURLToPath } from 'node:url'
-// Claude min-cost tiling 计数(对齐 server_go/pkg/ctok + sanderland/ctok)
-// 仅 count 相等;词表与 Go embed 同源(./data/pieces_*.json)
-// DEC_20260810_000000 E2:Nest 与 Go 同步换尺,替换 @anthropic-ai/tokenizer 旧 BPE
+// Claude min-cost tiling 计数(对齐 sanderland/ctok 1.4.0)
+// 仅 count 相等;词表同源(./data/pieces_*.json)
 import { readFileSync } from 'node:fs'
 import { join } from 'path'
 import { createHash } from 'node:crypto'
-export const ctokVersion = '1.3.0'
-export const ctokCountProfile = 'claude_content_ctok_1_3_0'
-// 结构标记(U+FDD0-FDD4 非字符);码位用 \u 写,禁止再被半角替换吞成空串
+export const ctokVersion = '1.4.0'
+export const ctokCountProfile = 'claude_content_ctok_1_4_0'
+// 结构标记(U+FDD0-FDD6 非字符);码位用 \u 写,禁止再被半角替换吞成空串
 const BOW = '\uFDD0'
 const EOW = '\uFDD1'
 const SHIFT = '\uFDD3'
 const CAPS = '\uFDD4'
-const MARKERS = new Set([BOW, EOW, SHIFT, CAPS])
+const HUMAN = '\uFDD5'
+const ASSISTANT = '\uFDD6'
+const TURN_GLYPHS = new Set([HUMAN, ASSISTANT])
+const MARKERS = new Set([BOW, EOW, SHIFT, CAPS, HUMAN, ASSISTANT])
 const BOW_ATOM = '\u27E8bow\u27E9'
 const EOW_ATOM = '\u27E8eow\u27E9'
 const SHIFT_ATOM = '\u27E8shift\u27E9'
 const CAPS_ATOM = '\u27E8caps\u27E9'
+const HUMAN_ATOM = '\u27E8human\u27E9'
+const ASSISTANT_ATOM = '\u27E8assistant\u27E9'
+const NEW_CASE_PAIRS = {
+  '\u1C89': '\u1C8A',
+  '\uA7CB': '\u0264',
+  '\uA7CC': '\uA7CD',
+  '\uA7DA': '\uA7DB',
+  '\uA7DC': '\u019B',
+}
+const NEW_LOWER = new Set(Object.values(NEW_CASE_PAIRS))
+const NEW_CASED = new Set([...Object.keys(NEW_CASE_PAIRS), ...NEW_LOWER])
+const NAMESPACE_RE = /(?<=<)(\/?)\/?antml:(?:\/?antml:)*(?=[^<>])/gi
+const TURN_RE = /(?<=\n\n)(human|assistant):/gi
+const TURN_ATOMS = { human: HUMAN, assistant: ASSISTANT }
 const FAMILIES = [
   {
     name: 'v4.8',
@@ -37,6 +53,7 @@ const FAMILIES = [
     foldQuotes: false,
     allcapsMin: 0,
     frameBow: false,
+    turnMarkers: false,
     frameTail: 'ladder',
     frameStrip: '\n',
   },
@@ -50,6 +67,7 @@ const FAMILIES = [
     foldQuotes: false,
     allcapsMin: 0,
     frameBow: true,
+    turnMarkers: true,
     frameTail: 'ladder',
     frameStrip: '\n',
   },
@@ -63,6 +81,7 @@ const FAMILIES = [
     foldQuotes: true,
     allcapsMin: 4,
     frameBow: true,
+    turnMarkers: true,
     frameTail: 'ladder',
     frameStrip: '\n',
   },
@@ -562,7 +581,7 @@ const ALPHABETIC = /\p{Alphabetic}/u
 const SELECTOR = (cp) => cp >= 0xfe00 && cp <= 0xfe0f
 const literalMarker = (ch) => {
   const cp = ch.codePointAt(0)
-  return cp >= 0xe000 && cp <= 0xe004 ? String.fromCodePoint(0xfdd0 + cp - 0xe000) : ch
+  return cp >= 0xe000 && cp <= 0xe006 ? String.fromCodePoint(0xfdd0 + cp - 0xe000) : ch
 }
 const isSeparator = (ch) =>
   ch.codePointAt(0) < 0x10000 && MARK.test(ch) && !SELECTOR(ch.codePointAt(0)) && !ALPHABETIC.test(ch)
@@ -598,6 +617,12 @@ const isHardCp = (cp) =>
   cp === 0x303b ||
   cp === 0x303c
 const classify = (ch) => {
+  if (TURN_GLYPHS.has(ch)) {
+    return 'turn'
+  }
+  if (NEW_CASED.has(ch)) {
+    return 'wordy'
+  }
   const cp = ch.codePointAt(0)
   if (cp < 128) {
     if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) {
@@ -610,9 +635,6 @@ const classify = (ch) => {
       return 'space'
     }
     return cp >= 33 && cp <= 126 ? 'punct' : 'hard'
-  }
-  if (cp === 0x1c89 || cp === 0x1c8a || cp === 0xa7cb || cp === 0x0264) {
-    return 'wordy'
   }
   if (/\p{Z}/u.test(ch)) {
     return 'space'
@@ -642,20 +664,19 @@ const classify = (ch) => {
 const marksLikePunct = (character) => {
   const ch = literalMarker(character),
     cp = ch.codePointAt(0)
-  if (cp >= 0x10000) {
+  if (cp >= 0x10000 || NEW_CASED.has(ch)) {
     return false
   }
-  if (isSeparator(ch) || !inRanges(cp, REFERENCE_ASSIGNED)) {
-    return true
-  }
-  if (cp >= 0x3001 && cp <= 0x303f && (/\p{P}/u.test(ch) || '〄〒〓〠〶〷〾〿'.includes(ch))) {
+  if (cp >= 0xd7a4 && cp <= 0xd7af) {
     return false
   }
-  return /[\p{P}\p{S}\p{Cf}\p{Cn}]/u.test(ch)
+  if (cp >= 0x3001 && cp <= 0x303f && (/[\p{P}\p{M}]/u.test(ch) || '〄〒〓〠〶〷〾〿'.includes(ch))) {
+    return false
+  }
+  return isSeparator(ch) || !inRanges(cp, REFERENCE_ASSIGNED) || /[\p{P}\p{S}\p{Cf}\p{Cn}]/u.test(ch)
 }
 const digitBorder = (ch) =>
   ch.codePointAt(0) < 0x10000 && (/\p{No}/u.test(ch) || (ch.codePointAt(0) >= 128 && /\p{Nd}/u.test(ch)))
-const digitRun = (body) => /^(?:\p{Nd}+|\p{No}+)$/u.test(body)
 const firstChar = (body) => String.fromCodePoint(body.codePointAt(0))
 const lastChar = (body) => {
   const end = body.length - 1,
@@ -663,10 +684,10 @@ const lastChar = (body) => {
   return unit >= 0xdc00 && unit <= 0xdfff && end > 0 ? body.slice(end - 1) : body.slice(end)
 }
 const hardKind = (ch) => (marksLikePunct(ch) ? 1 : digitBorder(ch) ? 2 : 0)
-const hardBow = (body) => SELECTOR(body.codePointAt(0)) || marksLikePunct(firstChar(body))
-const hardEow = (body) => SELECTOR(lastChar(body).codePointAt(0)) || marksLikePunct(lastChar(body))
-const digitBow = (body) => digitRun(body) && digitBorder(firstChar(body))
-const digitEow = (body) => digitRun(body) && digitBorder(lastChar(body))
+const hardBow = (body) =>
+  SELECTOR(body.codePointAt(0)) || marksLikePunct(firstChar(body)) || digitBorder(firstChar(body))
+const hardEow = (body) =>
+  SELECTOR(lastChar(body).codePointAt(0)) || marksLikePunct(lastChar(body)) || digitBorder(lastChar(body))
 const parseMarked = (publicForm) => {
   if (!publicForm.includes('\u27E8')) {
     return publicForm
@@ -713,6 +734,12 @@ const parseMarked = (publicForm) => {
     } else if (atom === CAPS_ATOM) {
       flush()
       out += CAPS
+    } else if (atom === HUMAN_ATOM) {
+      flush()
+      out += HUMAN
+    } else if (atom === ASSISTANT_ATOM) {
+      flush()
+      out += ASSISTANT
     } else {
       const inner = chars.slice(i + 1, end).join('')
       if (inner.length === 4 && /^0x/i.test(inner)) {
@@ -742,6 +769,60 @@ const nfc = (text, foldQuotes) => {
     value = value.replace(/[\u2018\u2019\u201C\u201D]/g, (ch) => QUOTE_FOLD[ch])
   }
   return value.replace(/[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F]/g, ' ')
+}
+const escapeLiteralMarkers = (text) =>
+  text.replace(/[\uFDD0-\uFDD6]/g, (ch) => String.fromCodePoint(0xe000 + ch.charCodeAt(0) - 0xfdd0))
+const prepare = (text, family) => {
+  const cleaned = text.replace(NAMESPACE_RE, '$1')
+  if (!family.turnMarkers) {
+    return escapeLiteralMarkers(nfc(cleaned, family.foldQuotes))
+  }
+  const parts = cleaned.split(TURN_RE)
+  let out = ''
+  for (let i = 0; i < parts.length; i++) {
+    out += i % 2 === 1 ? TURN_ATOMS[parts[i].toLowerCase()] : escapeLiteralMarkers(nfc(parts[i], family.foldQuotes))
+  }
+  return out
+}
+const isValidUtf8Prefix = (bytes) => {
+  if (bytes.length === 0 || bytes.length > 3) {
+    return false
+  }
+  const b0 = bytes[0]
+  let expected
+  if (b0 >= 0xc2 && b0 <= 0xdf) {
+    expected = 2
+  } else if (b0 >= 0xe0 && b0 <= 0xef) {
+    expected = 3
+  } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+    expected = 4
+  } else {
+    return false
+  }
+  if (bytes.length >= expected) {
+    return false
+  }
+  for (let i = 1; i < bytes.length; i++) {
+    const b = bytes[i]
+    if (b < 0x80 || b > 0xbf) {
+      return false
+    }
+    if (i === 1) {
+      if (b0 === 0xe0 && b < 0xa0) {
+        return false
+      }
+      if (b0 === 0xed && b >= 0xa0) {
+        return false
+      }
+      if (b0 === 0xf0 && b < 0x90) {
+        return false
+      }
+      if (b0 === 0xf4 && b >= 0x90) {
+        return false
+      }
+    }
+  }
+  return true
 }
 const tokCache = new Map()
 const familyCacheKey = (family) => family.name + (family.frameTail === 'free' ? ':opus5' : '')
@@ -773,8 +854,12 @@ const loadTok = (fam) => {
   for (const [group, entries] of Object.entries(doc.tokens)) {
     for (const publicForm of Object.keys(entries)) {
       if (group === 'bytes_fallback') {
-        byteTokens.add(publicForm.toLowerCase())
-        maxByteLen = Math.max(maxByteLen, publicForm.length / 2)
+        const hex = publicForm.toLowerCase()
+        if (!/^(?:[0-9a-f]{2})+$/.test(hex) || !isValidUtf8Prefix(Buffer.from(hex, 'hex'))) {
+          throw new Error(`bytes_fallback 包含无效的 UTF-8 前缀: ${publicForm}`)
+        }
+        byteTokens.add(hex)
+        maxByteLen = Math.max(maxByteLen, hex.length / 2)
         continue
       }
       if (group === 'contractions') {
@@ -852,35 +937,19 @@ const resolveFamily = (model) => {
     ) ?? null
   )
 }
-const minTile = (n, costFn, maxLen) => {
-  const INF = 1e15
-  const best = new Array(n + 1).fill(INF)
-  best[0] = 0
-  for (let i = 1; i <= n; i++) {
-    const start = Math.max(0, i - maxLen)
-    for (let j = start; j < i; j++) {
-      const c = costFn(j, i)
-      if (c !== null && c !== undefined && best[j] + c < best[i]) {
-        best[i] = best[j] + c
-      }
-    }
-  }
-  return best[n]
-}
 const byteCost = (tok, ch) => {
   if (tok.unitPieces.has(ch)) {
     return 1
   }
   const bs = Buffer.from(ch, 'utf8')
-  // 简化:逐字节 floor(与完整 byte-prefix DP 在常见 CJK 上同为每字节 1;有 prefix 时略高估可接受,后续可换完整 DP)
-  // 为对齐 Go,做完整 min-tile on bytes
-  const costFn = (j, i) => {
-    if (i - j === 1) {
-      return 1
+  let end = 0
+  for (let i = bs.length; i >= 1; i--) {
+    if (tok.byteTokens.has(bs.subarray(0, i).toString('hex'))) {
+      end = i
+      break
     }
-    return tok.byteTokens.has(bs.subarray(j, i).toString('hex')) ? 1 : null
   }
-  return minTile(bs.length, costFn, tok.maxByteLen)
+  return (end > 0 ? 1 : 0) + (bs.length - end)
 }
 const charCost = (tok, ch) => {
   if (MARKERS.has(ch)) {
@@ -898,36 +967,37 @@ const charCost = (tok, ch) => {
   tok.charCost.set(ch, value)
   return value
 }
-const lowerRune = (ch) =>
-  ch === '\u03F4' ? ch : ch === '\u1C89' ? '\u1C8A' : ch === '\uA7CB' ? '\u0264' : ch.toLowerCase()
+const lowerRune = (ch) => (ch === '\u03F4' ? ch : (NEW_CASE_PAIRS[ch] ?? ch.toLowerCase()))
 const isUpperRune = (ch) =>
-  ch !== '\u03F4' && lowerRune(ch) !== ch && (ch === '\u1C89' || ch === '\uA7CB' || /\p{Uppercase}/u.test(ch))
-const isLowerRune = (ch) => ch === '\u1C8A' || ch === '\u0264' || /\p{Lowercase}/u.test(ch)
-const lowerSpan = (span, keepDottedI = false) => {
+  ch !== '\u03F4' &&
+  lowerRune(ch) !== ch &&
+  (Object.prototype.hasOwnProperty.call(NEW_CASE_PAIRS, ch) || /\p{Uppercase}/u.test(ch))
+const isLowerRune = (ch) => NEW_LOWER.has(ch) || /\p{Lowercase}/u.test(ch)
+const lowerSpan = (span, keepExceptions = false) => {
   let out = ''
   for (const ch of span) {
-    out += keepDottedI && ch === '\u0130' ? ch : lowerRune(ch)
+    out += keepExceptions && (ch === '\u0130' || ch === '\u1E9E') ? ch : lowerRune(ch)
   }
   return out
 }
 const markCase = (span, family, headMark = false) => {
-  if (!span || headMark || span.includes('\u1E9E')) {
+  if (!span || headMark) {
     return span
   }
   const first = firstChar(span)
-  if (family.allcapsMin === 0 && !isUpperRune(first)) {
-    return span
-  }
-  if (span.includes('\u0130')) {
-    if (!isUpperRune(first) || first === '\u0130') {
+  if (span.includes('\u0130') || span.includes('\u1E9E')) {
+    if (!isUpperRune(first) || first === '\u0130' || first === '\u1E9E') {
       return span
     }
     for (const ch of span.slice(first.length)) {
-      if (ch !== '\u0130' && isUpperRune(ch)) {
+      if (ch !== '\u0130' && ch !== '\u1E9E' && isUpperRune(ch)) {
         return span
       }
     }
     return SHIFT + lowerSpan(span, true)
+  }
+  if (family.allcapsMin === 0 && !isUpperRune(first)) {
+    return span
   }
   let allUpper = true,
     hasCased = false,
@@ -947,11 +1017,7 @@ const markCase = (span, family, headMark = false) => {
       tailUpper = true
     }
     length++
-    if (
-      (/[\p{L}\p{M}]/u.test(ch) || '\u1C89\u1C8A\uA7CB\u0264'.includes(ch)) &&
-      !lower &&
-      (!upper || lowerRune(ch) === ch)
-    ) {
+    if ((/[\p{L}\p{M}]/u.test(ch) || NEW_CASED.has(ch)) && !lower && (!upper || lowerRune(ch) === ch)) {
       unlowerable = true
     }
   }
@@ -967,6 +1033,12 @@ const readRun = (reader, target) => {
   const start = reader.at,
     first = String.fromCodePoint(reader.text.codePointAt(start))
   let cls = classify(first)
+  if (cls === 'turn') {
+    reader.at += first.length
+    target.cls = 'punct'
+    target.text = `${first}:`
+    return true
+  }
   if (cls === 'wordy' && isStrayMark(first)) {
     cls = 'stray'
   }
@@ -987,10 +1059,9 @@ const readRun = (reader, target) => {
   target.text = reader.text.slice(start, reader.at)
   return true
 }
-const takesRightBorder = (run) =>
-  run.cls === 'punct' || hardEow(run.text) || ((run.cls === 'digit' || run.cls === 'hard') && digitEow(run.text))
-const streamNorm = (normalized, family, rawHeadSpace = true) => {
-  let text = normalized.replace(/[\uFDD0-\uFDD4]/g, (ch) => String.fromCodePoint(0xe000 + ch.charCodeAt(0) - 0xfdd0))
+const takesRightBorder = (run) => run.cls === 'punct' || hardEow(run.text)
+const streamNorm = (normalized, family, rawHeadSpace = true, protectedMarkers = false) => {
+  let text = protectedMarkers ? normalized : escapeLiteralMarkers(normalized)
   if (family.frameTail !== 'free') {
     text = text.replace(/\n+$/, '')
   }
@@ -1013,7 +1084,6 @@ const streamNorm = (normalized, family, rawHeadSpace = true) => {
       current.cls === 'punct' ||
       current.cls === 'stray' ||
       hardBow(current.text) ||
-      ((current.cls === 'digit' || current.cls === 'hard') && digitBow(current.text)) ||
       (current.cls === 'space' && current.text.startsWith(' ')))
   let out = !hasBow && family.frameBow ? (headQuote ? ' ' : BOW) : ''
   for (let index = 0; ; index++) {
@@ -1043,8 +1113,6 @@ const streamNorm = (normalized, family, rawHeadSpace = true) => {
         (leftSpace && !opensWord && (cls === 'punct' || hardBow(body)) ? BOW : '') +
         body +
         (rightSpace && (cls === 'punct' || hardEow(body)) ? EOW : '')
-    } else if ((cls === 'digit' || cls === 'hard') && digitRun(body)) {
-      out += (leftSpace && digitBow(body) ? BOW : '') + body + (rightSpace && digitEow(body) ? EOW : '')
     } else {
       out += body
     }
@@ -1092,10 +1160,10 @@ const tile = (text, tok) => {
   if (tok.fam.frameTail === 'free') {
     text = text.replace(/[ \t\n\r\f\v]+$/, '')
   }
-  const normalized = nfc(text, tok.fam.foldQuotes),
+  const normalized = prepare(text, tok.fam),
     stripped = normalized.replace(/\n+$/, '')
   const tail = tok.fam.frameTail === 'free' ? 0 : frameTail(normalized.length - stripped.length, tok)
-  const stream = streamNorm(normalized, tok.fam, text.startsWith(' '))
+  const stream = streamNorm(normalized, tok.fam, text.startsWith(' '), true)
   return stream ? countVocab(Array.from(stream), tok) + tail : tail
 }
 // countContentCtok 正文 token 数(不含 message_overhead).
@@ -1112,7 +1180,7 @@ export const ctokModelCoverage = (pieces) => {
   ]
   const notes = {
     v3: '无版本的 Claude 名称也会回落到此档，不代表已逐型号验证。',
-    'v4.7': 'ctok 1.3.0 的 4.7 家族规则；历史官方样本可离线核对，不代表任意请求均精确。',
+    'v4.7': 'ctok 1.4.0 的 4.7 家族规则；历史官方样本可离线核对，不代表任意请求均精确。',
     'v4.8': '4.8 及 5.x 共用词表；额外保留已验证的 Opus 5 尾部空白特例并隔离缓存。Opus 5.5 的两 token 帧差异尚未建模。',
   }
   const formatVersion = (version) => (version[1] === 0 ? String(version[0]) : version.join('.'))

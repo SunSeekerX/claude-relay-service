@@ -78,7 +78,7 @@ const periodLabel = computed(
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   overflow: hidden;
 }
-:global(.dark) .card {
+.dark .card {
   border-color: rgb(55 65 81);
 }
 </style>

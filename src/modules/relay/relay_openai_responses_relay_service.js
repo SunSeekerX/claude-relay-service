@@ -23,6 +23,7 @@ import { applyOpenAIServiceTierAlias } from './relay_openai_compact_v2.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
 import { extractMultipartFormField, rewriteMultipartFormField } from './relay_multipart_form_field.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
+import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { createStreamBackpressure } from '../../common/stream_helper.js'
 import { getMappedModelName } from '../../common/common_helper.js'
@@ -261,9 +262,21 @@ class OpenAIResponsesRelayService {
       })
 
       // 发送请求
-      startUpstreamTiming(req)
-      const response = await axios(requestOptions)
-      finishUpstreamTiming(req, { headersOnly: requestOptions.responseType === 'stream' })
+      const response = await sendResponsesWithToolRecovery({
+        body: outboundBody,
+        signal: abortController.signal,
+        timeoutMs: requestOptions.timeout,
+        isClientGone: () => req._crsClientGone === true,
+        send: async (body, timeout) => {
+          outboundBody = body
+          requestOptions.data = body
+          requestOptions.timeout = timeout
+          startUpstreamTiming(req)
+          const result = await axios(requestOptions)
+          finishUpstreamTiming(req, { headersOnly: requestOptions.responseType === 'stream' })
+          return result
+        },
+      })
 
       // DEC_20260905_194420 上游响应头挂到 req，供 request detail 落 upstreamRequestId
       if (req && typeof req === 'object') {

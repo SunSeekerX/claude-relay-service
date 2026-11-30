@@ -1,4 +1,5 @@
 import os from 'node:os'
+import { formatDateWithTimezone } from './date_helper.js'
 // 启动横幅地址推导（纯函数，便于单测）。对齐参考项目 llysc 的 Local:/Network: 输出契约。
 
 // 收集所有非回环 IPv4 网卡地址，私有网段（192.168/10/172.16-31）排在前面。
@@ -153,16 +154,20 @@ export const formatStartupSummary = ({
 }) => {
   const { local, networks } = getBannerEndpoints(bindHost, interfaces)
   const base = `http://${local ?? networks[0]}:${port}`
+  const hasDiagnostics = Number(warnings) > 0 || Number(errors) > 0
+  const diagnosticLine = hasDiagnostics
+    ? `启动诊断: ${warnings} 条警告 / ${errors} 条错误（详情见上方或文件日志）`
+    : '启动诊断: 无警告 / 无错误'
   return [
     `Claude Relay Service 已就绪 | v${version} | ${environment} | PID ${pid} | ${(durationMs / 1000).toFixed(2)}s`,
-    `监听: ${bindHost}:${port} | 启动时间: ${new Date().toISOString()}`,
+    `监听: ${bindHost}:${port} | 启动时间: ${formatDateWithTimezone(new Date(), false)}`,
     `管理界面: ${base}/admin-next/`,
     `用量查询: ${base}/admin-next/api-stats`,
     `API: ${base}/api/v1/messages`,
     `官方路径: /v1/*  /backend-api/codex/*  /v1beta/*`,
     `健康检查: ${base}/health | 指标: ${base}/metrics`,
     ...(networks.length ? [`局域网: ${networks.map((host) => `http://${host}:${port}`).join('  ')}`] : []),
-    `启动诊断: ${warnings} 条警告 / ${errors} 条错误（详情见上方或文件日志）`,
+    diagnosticLine,
     `日志目录: ${logDirectory}`,
     '查日志: pnpm run logs -- --level warn --since 30m | 按请求: --request-id <id>',
     ...(environment === 'development'

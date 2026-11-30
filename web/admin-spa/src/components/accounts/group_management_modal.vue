@@ -4,16 +4,17 @@
     <div
       v-if="inline || visible"
       :class="inline ? '' : 'modal fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4'"
+      @click.self="!inline && requestClose()"
     >
       <div
         :class="
           inline
             ? ''
-            : 'modal-content custom-scrollbar mx-auto max-h-[90vh] w-full max-w-4xl overflow-y-auto p-3 sm:p-4'
+            : 'modal-content mx-auto flex h-[min(86dvh,820px)] w-full max-w-4xl flex-col overflow-hidden p-3 sm:p-4'
         "
       >
         <!-- 标题栏：仅弹窗模式显示（内联模式由子 tab 标签表达） -->
-        <div v-if="!inline" class="mb-3 flex items-center justify-between">
+        <div v-if="!inline" class="mb-3 flex shrink-0 items-center justify-between">
           <div class="flex items-center gap-2 sm:gap-3">
             <div
               class="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-purple-500 to-purple-600 sm:h-10 sm:w-10 sm:rounded-xl"
@@ -25,7 +26,9 @@
             </h3>
           </div>
           <button
-            class="p-1 text-gray-400 transition-colors hover:text-gray-600"
+            aria-label="关闭"
+            class="p-1 text-gray-400 transition-colors hover:text-gray-600 dark:hover:text-gray-200"
+            type="button"
             @click="requestClose"
           >
             <i class="i-lucide-x text-lg sm:text-xl" />
@@ -33,7 +36,7 @@
         </div>
 
         <!-- 平台筛选 + 创建分组：同一行 -->
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div class="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2">
           <div class="flex min-w-0 flex-1 flex-wrap gap-2">
             <button
               v-for="tab in platformTabs"
@@ -58,7 +61,7 @@
         </div>
 
         <!-- 分组列表 -->
-        <div class="space-y-4">
+        <div :class="inline ? 'space-y-4' : 'custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'">
           <div v-if="loading" class="py-5 text-center">
             <div class="loading-spinner-lg mx-auto mb-4" />
             <p class="text-gray-500">加载中...</p>
@@ -114,7 +117,7 @@
                 <span
                   v-if="group.platform === 'claude' && group.claudeCodeOnly"
                   class="text-indigo-600 dark:text-indigo-400"
-                  >仅 CC</span
+                  >仅 Claude Code</span
                 >
                 <span>
                   <i class="i-lucide-clock mr-1" />
@@ -149,6 +152,12 @@
                 <button
                   class="flex items-center justify-center gap-1 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-red-900/40 dark:text-red-300 dark:hover:bg-red-800/50"
                   :disabled="group.memberCount > 0"
+                  :title="
+                    group.memberCount > 0
+                      ? '分组内还有成员，请先移出成员后再删除'
+                      : '删除分组'
+                  "
+                  type="button"
                   @click="deleteGroup(group)"
                 >
                   <i class="i-lucide-trash-2" />
@@ -167,6 +176,7 @@
     <div
       v-if="showEditForm"
       class="modal fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+      @click.self="cancelEdit"
     >
       <div class="modal-content custom-scrollbar max-h-[92vh] w-full max-w-2xl overflow-y-auto p-2.5 sm:p-3">
         <div class="mb-3 flex items-center justify-between">
@@ -294,6 +304,23 @@
             <label class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300"
               >模型白名单（可选，每行或逗号分隔；空=不限）</label
             >
+            <div class="mb-2 flex items-center gap-2">
+              <ModelPicker
+                v-model="editModelPick"
+                :catalog="modelCatalog"
+                class="flex-1"
+                placeholder="搜索并选择模型快速加入白名单..."
+                :presets="presetsForPlatform(editForm.platform)"
+              />
+              <button
+                class="btn btn-secondary shrink-0 px-3 py-1.5 text-sm"
+                :disabled="!editModelPick.trim()"
+                type="button"
+                @click="appendWhitelistModel(editForm, editModelPick, () => (editModelPick = ''))"
+              >
+                添加
+              </button>
+            </div>
             <textarea
               v-model="editForm.modelWhitelistText"
               class="form-input w-full resize-none font-mono"
@@ -321,6 +348,7 @@
     <div
       v-if="showCreateForm"
       class="modal fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+      @click.self="cancelCreate"
     >
       <div class="modal-content custom-scrollbar max-h-[92vh] w-full max-w-2xl overflow-y-auto p-2.5 sm:p-3">
         <div class="mb-3 flex items-center justify-between">
@@ -452,6 +480,25 @@
             <label class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300"
               >模型白名单（可选，每行或逗号分隔；空=不限）</label
             >
+            <div class="mb-2 flex items-center gap-2">
+              <ModelPicker
+                v-model="createModelPick"
+                :catalog="modelCatalog"
+                class="flex-1"
+                placeholder="搜索并选择模型快速加入白名单..."
+                :presets="presetsForPlatform(createForm.platform)"
+              />
+              <button
+                class="btn btn-secondary shrink-0 px-3 py-1.5 text-sm"
+                :disabled="!createModelPick.trim()"
+                type="button"
+                @click="
+                  appendWhitelistModel(createForm, createModelPick, () => (createModelPick = ''))
+                "
+              >
+                添加
+              </button>
+            </div>
             <textarea
               v-model="createForm.modelWhitelistText"
               class="form-input w-full resize-none font-mono"
@@ -488,10 +535,12 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
+import ModelPicker from '@/components/common/model_picker.vue'
 import CuteOptionCards from '@/components/common/cute_option_cards.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
 import { showToast, formatDate } from '@/libs/tools'
 import { isOk, msgOf } from '@/libs/http_envelope'
@@ -499,7 +548,7 @@ import { isOk, msgOf } from '@/libs/http_envelope'
 import * as httpApis from '@/libs/http_apis'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 
-defineProps({
+const props = defineProps({
   // 默认弹窗形态；inline=true 时渲染为账户管理子 tab 的内联面板
   inline: {
     type: Boolean,
@@ -638,6 +687,57 @@ const showEditForm = ref(false)
 const updating = ref(false)
 const editingGroup = ref(null)
 const editForm = ref(emptyGroupForm())
+const createModelPick = ref('')
+const editModelPick = ref('')
+const modelsByService = ref({})
+const modelCatalog = ref([])
+
+const loadModelSuggestions = async () => {
+  try {
+    const res = await httpApis.getModelsApi()
+    if (isOk(res) && res.data) {
+      modelsByService.value = res.data
+      const all = new Set()
+      for (const list of [res.data.claude, res.data.openai, res.data.gemini, res.data.grok]) {
+        if (!Array.isArray(list)) continue
+        for (const item of list) {
+          const val = typeof item === 'string' ? item : item?.value
+          if (val) all.add(val)
+        }
+      }
+      modelCatalog.value = [...all]
+    }
+  } catch {
+    // 忽略模型联想加载失败，保留手动输入
+  }
+}
+
+const presetsForPlatform = (platform) => {
+  const key = platform === 'antigravity' ? 'gemini' : platform
+  const list = modelsByService.value[key] || modelsByService.value.platforms?.[platform] || []
+  if (!Array.isArray(list)) return []
+  return list
+    .map((item) =>
+      typeof item === 'string'
+        ? { value: item, label: item }
+        : { value: item?.value || '', label: item?.label || item?.value || '' }
+    )
+    .filter((item) => item.value)
+}
+
+const appendWhitelistModel = (form, value, clearPick) => {
+  const model = String(value || '').trim()
+  if (!model) return
+  const existing = String(form.modelWhitelistText || '')
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!existing.includes(model)) {
+    existing.push(model)
+    form.modelWhitelistText = existing.join('\n')
+  }
+  clearPick()
+}
 
 const formatUsage = (value) => {
   const number = Number(value)
@@ -796,9 +896,41 @@ const cancelDelete = () => {
   deletingGroup.value = null
 }
 
+let releaseOuterEsc = null
+let releaseEditEsc = null
+let releaseCreateEsc = null
+
+watch(showEditForm, (open) => {
+  if (open) {
+    if (!releaseEditEsc) releaseEditEsc = registerModalEscape(cancelEdit)
+  } else if (releaseEditEsc) {
+    releaseEditEsc()
+    releaseEditEsc = null
+  }
+})
+
+watch(showCreateForm, (open) => {
+  if (open) {
+    if (!releaseCreateEsc) releaseCreateEsc = registerModalEscape(cancelCreate)
+  } else if (releaseCreateEsc) {
+    releaseCreateEsc()
+    releaseCreateEsc = null
+  }
+})
+
 // 组件挂载时加载数据
 onMounted(() => {
   visible.value = true
+  if (!props.inline) {
+    releaseOuterEsc = registerModalEscape(requestClose)
+  }
   loadGroups()
+  loadModelSuggestions()
+})
+
+onUnmounted(() => {
+  if (releaseCreateEsc) releaseCreateEsc()
+  if (releaseEditEsc) releaseEditEsc()
+  if (releaseOuterEsc) releaseOuterEsc()
 })
 </script>

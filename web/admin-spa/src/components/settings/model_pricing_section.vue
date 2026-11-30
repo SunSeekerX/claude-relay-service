@@ -680,9 +680,10 @@
       <div
         v-if="rawModal.show"
         class="modal fixed inset-0 z-50 flex items-center justify-center p-4"
+        @click.self="rawModal.show = false"
       >
         <div
-          class="modal-content flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl bg-white shadow-xl dark:bg-gray-800"
+          class="modal-content flex h-[min(85dvh,820px)] w-full max-w-3xl flex-col rounded-2xl bg-white shadow-xl dark:bg-gray-800"
         >
           <div
             class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-5 py-4 dark:border-gray-700"
@@ -1001,13 +1002,14 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import CustomDropdown from '@/components/common/custom_dropdown.vue'
 import SegmentedTabs from '@/components/common/segmented_tabs.vue'
 import InternalModelEditor from '@/components/settings/internal_model_editor.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 import {
   getImportableModelsApi,
   getImportedModelsApi,
@@ -1641,16 +1643,35 @@ const handleInternalSaved = async () => {
   await loadModelCatalog()
 }
 
+let releaseRawEsc = null
+watch(
+  () => rawModal.value.show,
+  (visible) => {
+    if (visible) {
+      if (!releaseRawEsc) {
+        releaseRawEsc = registerModalEscape(() => {
+          rawModal.value.show = false
+        })
+      }
+    } else if (releaseRawEsc) {
+      releaseRawEsc()
+      releaseRawEsc = null
+    }
+  }
+)
+
 onMounted(() => {
   loadData()
   if (!props.readonly) {
     loadModelCatalog()
   }
+})
 
-  // 只观察表格自身容器，避免 document.body 上 RO 因大表重排反复触发强制布局
-
-
-
+onUnmounted(() => {
+  if (releaseRawEsc) {
+    releaseRawEsc()
+    releaseRawEsc = null
+  }
 })
 
 

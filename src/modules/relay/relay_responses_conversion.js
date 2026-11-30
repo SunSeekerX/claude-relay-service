@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { normalizeNamedToolNotifications, requireResponsesCallId } from './relay_responses_tool_context.js'
 import { LIMITS } from '../../infra/redis_key.js'
 import { adaptResponsesTools } from './relay_responses_tools.js'
 import { buildOpenAIChatGeminiRequest } from './relay_openai_gemini_request.js'
@@ -81,7 +82,7 @@ export const buildResponsesProviderRequest = (source, provider) => {
       throw responsesConversionError(`${field} is unavailable on this provider bridge`)
     }
   }
-  const adapter = adaptResponsesTools(resolveResponsesConfiguration(source))
+  const adapter = adaptResponsesTools(resolveResponsesConfiguration(normalizeNamedToolNotifications(source).body))
   const { body } = adapter
   const messages = []
   if (body.instructions) {
@@ -125,7 +126,7 @@ export const buildResponsesProviderRequest = (source, provider) => {
         content: [],
         tool_calls: [
           {
-            id: item.call_id ?? item.id,
+            id: requireResponsesCallId(item),
             type: 'function',
             function: { name: item.name, arguments: JSON.stringify(args) },
             extra_content: {
@@ -138,7 +139,7 @@ export const buildResponsesProviderRequest = (source, provider) => {
       const content =
         typeof item.output === 'string' || Array.isArray(item.output) ? item.output : JSON.stringify(item.output ?? '')
       validateParts(content)
-      messages.push({ role: 'tool', tool_call_id: item.call_id, content })
+      messages.push({ role: 'tool', tool_call_id: requireResponsesCallId(item), content })
     } else if (item.type === 'message' || item.role) {
       const content = item.content ?? ''
       validateParts(content)

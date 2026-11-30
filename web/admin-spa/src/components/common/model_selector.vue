@@ -18,7 +18,7 @@
     <!-- 自定义输入模式 -->
     <template v-else>
       <input
-        class="form-input"
+        class="form-input min-w-0 flex-1"
         :disabled="disabled"
         :placeholder="placeholder"
         type="text"
@@ -26,20 +26,21 @@
         @input="$emit('update:modelValue', $event.target.value)"
       />
       <button
-        class="flex-shrink-0 rounded-lg border border-gray-200 bg-gray-50 px-2 py-1 text-sm text-gray-500 transition hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-400 dark:hover:bg-gray-600"
+        class="inline-flex flex-shrink-0 items-center gap-1 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-sm text-gray-600 transition hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
         :disabled="disabled"
-        title="返回列表"
+        title="返回预设模型列表"
         type="button"
         @click="exitCustomMode"
       >
         <i class="i-lucide-list text-sm" />
+        <span>列表</span>
       </button>
     </template>
   </div>
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -51,6 +52,18 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue'])
 
 const customMode = ref(false)
+
+watch(
+  () => [props.modelValue, props.models],
+  ([val, models]) => {
+    if (!val || !Array.isArray(models) || models.length === 0) return
+    const exists = models.some((model) => model?.value === val)
+    if (!exists) {
+      customMode.value = true
+    }
+  },
+  { immediate: true }
+)
 
 const dropdownOptions = computed(() => [
   ...props.models.map((model) => ({

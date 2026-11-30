@@ -710,7 +710,7 @@ router.delete(
   asyncRoute('Failed to delete tag', async (req) => {
     const { tagName } = req.params
     if (!tagName) {
-      throw badRequest('Tag name is required')
+      throw badRequest('标签名称不能为空')
     }
 
     const decodedTagName = decodeURIComponent(tagName)
@@ -719,7 +719,7 @@ router.delete(
     logger.info(`Removed tag "${decodedTagName}" from ${result.affectedCount} API keys`)
     return ok(
       { affectedCount: result.affectedCount },
-      `Tag "${decodedTagName}" removed from ${result.affectedCount} API keys`,
+      `已从 ${result.affectedCount} 个 API Key 中移除标签“${decodedTagName}”`,
     )
   }),
 )
@@ -732,7 +732,7 @@ router.put(
     const { tagName } = req.params
     const { newName } = parseObjectBody(req.body, '重命名标签')
     if (!tagName || !newName || !newName.trim()) {
-      throw badRequest('Tag name and new name are required')
+      throw badRequest('原标签名称和新标签名称不能为空')
     }
 
     const decodedTagName = decodeURIComponent(tagName)
@@ -744,7 +744,7 @@ router.put(
     }
 
     logger.info(`Renamed tag "${decodedTagName}" to "${trimmedNewName}" in ${result.affectedCount} API keys`)
-    return ok({ affectedCount: result.affectedCount }, `Tag renamed in ${result.affectedCount} API keys`)
+    return ok({ affectedCount: result.affectedCount }, `已更新 ${result.affectedCount} 个 API Key 的标签`)
   }),
 )
 
@@ -862,31 +862,31 @@ router.post(
 
     // 参数验证
     if (!Array.isArray(keyIds) || keyIds.length === 0) {
-      throw badRequest('keyIds is required and must be a non-empty array')
+      throw badRequest('keyIds 必须为非空数组')
     }
 
     // 限制单次最多处理 100 个 Key
     if (keyIds.length > 100) {
-      throw badRequest('Max 100 keys per request')
+      throw badRequest('单次最多查询 100 个 API Key')
     }
 
     // 验证 custom 时间范围的参数
     if (timeRange === 'custom') {
       if (!startDate || !endDate) {
-        throw badRequest('startDate and endDate are required for custom time range')
+        throw badRequest('自定义时间范围必须提供 startDate 和 endDate')
       }
       const start = new Date(startDate)
       const end = new Date(endDate)
       if (isNaN(start.getTime()) || isNaN(end.getTime())) {
-        throw badRequest('Invalid date format')
+        throw badRequest('日期格式无效')
       }
       if (start > end) {
-        throw badRequest('startDate must be before or equal to endDate')
+        throw badRequest('开始日期不能晚于结束日期')
       }
       // 限制最大范围为 365 天
       const daysDiff = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1
       if (daysDiff > 365) {
-        throw badRequest('Date range cannot exceed 365 days')
+        throw badRequest('日期范围不能超过 365 天')
       }
     }
 
@@ -1328,12 +1328,12 @@ router.post(
 
     // 参数验证
     if (!Array.isArray(keyIds) || keyIds.length === 0) {
-      throw badRequest('keyIds is required and must be a non-empty array')
+      throw badRequest('keyIds 必须为非空数组')
     }
 
     // 限制单次最多处理 100 个 Key
     if (keyIds.length > 100) {
-      throw badRequest('Max 100 keys per request')
+      throw badRequest('单次最多查询 100 个 API Key')
     }
 
     logger.debug(`Batch last-usage request: ${keyIds.length} keys`)
@@ -1442,19 +1442,19 @@ router.post(
 
     // 输入验证
     if (!name || typeof name !== 'string' || name.trim().length === 0) {
-      throw badRequest('Name is required and must be a non-empty string')
+      throw badRequest('API Key 名称不能为空')
     }
 
     if (name.length > 100) {
-      throw badRequest('Name must be less than 100 characters')
+      throw badRequest('API Key 名称不能超过 100 个字符')
     }
 
     if (description && (typeof description !== 'string' || description.length > 500)) {
-      throw badRequest('Description must be a string with less than 500 characters')
+      throw badRequest('备注说明不能超过 500 个字符')
     }
 
     if (tokenLimit && (!Number.isInteger(Number(tokenLimit)) || Number(tokenLimit) < 0)) {
-      throw badRequest('Token limit must be a non-negative integer')
+      throw badRequest('Token 限制必须为非负整数')
     }
 
     if (
@@ -1463,7 +1463,7 @@ router.post(
       concurrencyLimit !== '' &&
       (!Number.isInteger(Number(concurrencyLimit)) || Number(concurrencyLimit) < 0)
     ) {
-      throw badRequest('Concurrency limit must be a non-negative integer')
+      throw badRequest('并发限制必须为非负整数')
     }
 
     if (
@@ -1472,7 +1472,7 @@ router.post(
       rateLimitWindow !== '' &&
       (!Number.isInteger(Number(rateLimitWindow)) || Number(rateLimitWindow) < 1)
     ) {
-      throw badRequest('Rate limit window must be a positive integer (minutes)')
+      throw badRequest('限流时间窗口必须为正整数（分钟）')
     }
 
     if (
@@ -1481,34 +1481,34 @@ router.post(
       rateLimitRequests !== '' &&
       (!Number.isInteger(Number(rateLimitRequests)) || Number(rateLimitRequests) < 1)
     ) {
-      throw badRequest('Rate limit requests must be a positive integer')
+      throw badRequest('限流请求次数必须为正整数')
     }
 
     // 验证模型限制字段
     if (enableModelRestriction !== undefined && typeof enableModelRestriction !== 'boolean') {
-      throw badRequest('Enable model restriction must be a boolean')
+      throw badRequest('模型限制开关必须为布尔值')
     }
 
     if (restrictedModels !== undefined && !Array.isArray(restrictedModels)) {
-      throw badRequest('Restricted models must be an array')
+      throw badRequest('受限模型列表必须为数组')
     }
 
     // 验证客户端限制字段
     if (enableClientRestriction !== undefined && typeof enableClientRestriction !== 'boolean') {
-      throw badRequest('Enable client restriction must be a boolean')
+      throw badRequest('客户端限制开关必须为布尔值')
     }
 
     if (allowedClients !== undefined && !Array.isArray(allowedClients)) {
-      throw badRequest('Allowed clients must be an array')
+      throw badRequest('允许的客户端列表必须为数组')
     }
 
     // 验证标签字段
     if (tags !== undefined && !Array.isArray(tags)) {
-      throw badRequest('Tags must be an array')
+      throw badRequest('标签必须为数组')
     }
 
     if (tags && tags.some((tag) => typeof tag !== 'string' || tag.trim().length === 0)) {
-      throw badRequest('All tags must be non-empty strings')
+      throw badRequest('标签内容必须为非空字符串')
     }
 
     if (
@@ -1517,28 +1517,28 @@ router.post(
       totalCostLimit !== '' &&
       (Number.isNaN(Number(totalCostLimit)) || Number(totalCostLimit) < 0)
     ) {
-      throw badRequest('Total cost limit must be a non-negative number')
+      throw badRequest('总费用上限必须为非负数')
     }
 
     // 验证激活相关字段
     if (expirationMode && !['fixed', 'activation'].includes(expirationMode)) {
-      throw badRequest('Expiration mode must be either "fixed" or "activation"')
+      throw badRequest('过期模式仅支持 fixed（固定时间）或 activation（首次激活）')
     }
 
     if (expirationMode === 'activation') {
       // 验证激活时间单位
       if (!activationUnit || !['hours', 'days'].includes(activationUnit)) {
-        throw badRequest('Activation unit must be either "hours" or "days" when using activation mode')
+        throw badRequest('激活模式下，有效期单位仅支持 hours（小时）或 days（天）')
       }
 
       // 验证激活时间数值
       if (!activationDays || !Number.isInteger(Number(activationDays)) || Number(activationDays) < 1) {
-        const unitText = activationUnit === 'hours' ? 'hours' : 'days'
-        throw badRequest(`Activation ${unitText} must be a positive integer when using activation mode`)
+        const unitText = activationUnit === 'hours' ? '小时数' : '天数'
+        throw badRequest(`激活模式下，有效${unitText}必须为正整数`)
       }
       // 激活模式下不应该设置固定过期时间
       if (expiresAt) {
-        throw badRequest('Cannot set fixed expiration date when using activation mode')
+        throw badRequest('激活模式下不能同时设置固定过期时间')
       }
     }
 
@@ -1558,11 +1558,11 @@ router.post(
       enableOpenAIResponsesCodexAdaptation !== undefined &&
       typeof enableOpenAIResponsesCodexAdaptation !== 'boolean'
     ) {
-      throw badRequest('enableOpenAIResponsesCodexAdaptation must be a boolean')
+      throw badRequest('enableOpenAIResponsesCodexAdaptation 必须为布尔值')
     }
 
     if (enableOpenAIResponsesPayloadRules !== undefined && typeof enableOpenAIResponsesPayloadRules !== 'boolean') {
-      throw badRequest('enableOpenAIResponsesPayloadRules must be a boolean')
+      throw badRequest('enableOpenAIResponsesPayloadRules 必须为布尔值')
     }
 
     const payloadRulesValidation = requestBodyRuleService.validateAndNormalizeRules(openaiResponsesPayloadRules)
@@ -1574,13 +1574,13 @@ router.post(
     if (weeklyResetDay !== undefined && weeklyResetDay !== null && weeklyResetDay !== '') {
       const day = Number(weeklyResetDay)
       if (!Number.isInteger(day) || day < 1 || day > 7) {
-        throw badRequest('Weekly reset day must be an integer from 1 (Mon) to 7 (Sun)')
+        throw badRequest('周费用重置日必须为 1（周一）到 7（周日）的整数')
       }
     }
     if (weeklyResetHour !== undefined && weeklyResetHour !== null && weeklyResetHour !== '') {
       const hour = Number(weeklyResetHour)
       if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
-        throw badRequest('Weekly reset hour must be an integer from 0 to 23')
+        throw badRequest('周费用重置小时必须为 0 到 23 的整数')
       }
     }
 
@@ -1674,15 +1674,15 @@ router.post(
 
     // 输入验证
     if (!baseName || typeof baseName !== 'string' || baseName.trim().length === 0) {
-      throw badRequest('Base name is required and must be a non-empty string')
+      throw badRequest('基础名称不能为空')
     }
 
     if (!count || !Number.isInteger(count) || count < 2 || count > 500) {
-      throw badRequest('Count must be an integer between 2 and 500')
+      throw badRequest('批量创建数量必须为 2 到 500 之间的整数')
     }
 
     if (baseName.length > 90) {
-      throw badRequest('Base name must be less than 90 characters to allow for numbering')
+      throw badRequest('基础名称不能超过 90 个字符（需预留编号长度）')
     }
 
     // 验证服务权限字段（支持数组格式）
@@ -1753,7 +1753,7 @@ router.post(
 
     // 如果有部分失败，返回部分成功的结果
     if (errors.length > 0 && createdKeys.length === 0) {
-      throw badRequest('Failed to create any API keys', { data: { errors } })
+      throw badRequest('所有 API Key 均创建失败', { data: { errors } })
     }
 
     // 返回创建的keys（包含完整的apiKey）
@@ -1769,11 +1769,11 @@ router.put(
     const { keyIds, updates } = parseObjectBody(req.body, '批量编辑 API Key')
 
     if (!keyIds || !Array.isArray(keyIds) || keyIds.length === 0) {
-      throw badRequest('keyIds must be a non-empty array')
+      throw badRequest('keyIds 必须为非空数组')
     }
 
     if (!updates || typeof updates !== 'object') {
-      throw badRequest('updates must be an object')
+      throw badRequest('updates 必须为对象')
     }
 
     // 验证服务权限字段（支持数组格式）
@@ -1793,7 +1793,7 @@ router.put(
     }
 
     logger.info(`Admin batch editing ${keyIds.length} API keys with updates: ${JSON.stringify(updates)}`)
-    logger.info(`Debug: keyIds received: ${JSON.stringify(keyIds)}`)
+    logger.debug(`Batch edit keyIds received: ${JSON.stringify(keyIds)}`)
 
     const results = {
       successCount: 0,
@@ -2018,38 +2018,38 @@ router.put(
       if (name !== undefined && name !== null && name !== '') {
         const trimmedName = name.toString().trim()
         if (trimmedName.length === 0) {
-          throw badRequest('API Key name cannot be empty')
+          throw badRequest('API Key 名称不能为空')
         }
         if (trimmedName.length > 100) {
-          throw badRequest('API Key name must be less than 100 characters')
+          throw badRequest('API Key 名称不能超过 100 个字符')
         }
         updates.name = trimmedName
       }
 
       if (tokenLimit !== undefined && tokenLimit !== null && tokenLimit !== '') {
         if (!Number.isInteger(Number(tokenLimit)) || Number(tokenLimit) < 0) {
-          throw badRequest('Token limit must be a non-negative integer')
+          throw badRequest('Token 限制必须为非负整数')
         }
         updates.tokenLimit = Number(tokenLimit)
       }
 
       if (concurrencyLimit !== undefined && concurrencyLimit !== null && concurrencyLimit !== '') {
         if (!Number.isInteger(Number(concurrencyLimit)) || Number(concurrencyLimit) < 0) {
-          throw badRequest('Concurrency limit must be a non-negative integer')
+          throw badRequest('并发限制必须为非负整数')
         }
         updates.concurrencyLimit = Number(concurrencyLimit)
       }
 
       if (rateLimitWindow !== undefined && rateLimitWindow !== null && rateLimitWindow !== '') {
         if (!Number.isInteger(Number(rateLimitWindow)) || Number(rateLimitWindow) < 0) {
-          throw badRequest('Rate limit window must be a non-negative integer (minutes)')
+          throw badRequest('限流时间窗口必须为非负整数（分钟）')
         }
         updates.rateLimitWindow = Number(rateLimitWindow)
       }
 
       if (rateLimitRequests !== undefined && rateLimitRequests !== null && rateLimitRequests !== '') {
         if (!Number.isInteger(Number(rateLimitRequests)) || Number(rateLimitRequests) < 0) {
-          throw badRequest('Rate limit requests must be a non-negative integer')
+          throw badRequest('限流请求次数必须为非负整数')
         }
         updates.rateLimitRequests = Number(rateLimitRequests)
       }
@@ -2057,7 +2057,7 @@ router.put(
       if (rateLimitCost !== undefined && rateLimitCost !== null && rateLimitCost !== '') {
         const cost = Number(rateLimitCost)
         if (isNaN(cost) || cost < 0) {
-          throw badRequest('Rate limit cost must be a non-negative number')
+          throw badRequest('限流费用上限必须为非负数')
         }
         updates.rateLimitCost = cost
       }
@@ -2111,14 +2111,14 @@ router.put(
       // 处理模型限制字段
       if (enableModelRestriction !== undefined) {
         if (typeof enableModelRestriction !== 'boolean') {
-          throw badRequest('Enable model restriction must be a boolean')
+          throw badRequest('模型限制开关必须为布尔值')
         }
         updates.enableModelRestriction = enableModelRestriction
       }
 
       if (restrictedModels !== undefined) {
         if (!Array.isArray(restrictedModels)) {
-          throw badRequest('Restricted models must be an array')
+          throw badRequest('受限模型列表必须为数组')
         }
         updates.restrictedModels = restrictedModels
       }
@@ -2126,14 +2126,14 @@ router.put(
       // 处理客户端限制字段
       if (enableClientRestriction !== undefined) {
         if (typeof enableClientRestriction !== 'boolean') {
-          throw badRequest('Enable client restriction must be a boolean')
+          throw badRequest('客户端限制开关必须为布尔值')
         }
         updates.enableClientRestriction = enableClientRestriction
       }
 
       if (allowedClients !== undefined) {
         if (!Array.isArray(allowedClients)) {
-          throw badRequest('Allowed clients must be an array')
+          throw badRequest('允许的客户端列表必须为数组')
         }
         updates.allowedClients = allowedClients
       }
@@ -2148,7 +2148,7 @@ router.put(
           // 验证日期格式
           const expireDate = new Date(expiresAt)
           if (isNaN(expireDate.getTime())) {
-            throw badRequest('Invalid expiration date format')
+            throw badRequest('过期时间格式无效')
           }
           updates.expiresAt = expiresAt
           updates.isActive = expireDate > new Date() // 如果过期时间在当前时间之后，则设置为激活状态
@@ -2159,7 +2159,7 @@ router.put(
       if (dailyCostLimit !== undefined && dailyCostLimit !== null && dailyCostLimit !== '') {
         const costLimit = Number(dailyCostLimit)
         if (isNaN(costLimit) || costLimit < 0) {
-          throw badRequest('Daily cost limit must be a non-negative number')
+          throw badRequest('每日费用上限必须为非负数')
         }
         updates.dailyCostLimit = costLimit
       }
@@ -2167,7 +2167,7 @@ router.put(
       if (totalCostLimit !== undefined && totalCostLimit !== null && totalCostLimit !== '') {
         const costLimit = Number(totalCostLimit)
         if (isNaN(costLimit) || costLimit < 0) {
-          throw badRequest('Total cost limit must be a non-negative number')
+          throw badRequest('总费用上限必须为非负数')
         }
         updates.totalCostLimit = costLimit
       }
@@ -2177,7 +2177,7 @@ router.put(
         const costLimit = Number(weeklyOpusCostLimit)
         // 明确验证非负数（0 表示禁用，负数无意义）
         if (isNaN(costLimit) || costLimit < 0) {
-          throw badRequest('Weekly Opus cost limit must be a non-negative number')
+          throw badRequest('Opus 周费用上限必须为非负数')
         }
         updates.weeklyOpusCostLimit = costLimit
       }
@@ -2185,10 +2185,10 @@ router.put(
       // 处理标签
       if (tags !== undefined) {
         if (!Array.isArray(tags)) {
-          throw badRequest('Tags must be an array')
+          throw badRequest('标签必须为数组')
         }
         if (tags.some((tag) => typeof tag !== 'string' || tag.trim().length === 0)) {
-          throw badRequest('All tags must be non-empty strings')
+          throw badRequest('标签内容必须为非空字符串')
         }
         updates.tags = tags
       }
@@ -2204,14 +2204,14 @@ router.put(
 
       if (enableOpenAIResponsesCodexAdaptation !== undefined) {
         if (typeof enableOpenAIResponsesCodexAdaptation !== 'boolean') {
-          throw badRequest('enableOpenAIResponsesCodexAdaptation must be a boolean')
+          throw badRequest('enableOpenAIResponsesCodexAdaptation 必须为布尔值')
         }
         updates.enableOpenAIResponsesCodexAdaptation = enableOpenAIResponsesCodexAdaptation
       }
 
       if (enableOpenAIResponsesPayloadRules !== undefined) {
         if (typeof enableOpenAIResponsesPayloadRules !== 'boolean') {
-          throw badRequest('enableOpenAIResponsesPayloadRules must be a boolean')
+          throw badRequest('enableOpenAIResponsesPayloadRules 必须为布尔值')
         }
         updates.enableOpenAIResponsesPayloadRules = enableOpenAIResponsesPayloadRules
       }
@@ -2229,7 +2229,7 @@ router.put(
       if (weeklyResetDay !== undefined && weeklyResetDay !== null && weeklyResetDay !== '') {
         const day = Number(weeklyResetDay)
         if (!Number.isInteger(day) || day < 1 || day > 7) {
-          throw badRequest('Weekly reset day must be an integer from 1 (Mon) to 7 (Sun)')
+          throw badRequest('周费用重置日必须为 1（周一）到 7（周日）的整数')
         }
         updates.weeklyResetDay = day
         resetConfigChanged = true
@@ -2237,7 +2237,7 @@ router.put(
       if (weeklyResetHour !== undefined && weeklyResetHour !== null && weeklyResetHour !== '') {
         const hour = Number(weeklyResetHour)
         if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
-          throw badRequest('Weekly reset hour must be an integer from 0 to 23')
+          throw badRequest('周费用重置小时必须为 0 到 23 的整数')
         }
         updates.weeklyResetHour = hour
         resetConfigChanged = true
@@ -2246,7 +2246,7 @@ router.put(
       // 处理活跃/禁用状态状态, 放在过期处理后，以确保后续增加禁用key功能
       if (isActive !== undefined) {
         if (typeof isActive !== 'boolean') {
-          throw badRequest('isActive must be a boolean')
+          throw badRequest('isActive 必须为布尔值')
         }
         updates.isActive = isActive
       }
@@ -2263,10 +2263,10 @@ router.put(
           try {
             const user = await userService.getUserById(ownerId, false)
             if (!user) {
-              throw badRequest('Invalid owner: User not found')
+              throw badRequest('归属用户不存在')
             }
             if (!user.isActive) {
-              throw badRequest('Cannot assign to inactive user')
+              throw badRequest('不能将 API Key 分配给已禁用的用户')
             }
 
             // 设置新的所有者信息
@@ -2277,8 +2277,11 @@ router.put(
             // 管理员重新分配时，不检查用户的API Key数量限制
             logger.info(`Admin reassigning API key ${keyId} to user ${user.username}`)
           } catch (error) {
+            if (error instanceof HttpError) {
+              throw error
+            }
             logger.error('Error fetching user for owner reassignment:', error)
-            throw badRequest('Invalid owner ID')
+            throw badRequest('归属用户 ID 无效')
           }
         } else {
           // 清空所有者（分配给Admin）
@@ -2329,7 +2332,7 @@ router.patch(
       // 获取当前API Key信息
       const keyData = await redis.getApiKey(keyId)
       if (!keyData || Object.keys(keyData).length === 0) {
-        throw notFound('API key not found')
+        throw notFound('API Key 不存在')
       }
 
       const updates = {}
@@ -2346,7 +2349,7 @@ router.patch(
           updates.expiresAt = newExpiresAt.toISOString()
           // 成功日志移到 updateApiKey 成功之后再记，避免已删除 key 被 409 拒绝后仍留下"已激活"的假审计记录
         } else {
-          throw badRequest('Key is either already activated or not in activation mode')
+          throw badRequest('该 API Key 已激活，或不属于首次激活模式')
         }
       }
 
@@ -2354,7 +2357,7 @@ router.patch(
       if (expiresAt !== undefined && activateNow !== true) {
         // 验证过期时间格式
         if (expiresAt && isNaN(Date.parse(expiresAt))) {
-          throw badRequest('Invalid expiration date format')
+          throw badRequest('过期时间格式无效')
         }
 
         // 如果设置了过期时间，确保key是激活状态
@@ -2382,7 +2385,7 @@ router.patch(
       }
 
       if (Object.keys(updates).length === 0) {
-        throw badRequest('No valid updates provided')
+        throw badRequest('未提供有效的更新字段')
       }
 
       // 更新API Key
@@ -2430,7 +2433,7 @@ router.post(
 
       const keyData = await redis.getApiKey(keyId)
       if (!keyData || Object.keys(keyData).length === 0) {
-        throw notFound('API key not found')
+        throw notFound('API Key 不存在')
       }
 
       // 至少要有一项调整
@@ -2473,7 +2476,7 @@ router.post(
       return ok({ ...result }, '快捷调整成功')
     } catch (error) {
       if (error.message === 'Cannot update a deleted API key; restore it first') {
-        throw conflict(error.message)
+        throw conflict('该 API Key 已删除，请先恢复后再编辑')
       }
       throw error
     }
@@ -2488,7 +2491,7 @@ router.get(
     const { keyId } = req.params
     const keyData = await redis.getApiKey(keyId)
     if (!keyData || Object.keys(keyData).length === 0) {
-      throw notFound('API key not found')
+      throw notFound('API Key 不存在')
     }
 
     const page = parseInt(req.query.page, 10) || 1

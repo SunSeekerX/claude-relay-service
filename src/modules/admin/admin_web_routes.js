@@ -35,7 +35,7 @@ router.post(
     const { username, password } = parseObjectBody(req.body, '管理员登录')
 
     if (!username || !password) {
-      throw badRequest('Username and password are required')
+      throw badRequest('请输入用户名和密码')
     }
 
     // 从Redis获取管理员信息
@@ -66,10 +66,10 @@ router.post(
           logger.info('Admin credentials reloaded from init.json')
         } catch (error) {
           logger.error('Failed to reload admin credentials:', error)
-          throw unauthorized('Invalid username or password')
+          throw unauthorized('用户名或密码错误')
         }
       } else {
-        throw unauthorized('Invalid username or password')
+        throw unauthorized('用户名或密码错误')
       }
     }
 
@@ -79,7 +79,7 @@ router.post(
 
     if (!isValidUsername || !isValidPassword) {
       logger.security(`Failed login attempt for username: ${username}`)
-      throw unauthorized('Invalid username or password')
+      throw unauthorized('用户名或密码错误')
     }
 
     await clearAdminLoginAttempts(req)
@@ -122,7 +122,7 @@ router.post(
       logger.success('Admin logout successful')
     }
 
-    return ok(undefined, 'Logout successful')
+    return ok(undefined, '已退出登录')
   }),
 )
 
@@ -133,18 +133,18 @@ router.post(
     const token = req.headers['authorization']?.replace('Bearer ', '') || req.cookies?.adminToken
 
     if (!token) {
-      throw unauthorized('Authentication required')
+      throw unauthorized('请先登录')
     }
 
     const { newUsername, currentPassword, newPassword } = parseObjectBody(req.body, '修改管理员密码')
 
     if (!currentPassword || !newPassword) {
-      throw badRequest('Current password and new password are required')
+      throw badRequest('请输入当前密码和新密码')
     }
 
     // 验证新密码长度
     if (newPassword.length < 8) {
-      throw badRequest('New password must be at least 8 characters long')
+      throw badRequest('新密码长度至少为 8 位')
     }
 
     // 获取当前会话
@@ -162,7 +162,7 @@ router.post(
     const isValidPassword = await bcrypt.compare(currentPassword, adminData.passwordHash)
     if (!isValidPassword) {
       logger.security(`Invalid current password attempt for user: ${sessionData.username}`)
-      throw unauthorized('Current password is incorrect')
+      throw unauthorized('当前密码不正确')
     }
 
     // 准备更新的数据
@@ -208,7 +208,7 @@ router.post(
 
     logger.success(`Admin password changed successfully for user: ${updatedUsername}`)
 
-    return ok({ newUsername: updatedUsername }, 'Password changed successfully. Please login again.')
+    return ok({ newUsername: updatedUsername }, '密码修改成功，请重新登录')
   }),
 )
 
@@ -219,7 +219,7 @@ router.get(
     const token = req.headers['authorization']?.replace('Bearer ', '') || req.cookies?.adminToken
 
     if (!token) {
-      throw unauthorized('Authentication required')
+      throw unauthorized('请先登录')
     }
 
     // 获取当前会话
@@ -250,7 +250,7 @@ router.post(
     const token = req.headers['authorization']?.replace('Bearer ', '') || req.cookies?.adminToken
 
     if (!token) {
-      throw unauthorized('Authentication required')
+      throw unauthorized('请先登录')
     }
 
     const sessionData = await redis.getSession(token)

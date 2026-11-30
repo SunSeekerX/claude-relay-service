@@ -131,17 +131,7 @@
               <div
                 class="bg-gray-50 px-4 py-2 text-sm font-semibold text-gray-500 dark:bg-gray-700 dark:text-gray-400"
               >
-                {{
-                  platform === 'claude'
-                    ? 'Claude OAuth 专属账号'
-                    : platform === 'openai'
-                      ? 'OpenAI 专属账号'
-                      : platform === 'droid'
-                        ? 'Droid 专属账号'
-                        : platform === 'gemini'
-                          ? 'Gemini OAuth 专属账号'
-                          : 'OAuth 专属账号'
-                }}
+                {{ oauthSectionTitle }}
               </div>
               <div
                 v-for="account in filteredOAuthAccounts"
@@ -150,23 +140,17 @@
                 class="cursor-pointer px-4 py-2 transition-colors hover:bg-gray-50 dark:hover:bg-gray-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
                 :class="{ 'bg-blue-50 dark:bg-blue-900/20': modelValue === account.id }"
                role="option" tabindex="0" @click="selectAccount(account.id)" @keydown.enter.prevent="selectAccount(account.id)" @keydown.space.prevent="selectAccount(account.id)">
-                <div class="flex items-center justify-between">
-                  <div>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
                     <span class="text-gray-700 dark:text-gray-300">{{ account.name }}</span>
                     <span
                       class="ml-2 rounded-full px-2 py-0.5 text-sm"
-                      :class="
-                        account.isActive
-                          ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-                          : account.status === 'unauthorized'
-                            ? 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
-                            : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
-                      "
+                      :class="getAccountStatusBadgeClass(account)"
                     >
                       {{ getAccountStatusText(account) }}
                     </span>
                   </div>
-                  <span class="text-sm text-gray-400 dark:text-gray-500">
+                  <span class="shrink-0 whitespace-nowrap text-sm text-gray-400 dark:text-gray-500">
                     {{ formatDate(account.createdAt) }}
                   </span>
                 </div>
@@ -189,23 +173,17 @@
                   'bg-blue-50 dark:bg-blue-900/20': modelValue === `console:${account.id}`
                 }"
                role="option" tabindex="0" @click="selectAccount(`console:${account.id}`)" @keydown.enter.prevent="selectAccount(`console:${account.id}`)" @keydown.space.prevent="selectAccount(`console:${account.id}`)">
-                <div class="flex items-center justify-between">
-                  <div>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
                     <span class="text-gray-700 dark:text-gray-300">{{ account.name }}</span>
                     <span
                       class="ml-2 rounded-full px-2 py-0.5 text-sm"
-                      :class="
-                        account.isActive
-                          ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-                          : account.status === 'unauthorized'
-                            ? 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
-                            : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
-                      "
+                      :class="getAccountStatusBadgeClass(account)"
                     >
                       {{ getAccountStatusText(account) }}
                     </span>
                   </div>
-                  <span class="text-sm text-gray-400 dark:text-gray-500">
+                  <span class="shrink-0 whitespace-nowrap text-sm text-gray-400 dark:text-gray-500">
                     {{ formatDate(account.createdAt) }}
                   </span>
                 </div>
@@ -228,23 +206,17 @@
                   'bg-blue-50 dark:bg-blue-900/20': modelValue === `responses:${account.id}`
                 }"
                role="option" tabindex="0" @click="selectAccount(`responses:${account.id}`)" @keydown.enter.prevent="selectAccount(`responses:${account.id}`)" @keydown.space.prevent="selectAccount(`responses:${account.id}`)">
-                <div class="flex items-center justify-between">
-                  <div>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
                     <span class="text-gray-700 dark:text-gray-300">{{ account.name }}</span>
                     <span
                       class="ml-2 rounded-full px-2 py-0.5 text-sm"
-                      :class="
-                        account.isActive === 'true' || account.isActive === true
-                          ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-                          : account.status === 'rate_limited'
-                            ? 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
-                            : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
-                      "
+                      :class="getAccountStatusBadgeClass(account)"
                     >
                       {{ getAccountStatusText(account) }}
                     </span>
                   </div>
-                  <span class="text-sm text-gray-400 dark:text-gray-500">
+                  <span class="shrink-0 whitespace-nowrap text-sm text-gray-400 dark:text-gray-500">
                     {{ formatDate(account.createdAt) }}
                   </span>
                 </div>
@@ -267,23 +239,17 @@
                   'bg-blue-50 dark:bg-blue-900/20': modelValue === `api:${account.id}`
                 }"
                role="option" tabindex="0" @click="selectAccount(`api:${account.id}`)" @keydown.enter.prevent="selectAccount(`api:${account.id}`)" @keydown.space.prevent="selectAccount(`api:${account.id}`)">
-                <div class="flex items-center justify-between">
-                  <div>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
                     <span class="text-gray-700 dark:text-gray-300">{{ account.name }}</span>
                     <span
                       class="ml-2 rounded-full px-2 py-0.5 text-sm"
-                      :class="
-                        account.isActive === 'true' || account.isActive === true
-                          ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-                          : account.status === 'rate_limited'
-                            ? 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
-                            : 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
-                      "
+                      :class="getAccountStatusBadgeClass(account)"
                     >
                       {{ getAccountStatusText(account) }}
                     </span>
                   </div>
-                  <span class="text-sm text-gray-400 dark:text-gray-500">
+                  <span class="shrink-0 whitespace-nowrap text-sm text-gray-400 dark:text-gray-500">
                     {{ formatDate(account.createdAt) }}
                   </span>
                 </div>
@@ -406,6 +372,31 @@ const selectedLabel = computed(() => {
   const account = props.accounts.find((a) => a.id === props.modelValue)
   return account ? `${account.name} (${getAccountStatusText(account)})` : '未找到所选账号，请重新选择'
 })
+
+const OAUTH_SECTION_TITLES = {
+  claude: 'Claude OAuth 专属账号',
+  openai: 'OpenAI 专属账号',
+  droid: 'Droid 专属账号',
+  gemini: 'Gemini OAuth 专属账号',
+  bedrock: 'AWS Bedrock 专属账号',
+  grok: 'Grok 专属账号',
+  antigravity: 'Antigravity 专属账号'
+}
+const oauthSectionTitle = computed(() => OAUTH_SECTION_TITLES[props.platform] || '专属账号')
+
+const getAccountStatusBadgeClass = (account) => {
+  const isActive = account?.isActive === 'true' || account?.isActive === true
+  if (isActive && account?.status === 'rate_limited') {
+    return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+  }
+  if (isActive) {
+    return 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
+  }
+  if (account?.status === 'unauthorized' || account?.status === 'rate_limited') {
+    return 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400'
+  }
+  return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
+}
 
 // 获取账户状态文本
 const getAccountStatusText = (account) => {
@@ -685,11 +676,30 @@ const handleScroll = () => {
 }
 
 const handleKeydown = (event) => {
-  if (!showDropdown.value || event.key !== 'Escape') return
-  event.preventDefault()
-  event.stopPropagation()
-  showDropdown.value = false
-  triggerRef.value?.querySelector('button')?.focus()
+  if (!showDropdown.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    showDropdown.value = false
+    triggerRef.value?.querySelector('button')?.focus()
+    return
+  }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    const options = Array.from(dropdownRef.value?.querySelectorAll('[role="option"]') || [])
+    if (!options.length) return
+    event.preventDefault()
+    const currentIndex = options.indexOf(document.activeElement)
+    const nextIndex =
+      event.key === 'ArrowDown'
+        ? currentIndex < options.length - 1
+          ? currentIndex + 1
+          : 0
+        : currentIndex > 0
+          ? currentIndex - 1
+          : options.length - 1
+    options[nextIndex]?.focus()
+    options[nextIndex]?.scrollIntoView({ block: 'nearest' })
+  }
 }
 watch(() => props.disabled, disabled => { if (disabled) showDropdown.value = false })
 
@@ -738,5 +748,21 @@ watch(showDropdown, (newVal) => {
 
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background-color: #a0aec0;
+}
+
+.dark .custom-scrollbar {
+  scrollbar-color: #4b5563 #1f2937;
+}
+
+.dark .custom-scrollbar::-webkit-scrollbar-track {
+  background: #1f2937;
+}
+
+.dark .custom-scrollbar::-webkit-scrollbar-thumb {
+  background-color: #4b5563;
+}
+
+.dark .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: #6b7280;
 }
 </style>

@@ -1,8 +1,15 @@
 <template>
   <ModalTransition>
-    <div v-if="show" class="modal fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
+    <div
+      v-if="show"
+      class="modal fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4"
+      @mousedown.self="onCancel"
+    >
       <div
+        :aria-label="title || '操作确认'"
+        aria-modal="true"
         class="modal-content mx-auto w-full max-w-md rounded-2xl bg-white p-4 shadow-xl dark:bg-gray-800 sm:p-3 sm:p-4"
+        role="alertdialog"
       >
         <div class="mb-4 flex items-start gap-3">
           <div
@@ -38,11 +45,11 @@
             {{ cancelText }}
           </button>
           <button
-            type="button"
             class="btn h-10 flex-1 text-sm"
             :class="
               type === 'danger' ? 'btn-danger' : type === 'warning' ? 'btn-warning' : 'btn-primary'
             "
+            type="button"
             @click="$emit('confirm')"
           >
             {{ confirmText }}
@@ -54,9 +61,11 @@
 </template>
 
 <script setup>
+import { watch, onBeforeUnmount } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 
-defineProps({
+const props = defineProps({
   show: {
     type: Boolean,
     required: true
@@ -84,7 +93,31 @@ defineProps({
   }
 })
 
-defineEmits(['confirm', 'cancel'])
+const emit = defineEmits(['confirm', 'cancel'])
+
+const onCancel = () => emit('cancel')
+
+let unregisterEscape = null
+const clearEscape = () => {
+  unregisterEscape?.()
+  unregisterEscape = null
+}
+
+watch(
+  () => props.show,
+  (visible) => {
+    clearEscape()
+    if (visible) {
+      unregisterEscape = registerModalEscape(() => {
+        onCancel()
+        return true
+      })
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(clearEscape)
 </script>
 
 <style scoped>
@@ -93,7 +126,7 @@ defineEmits(['confirm', 'cancel'])
   backdrop-filter: blur(8px);
 }
 
-:global(.dark) .modal {
+.dark .modal {
   background: rgba(0, 0, 0, 0.7);
   backdrop-filter: blur(8px);
 }

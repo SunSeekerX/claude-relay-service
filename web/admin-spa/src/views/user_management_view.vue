@@ -90,8 +90,26 @@
               ><span class="user-role">{{ roleLabel(user.role) }}</span>
             </div>
             <div class="user-meta">
-              <span>@{{ user.username }}</span
-              ><span>{{ user.email || '未设置邮箱' }}</span>
+              <button
+                class="inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400"
+                :title="`点击复制用户名：${user.username}`"
+                type="button"
+                @click="copyText(user.username, '已复制用户名')"
+              >
+                <span>@{{ user.username }}</span>
+                <i class="i-lucide-copy text-sm opacity-60" />
+              </button>
+              <button
+                v-if="user.email"
+                class="inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400"
+                :title="`点击复制邮箱：${user.email}`"
+                type="button"
+                @click="copyText(user.email, '已复制邮箱')"
+              >
+                <span>{{ user.email }}</span>
+                <i class="i-lucide-copy text-sm opacity-60" />
+              </button>
+              <span v-else>未设置邮箱</span>
             </div>
           </div>
           <dl class="user-row-metrics">
@@ -144,11 +162,11 @@
       @close="showStatsModal = false"
     />
     <ConfirmModal
-      :confirm-class="confirmAction.confirmClass"
       :confirm-text="confirmAction.confirmText"
       :message="confirmAction.message"
       :show="showConfirmModal"
       :title="confirmAction.title"
+      :type="confirmAction.type || 'primary'"
       @cancel="showConfirmModal = false"
       @confirm="handleConfirmAction"
     />
@@ -166,7 +184,7 @@ import { ref, computed, onMounted } from 'vue'
 
 import * as httpApis from '@/libs/http_apis'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
-import { showToast, formatNumber, formatDate } from '@/libs/tools'
+import { copyText, showToast, formatNumber, formatDate } from '@/libs/tools'
 import CustomDropdown from '@/components/common/custom_dropdown.vue'
 import UserUsageStatsModal from '@/components/admin/user_usage_stats_modal.vue'
 import ChangeRoleModal from '@/components/admin/change_role_modal.vue'
@@ -256,7 +274,7 @@ const loadUsers = async () => {
     if (isOk(statsResponse)) {
       userStats.value = dataOf(statsResponse)?.stats
     } else {
-      showToast(msgOf(statsResponse, 'Failed to load user stats'), 'error')
+      showToast(msgOf(statsResponse, '加载用户统计失败'), 'error')
     }
   } catch (error) {
     console.error('加载用户失败:', error)
@@ -287,7 +305,7 @@ const toggleUserStatus = (user) => {
       ? `确定停用用户“${user.displayName || user.username}”？停用后将无法登录。`
       : `确定启用用户“${user.displayName || user.username}”？`,
     confirmText: user.isActive ? '停用' : '启用',
-    confirmClass: user.isActive ? 'bg-red-600 hover:bg-red-700' : 'bg-green-600 hover:bg-green-700',
+    type: user.isActive ? 'danger' : 'primary',
     action: 'toggleStatus'
   }
   showConfirmModal.value = true
@@ -301,7 +319,7 @@ const disableUserApiKeys = (user) => {
     title: '停用全部 Key',
     message: `确定停用“${user.displayName || user.username}”的全部 ${user.apiKeyCount} 个 Key？这些 Key 将无法继续调用服务。`,
     confirmText: '停用 Key',
-    confirmClass: 'bg-red-600 hover:bg-red-700',
+    type: 'danger',
     action: 'disableKeys'
   }
   showConfirmModal.value = true
@@ -318,16 +336,17 @@ const handleConfirmAction = async () => {
 
   try {
     if (action === 'toggleStatus') {
+      const nextActive = !user.isActive
       const response = await httpApis.updateFrontUserStatusApi(user.id, {
-        isActive: !user.isActive
+        isActive: nextActive
       })
 
       if (isOk(response)) {
         const userIndex = users.value.findIndex((u) => u.id === user.id)
         if (userIndex !== -1) {
-          users.value[userIndex].isActive = !user.isActive
+          users.value[userIndex].isActive = nextActive
         }
-        showToast(user.isActive ? '用户已启用' : '用户已停用', 'success')
+        showToast(nextActive ? '用户已启用' : '用户已停用', 'success')
         await loadUsers()
       } else {
         showToast(msgOf(response, '操作失败，请重试'), 'error')
@@ -409,7 +428,7 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 6px 10px;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .user-meta {
   margin-top: 6px;
@@ -427,7 +446,7 @@ onMounted(() => {
   flex-wrap: wrap;
   gap: 6px 14px;
   margin: 0;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .user-row-metrics > div {
   display: flex;

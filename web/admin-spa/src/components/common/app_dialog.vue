@@ -10,7 +10,7 @@
         :aria-label="title"
         aria-modal="true"
         class="modal-content app-dialog mx-auto flex w-full flex-col overflow-hidden"
-        :class="sizeClass"
+        :class="[sizeClass, fixedHeight && 'app-dialog--fixed']"
         role="dialog"
       >
         <!-- 头 -->
@@ -60,8 +60,9 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, watch, onBeforeUnmount } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -74,6 +75,8 @@ const props = defineProps({
   size: { type: String, default: 'md' },
   closable: { type: Boolean, default: true },
   closeOnMask: { type: Boolean, default: true },
+  closeOnEsc: { type: Boolean, default: true },
+  fixedHeight: { type: Boolean, default: false },
   showHeader: { type: Boolean, default: true },
   bodyClass: { type: [String, Array, Object], default: '' }
 })
@@ -101,6 +104,29 @@ const close = () => {
 const onMask = () => {
   if (props.closeOnMask && props.closable) close()
 }
+
+let unregisterEscape = null
+const clearEscape = () => {
+  unregisterEscape?.()
+  unregisterEscape = null
+}
+
+watch(
+  () => props.modelValue,
+  (visible) => {
+    clearEscape()
+    if (visible) {
+      unregisterEscape = registerModalEscape(() => {
+        if (!props.closeOnEsc || !props.closable) return false
+        close()
+        return true
+      })
+    }
+  },
+  { immediate: true }
+)
+
+onBeforeUnmount(clearEscape)
 </script>
 
 <style scoped>
@@ -108,6 +134,12 @@ const onMask = () => {
   max-height: min(92dvh, 960px);
   /* 统一紧凑内边距：不再 p-6/p-8 */
   padding: 0;
+}
+
+@media (min-width: 768px) {
+  .app-dialog--fixed {
+    height: min(86dvh, 840px);
+  }
 }
 
 .app-dialog--sm {

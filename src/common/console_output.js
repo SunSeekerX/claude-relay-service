@@ -21,7 +21,14 @@ const identityKeys = ['requestId', 'model', 'accountId', 'routeCode', 'protocolT
 
 export const formatConsoleEntry = (info, { detailed = false } = {}) => {
   const level = String(info.level).toUpperCase()
-  const color = info.level === 'error' ? chalk.red : info.level === 'warn' ? chalk.yellow : chalk.cyan
+  const color =
+    info.level === 'error'
+      ? chalk.red
+      : info.level === 'warn'
+        ? chalk.yellow
+        : ['debug', 'verbose', 'silly'].includes(info.level)
+          ? chalk.gray
+          : chalk.cyan
   const prefix = `${chalk.gray(info.timestamp)} ${color(level.padEnd(5))}`
   const expanded = detailed || ['warn', 'error'].includes(info.level)
   const message =
@@ -45,7 +52,12 @@ export const formatConsoleEntry = (info, { detailed = false } = {}) => {
       .filter((key) => identity[key] !== undefined && identity[key] !== null)
       .map((key) => `${key}=${singleLine(identity[key])}`)
     if (identity.usage) {
-      labels.push(`tokens=${identity.usage.totalTokens}`, `cost=$${identity.usage.cost}`)
+      if (identity.usage.totalTokens !== undefined) {
+        labels.push(`tokens=${identity.usage.totalTokens}`)
+      }
+      if (identity.usage.cost !== undefined) {
+        labels.push(`cost=$${identity.usage.cost}`)
+      }
     }
     if (identity.clientDisconnected) {
       labels.push('client=disconnected')

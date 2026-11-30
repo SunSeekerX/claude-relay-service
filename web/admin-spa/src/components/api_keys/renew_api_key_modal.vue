@@ -1,6 +1,10 @@
 <template>
   <ModalTransition @after-leave="onClosed">
-    <div v-if="visible" class="modal fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      v-if="visible"
+      class="modal fixed inset-0 z-50 flex items-center justify-center p-4"
+      @click.self="!loading && requestClose()"
+    >
       <div class="modal-content mx-auto flex max-h-[90vh] w-full max-w-md flex-col p-4">
         <div class="mb-3 flex items-center justify-between">
           <div class="flex items-center gap-3">
@@ -60,8 +64,8 @@
               <AppDateRangePicker
                 v-model="form.customExpireDate"
                 class="w-full"
-                mode="single"
                 :min="minDateTime"
+                mode="single"
                 :presets="false"
                 @change="updateCustomRenewExpireAt"
               />
@@ -75,7 +79,7 @@
         <div class="flex items-center gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
           <DialogSaveActions
             class="w-full"
-            :disabled="!form.renewDuration"
+            :disabled="!form.renewDuration || (form.renewDuration === 'custom' && !form.newExpiresAt)"
             :loading="loading"
             @cancel="requestClose"
             @save="renewApiKey"
@@ -87,12 +91,17 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { showToast } from '@/libs/tools'
-import { toStoreDateTime, localDateTimeInputToISOString } from '@/libs/time'
+import {
+  formatLocalDateTime,
+  toStoreDateTime,
+  localDateTimeInputToISOString
+} from '@/libs/time'
 import * as httpApis from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
 
@@ -107,15 +116,24 @@ const emit = defineEmits(['close', 'success'])
 
 // 弹窗进入/退出动画：挂载后置 visible 触发进入，关闭时先播退出动画再通知父级卸载
 const visible = ref(false)
-onMounted(() => {
-  visible.value = true
-})
+const loading = ref(false)
 const requestClose = () => {
+  if (loading.value) return
   visible.value = false
 }
 const onClosed = () => emit('close')
 
-const loading = ref(false)
+let releaseEsc = null
+onMounted(() => {
+  visible.value = true
+  releaseEsc = registerModalEscape(requestClose)
+})
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
 
 const renewDurationOptions = [
   { value: '7d', label: '延长 7 天' },
@@ -145,16 +163,7 @@ const minDateTime = computed(() => {
 })
 
 // 格式化过期日期
-const formatExpireDate = (dateString) => {
-  const date = new Date(dateString)
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
-}
+const formatExpireDate = (dateString) => formatLocalDateTime(dateString, 'YYYY-MM-DD HH:mm') || '-'
 
 // 更新续期后的过期时间
 const updateRenewExpireAt = () => {
@@ -169,6 +178,9 @@ const updateRenewExpireAt = () => {
   }
 
   if (form.renewDuration === 'custom') {
+    form.newExpiresAt = form.customExpireDate
+      ? localDateTimeInputToISOString(form.customExpireDate)
+      : null
     return
   }
 

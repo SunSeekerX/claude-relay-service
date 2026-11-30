@@ -225,9 +225,10 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import CustomDropdown from '@/components/common/custom_dropdown.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { APP_CONFIG, copyText } from '@/libs/tools'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
 import {
@@ -659,10 +660,28 @@ const handleClose = () => {
   emit('close')
 }
 
+let releaseEsc = null
+const syncEscHandler = (visible) => {
+  if (visible) {
+    if (!releaseEsc) releaseEsc = registerModalEscape(handleClose)
+  } else if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+}
+
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
+
 // ========== 监听 ==========
 watch(
   () => props.show,
   (newVal) => {
+    syncEscHandler(newVal)
     if (newVal) {
       state.resetState()
       // 首轮加载失败时每次打开重试拉取（成功后由 watch(defaultModel) 回填 selectedModel、解除按钮禁用）
@@ -712,7 +731,7 @@ watch(
   padding: 12px;
   background: rgb(15 23 42 / 0.4);
   backdrop-filter: blur(3px);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .test-mask {
   position: absolute;

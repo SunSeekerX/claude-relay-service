@@ -26,12 +26,12 @@
               <code class="cs-code">/api/v1/messages</code>
               与
               <code class="cs-code">/claude/v1/messages</code>
-              的 Claude Code CLI。与 API Key 级限制为 OR。
+              的 Claude Code CLI，与 API Key 级限制任一开启即生效。
             </p>
           </div>
           <AppSwitch
-            :model-value="!!claudeConfig.claudeCodeOnlyEnabled"
             color="blue"
+            :model-value="!!claudeConfig.claudeCodeOnlyEnabled"
             size="md"
             @change="(value) => onToggle('claudeCodeOnlyEnabled', value)"
           />
@@ -44,13 +44,12 @@
           <div class="cs-row__text">
             <div class="cs-row__title">强制会话绑定</div>
             <p class="cs-row__desc">
-              将原始 session ID 绑定首次账户，保证上下文一致；污染会话（历史无记录且 messages.length
-              &gt; 1）会被拒绝。
+              将原始 session ID 绑定首次账户，保证上下文一致；污染会话（服务端无历史记录却携带多轮上下文消息）会被拒绝。
             </p>
           </div>
           <AppSwitch
-            :model-value="!!claudeConfig.globalSessionBindingEnabled"
             color="blue"
+            :model-value="!!claudeConfig.globalSessionBindingEnabled"
             size="md"
             @change="(value) => onToggle('globalSessionBindingEnabled', value)"
           />
@@ -72,8 +71,8 @@
             <textarea
               v-model="claudeConfig.sessionBindingErrorMessage"
               class="form-input w-full"
-              rows="2"
               placeholder="你的本地session已污染，请清理后使用。"
+              rows="2"
               @change="saveClaudeConfig({ silent: true })"
             ></textarea>
           </label>
@@ -90,8 +89,8 @@
             </p>
           </div>
           <AppSwitch
-            :model-value="!!claudeConfig.userMessageQueueEnabled"
             color="blue"
+            :model-value="!!claudeConfig.userMessageQueueEnabled"
             size="md"
             @change="(value) => onToggle('userMessageQueueEnabled', value)"
           />
@@ -130,8 +129,8 @@
             <p class="cs-row__desc">账户并发打满后进入排队，而非直接 429。</p>
           </div>
           <AppSwitch
-            :model-value="!!claudeConfig.concurrentRequestQueueEnabled"
             color="blue"
+            :model-value="!!claudeConfig.concurrentRequestQueueEnabled"
             size="md"
             @change="(value) => onToggle('concurrentRequestQueueEnabled', value)"
           />
@@ -181,8 +180,8 @@
             </p>
           </div>
           <AppSwitch
-            :model-value="!!claudeConfig.requestDetailCaptureEnabled"
             color="blue"
+            :model-value="!!claudeConfig.requestDetailCaptureEnabled"
             size="md"
             @change="(value) => onToggle('requestDetailCaptureEnabled', value)"
           />
@@ -233,10 +232,10 @@
               </p>
             </div>
             <AppSwitch
-              :model-value="!!claudeConfig.requestDetailBodyPreviewEnabled"
               color="blue"
-              size="sm"
               :disabled="requestDetailBodyPreviewSaving"
+              :model-value="!!claudeConfig.requestDetailBodyPreviewEnabled"
+              size="sm"
               @change="handleRequestDetailBodyPreviewToggle"
             />
           </div>
@@ -253,10 +252,10 @@
             </p>
           </div>
           <AppSwitch
-            :model-value="!!claudeConfig.errorHistoryCollectionEnabled"
             color="blue"
-            size="md"
             :disabled="errorHistoryCollectionSaving"
+            :model-value="!!claudeConfig.errorHistoryCollectionEnabled"
+            size="md"
             @change="handleErrorHistoryCollectionToggle"
           />
         </div>
@@ -487,6 +486,8 @@ const saveClaudeConfig = async (options = {}) => {
         showToast(payload.warning, 'warning')
       } else if (!silent) {
         showToast(msgOf(response, '转发配置已保存'), 'success')
+      } else {
+        showToast('已保存', 'success', '', 1600)
       }
       return response
     }
@@ -593,14 +594,14 @@ onBeforeUnmount(() => {
   flex: 1;
 }
 .cs-row__title {
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   font-weight: 600;
   line-height: 1.4;
   color: var(--text-primary);
 }
 .cs-row__desc {
   margin: 0.2rem 0 0;
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   line-height: 1.45;
   color: var(--text-secondary);
 }
@@ -608,7 +609,7 @@ onBeforeUnmount(() => {
   border-radius: 0.25rem;
   background: color-mix(in srgb, var(--text-primary) 8%, transparent);
   padding: 0 0.25rem;
-  font-size: 0.8125rem;
+  font-size: var(--base-font-size, 14px);
 }
 .cs-sub {
   margin-top: 0.75rem;
@@ -639,7 +640,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .cs-field__label {
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   color: var(--text-secondary);
 }
 </style>

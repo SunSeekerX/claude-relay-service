@@ -54,7 +54,7 @@ const acquireFileLock = async (id) => {
 
 export const startTokenizerTask = async (input) => {
   if (
-    !['download', 'update', 'apply', 'verify', 'check-updates'].includes(input.operation) ||
+    !['download', 'update', 'update-and-apply', 'apply', 'verify', 'check-updates'].includes(input.operation) ||
     !Array.isArray(input.ids) ||
     input.ids.length === 0 ||
     input.ids.length > 64 ||
@@ -117,7 +117,7 @@ export const startTokenizerTask = async (input) => {
         })
     }, 15000)
     try {
-      if (['download', 'update', 'apply'].includes(task.operation)) {
+      if (['download', 'update', 'update-and-apply', 'apply'].includes(task.operation)) {
         unlockFile = await acquireFileLock(id)
       }
       task.state = 'running'

@@ -25,7 +25,10 @@ export const escapeHtml = (value) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
 
-export const showToast = (message, type = 'info', title = '', duration = 2500) => {
+export const showToast = (message, type = 'info', title = '', duration) => {
+  const effectiveDuration =
+    duration === undefined ? (type === 'error' || type === 'warning' ? 4500 : 2500) : duration
+
   // 创建容器
   if (!toastContainer) {
     toastContainer = document.createElement('div')
@@ -62,24 +65,52 @@ export const showToast = (message, type = 'info', title = '', duration = 2500) =
     </button>
   `
 
+  let dismissed = false
+  let timer = null
+  let remaining = effectiveDuration
+  let startedAt = Date.now()
   const closeBtn = toast.querySelector('.app-toast__close')
   const dismiss = () => {
+    if (dismissed) return
+    dismissed = true
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
     toast.style.transform = 'translateX(120%)'
     setTimeout(() => toast.remove(), 250)
   }
+  const startTimer = (ms) => {
+    if (ms <= 0) return
+    startedAt = Date.now()
+    timer = setTimeout(dismiss, ms)
+  }
+  toast.addEventListener('mouseenter', () => {
+    if (!timer) return
+    clearTimeout(timer)
+    timer = null
+    remaining = Math.max(0, remaining - (Date.now() - startedAt))
+  })
+  toast.addEventListener('mouseleave', () => {
+    if (dismissed || effectiveDuration <= 0 || timer) return
+    startTimer(Math.max(400, remaining))
+  })
   closeBtn?.addEventListener('click', (e) => {
     e.stopPropagation()
     dismiss()
   })
-  toast.addEventListener('click', dismiss)
+  toast.addEventListener('click', () => {
+    if (window.getSelection?.()?.toString()) return
+    dismiss()
+  })
 
   toastContainer.appendChild(toast)
   requestAnimationFrame(() => {
     toast.style.transform = 'translateX(0)'
   })
 
-  if (duration > 0) {
-    setTimeout(dismiss, duration)
+  if (effectiveDuration > 0) {
+    startTimer(effectiveDuration)
   }
 
   return id

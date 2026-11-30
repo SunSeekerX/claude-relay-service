@@ -130,7 +130,7 @@ import { ref } from 'vue'
 
 import { showToast } from '@/libs/tools'
 import { inspectAccountImportApi, importAccountsApi } from '@/libs/http_apis'
-import { isOk, msgOf } from '@/libs/http_envelope'
+import { dataOf, isOk, msgOf } from '@/libs/http_envelope'
 
 const emit = defineEmits(['imported'])
 
@@ -212,8 +212,15 @@ const doInspect = async () => {
       showToast(msgOf(response, '预检失败'), 'error')
       return
     }
-    inspectResult.value = response
-    if (response.format === 'unknown') {
+    const payload = dataOf(response, {})
+    const summary = payload.summary || { importable: 0, conflicts: 0, unsupported: 0 }
+    inspectResult.value = {
+      ...payload,
+      summary,
+      items: Array.isArray(payload.items) ? payload.items : [],
+      errors: Array.isArray(payload.errors) ? payload.errors : []
+    }
+    if (payload.format === 'unknown') {
       showToast('无法识别文件格式', 'warning')
     }
   } catch (error) {
@@ -238,9 +245,14 @@ const doImport = async () => {
       showToast(msgOf(response, '导入失败'), 'error')
       return
     }
+    const result = dataOf(response, {})
+    const created = Number(result.created) || 0
+    const updated = Number(result.updated) || 0
+    const skipped = Number(result.skipped) || 0
+    const failed = Number(result.failed) || 0
     showToast(
-      `导入完成：新建 ${response.created}，更新 ${response.updated}，跳过 ${response.skipped}，失败 ${response.failed}`,
-      response.failed > 0 ? 'warning' : 'success'
+      `导入完成：新建 ${created}，更新 ${updated}，跳过 ${skipped}，失败 ${failed}`,
+      failed > 0 ? 'warning' : 'success'
     )
     emit('imported')
   } catch (error) {

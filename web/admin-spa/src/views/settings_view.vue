@@ -27,7 +27,7 @@
           style="border-color: var(--divider-color)"
         >
           <template v-for="group in sectionGroups" :key="group.key">
-            <div class="px-2 pb-1 pt-3 text-xs font-semibold text-gray-400 first:pt-1 dark:text-gray-500">
+            <div class="px-2 pb-1 pt-3 text-sm font-semibold text-gray-500 first:pt-1 dark:text-gray-400">
               {{ group.label }}
             </div>
             <router-link
@@ -35,6 +35,7 @@
               :key="tab.key"
               class="t-side-nav__item"
               :class="{ 'is-active': activeSection === tab.key }"
+              :title="tab.hint || tab.label"
               :to="{ name: 'Settings', params: { section: tab.key } }"
             >
               <span class="t-side-nav__icon">
@@ -48,7 +49,7 @@
 
       <div
         class="settings-main custom-scrollbar min-h-0 min-w-0 flex-1 px-3 sm:px-4 md:px-6"
-        :class="activeSection === 'securityEvents' ? 'flex flex-col overflow-hidden' : activeSection === 'modelPricing' ? 'md:flex md:flex-col md:overflow-hidden' : 'md:overflow-y-auto'"
+        :class="activeSection === 'securityEvents' ? 'flex flex-col overflow-hidden' : isDesktopFullHeight ? 'md:flex md:flex-col md:overflow-hidden' : 'md:overflow-y-auto'"
       >
         <div v-if="bootLoading" class="py-12 text-center">
           <div class="loading-spinner mx-auto mb-4"></div>
@@ -58,7 +59,7 @@
         <div
           v-else
           class="settings-panel py-1"
-          :class="{ 'min-h-0 flex-1 overflow-hidden': activeSection === 'securityEvents', 'md:flex md:min-h-0 md:flex-1 md:flex-col md:overflow-hidden': activeSection === 'modelPricing' }"
+          :class="{ 'min-h-0 flex-1 overflow-hidden': activeSection === 'securityEvents', 'md:flex md:min-h-0 md:flex-1 md:flex-col md:overflow-hidden': isDesktopFullHeight }"
         >
           <!-- 首次进入某分区才挂载；之后 v-show 保活，避免切 tab 丢草稿，也避免一进设置就全量打接口 -->
           <BrandingSettingsSection
@@ -183,10 +184,19 @@ const sectionGroups = [
 const sectionTabs = sectionGroups.flatMap((group) => group.tabs)
 const validSections = sectionTabs.map((tab) => tab.key)
 
+const DESKTOP_FULL_HEIGHT_SECTIONS = new Set([
+  'modelPricing',
+  'tokenizers',
+  'protocol',
+  'testPrompts'
+])
+
 const activeSection = computed(() => {
   const section = route.params.section
   return validSections.includes(section) ? section : 'branding'
 })
+
+const isDesktopFullHeight = computed(() => DESKTOP_FULL_HEIGHT_SECTIONS.has(activeSection.value))
 
 // 仅挂载访问过的分区：兼顾「按需加载」与「切回保留草稿」
 const visitedSections = reactive(Object.fromEntries(validSections.map((key) => [key, false])))

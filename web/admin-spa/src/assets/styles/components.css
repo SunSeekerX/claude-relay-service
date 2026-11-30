@@ -665,10 +665,10 @@ input.form-input--with-icon,
   border: 1px solid transparent;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
   color: #fff;
-  font-size: 0.875rem;
-  line-height: 1.25;
+  font-size: var(--base-font-size, 14px);
+  line-height: 1.35;
   pointer-events: auto;
-  cursor: pointer;
+  user-select: text;
 }
 
 .app-toast__icon {
@@ -687,12 +687,12 @@ input.form-input--with-icon,
 
 .app-toast__title {
   font-weight: 600;
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   margin-bottom: 0.125rem;
 }
 
 .app-toast__msg {
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   opacity: 0.95;
   word-break: break-word;
 }
@@ -795,7 +795,7 @@ input.form-input--with-icon,
   border-radius: 0.75rem;
   background: var(--surface-muted, rgb(243 244 246));
   padding: 0 0.75rem 0 2.25rem;
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   color: var(--text-primary);
   box-shadow: none;
   outline: none;
@@ -920,7 +920,7 @@ html.dark .input-text:-webkit-autofill:focus,
   border-radius: 0.75rem;
   background: rgb(243 244 246);
   color: rgb(55 65 81);
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   font-weight: 500;
   line-height: 1.25;
   cursor: pointer;
@@ -949,7 +949,7 @@ html.dark .toolbar-btn:hover,
   align-items: center;
   border-radius: 9999px;
   padding: 0.125rem 0.5rem;
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   font-weight: 600;
   line-height: 1.25;
 }

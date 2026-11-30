@@ -1,4 +1,5 @@
 import { resolveResponsesConfiguration } from './relay_responses_configuration.js'
+import { normalizeNamedToolNotifications, requireResponsesCallId } from './relay_responses_tool_context.js'
 /**
  * Codex Responses API → OpenAI Chat Completions 格式转换器
  * 将 Codex/OpenAI Responses API 的 SSE 事件转为标准 chat.completion / chat.completion.chunk 格式
@@ -589,7 +590,9 @@ export class CodexToOpenAIConverter {
 
   // Responses API 请求 → OpenAI Chat Completions 请求（buildRequestFromOpenAI 的逆）
   buildChatRequestFromResponses(responsesBody = {}) {
-    const body = resolveResponsesConfiguration(responsesBody && typeof responsesBody === 'object' ? responsesBody : {})
+    const body = resolveResponsesConfiguration(
+      normalizeNamedToolNotifications(responsesBody && typeof responsesBody === 'object' ? responsesBody : {}).body,
+    )
     const result = {}
 
     if (body.model) {
@@ -711,7 +714,7 @@ export class CodexToOpenAIConverter {
         }
         const args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {})
         assistant.tool_calls.push({
-          id: item.call_id || item.id || `call_${messages.length}_${assistant.tool_calls.length}`,
+          id: requireResponsesCallId(item),
           type: 'function',
           function: {
             name: item.name || '',
@@ -725,7 +728,7 @@ export class CodexToOpenAIConverter {
         flushAssistant()
         messages.push({
           role: 'tool',
-          tool_call_id: item.call_id,
+          tool_call_id: requireResponsesCallId(item),
           content: typeof item.output === 'string' ? item.output : JSON.stringify(item.output ?? ''),
         })
         continue

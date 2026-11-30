@@ -24,14 +24,27 @@
         </div>
         <label class="min-w-0 flex-1"
           ><span class="mb-1 block text-sm t-text-secondary">API Key ID</span
-          ><input
-            v-model.trim="filters.apiKeyId"
-            class="form-input w-full"
-            placeholder="可选，粘贴 ID 后回车查询"
-            @keyup.enter="loadTasks"
-        /></label>
-        <div class="w-32">
-          <label class="mb-1 block text-sm t-text-secondary">每页</label
+          ><div class="relative">
+            <input
+              v-model.trim="filters.apiKeyId"
+              class="form-input w-full pr-8"
+              placeholder="可选，粘贴 ID 后回车查询"
+              @keyup.enter="loadTasks"
+            />
+            <button
+              v-if="filters.apiKeyId"
+              aria-label="清空 API Key ID"
+              class="input-affix-icon input-affix-icon--right cursor-pointer text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+              title="清空"
+              type="button"
+              @click="filters.apiKeyId = ''"
+            >
+              <i class="i-lucide-x text-sm" />
+            </button>
+          </div></label
+        >
+        <div class="w-36">
+          <label class="mb-1 block text-sm t-text-secondary">显示条数</label
           ><CustomDropdown v-model="filters.limit" :options="limitOptions" size="sm" />
         </div>
       </div>
@@ -70,7 +83,8 @@
                 type="button"
                 @click="copyText(task.requestId, '任务 ID 已复制')"
               >
-                {{ task.requestId }}
+                <span class="truncate">{{ task.requestId }}</span>
+                <i class="i-lucide-copy shrink-0 text-sm opacity-60" />
               </button>
               <p class="mt-1 font-medium">{{ keyLabel(task) }}</p>
               <button
@@ -79,7 +93,8 @@
                 type="button"
                 @click="copyText(task.apiKeyId, 'Key ID 已复制')"
               >
-                Key {{ shortId(task.apiKeyId) }}
+                <span>Key {{ shortId(task.apiKeyId) }}</span>
+                <i class="i-lucide-copy shrink-0 text-sm opacity-60" />
               </button>
             </td>
             <td>
@@ -92,7 +107,8 @@
                 type="button"
                 @click="copyText(task.accountId, '账户 ID 已复制')"
               >
-                {{ task.accountId ? `ID ${shortId(task.accountId)}` : '无关联账户' }}
+                <span>{{ task.accountId ? `ID ${shortId(task.accountId)}` : '无关联账户' }}</span>
+                <i v-if="task.accountId" class="i-lucide-copy shrink-0 text-sm opacity-60" />
               </button>
             </td>
             <td>
@@ -139,7 +155,7 @@ const statusOptions = [
   { value: 'completed', label: '已完成' },
   { value: 'failed', label: '失败' }
 ]
-const limitOptions = [20, 50, 100, 200].map((value) => ({ value, label: `${value} / 页` }))
+const limitOptions = [20, 50, 100, 200].map((value) => ({ value, label: `最近 ${value} 条` }))
 const formatCost = (value) => Number(value ?? 0).toFixed(4)
 const statusLabel = (value) =>
   ({
@@ -215,12 +231,14 @@ onMounted(refreshTasks)
 <style scoped>
 .task-copy,
 .task-secondary-copy {
-  display: block;
-  max-width: 250px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
   overflow: hidden;
   text-overflow: ellipsis;
   text-align: left;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .task-copy {
   color: var(--text-primary);
@@ -238,7 +256,7 @@ onMounted(refreshTasks)
   display: inline-flex;
   padding: 3px 8px;
   border-radius: var(--radius-sm);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   white-space: nowrap;
 }
 .video-task-table tbody tr {

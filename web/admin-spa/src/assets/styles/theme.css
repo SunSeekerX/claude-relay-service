@@ -487,7 +487,8 @@ html[data-theme]:root .table-container table th {
   background: var(--table-head-bg);
   color: var(--text-secondary);
 }
-html[data-theme]:root .table-container table tbody tr:nth-child(even) {
+html[data-theme]:root .table-container table tbody tr:nth-child(even),
+html[data-theme]:root .table-container table tbody[data-row-parity='1'] > tr {
   background: var(--surface-muted);
 }
 html[data-theme]:root .table-container table tbody tr:hover {

@@ -11,7 +11,7 @@
         @change="handleDisableChange"
       />
       <span class="text-sm text-gray-700 dark:text-gray-300">
-        禁用该账号临时冷却（不再因 503/5xx 自动进入 TTL）
+        禁用该账号临时冷却（不再因 503/5xx 自动进入冷却期）
       </span>
     </label>
     <div class="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -20,7 +20,8 @@
           503 冷却秒数（留空=全局，0=关闭）
         </label>
         <input
-          class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-700 dark:text-gray-200"
+          class="form-input w-full border-transparent disabled:cursor-not-allowed disabled:opacity-50 dark:border-transparent dark:bg-gray-700 dark:text-gray-200"
+          :disabled="disableTempUnavailable"
           min="0"
           placeholder="例如 30"
           type="number"
@@ -33,7 +34,8 @@
           5xx 冷却秒数（留空=全局，0=关闭）
         </label>
         <input
-          class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-700 dark:text-gray-200"
+          class="form-input w-full border-transparent disabled:cursor-not-allowed disabled:opacity-50 dark:border-transparent dark:bg-gray-700 dark:text-gray-200"
+          :disabled="disableTempUnavailable"
           min="0"
           placeholder="例如 120"
           type="number"

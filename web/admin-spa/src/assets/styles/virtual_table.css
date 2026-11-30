@@ -67,6 +67,9 @@
 .virtual-table-scroll [data-virtual-scope] + [data-virtual-scope] > tr:first-child > :is(td, th) {
   border-top: 1px solid var(--divider-color, var(--border-color));
 }
+.virtual-table-scroll tbody[data-row-parity='1'] > tr {
+  background: var(--surface-muted);
+}
 @media (max-width: 767px) {
   .virtual-table-scroll.virtual-table-mobile-fill {
     height: 80dvh !important;

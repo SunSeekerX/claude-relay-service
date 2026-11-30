@@ -42,15 +42,28 @@
                 />
               </label>
               <label class="block text-sm">
-                <span class="mb-1 block text-gray-600 dark:text-gray-300">Provider</span>
+                <span class="mb-1 block text-gray-600 dark:text-gray-300">服务商</span>
                 <input
                   v-model="form.provider"
                   class="form-input w-full"
-                  placeholder="anthropic / openai / google"
+                  list="internal-model-provider-options"
+                  placeholder="anthropic / openai / google / xai"
                 />
+                <datalist id="internal-model-provider-options">
+                  <option value="anthropic" />
+                  <option value="openai" />
+                  <option value="google" />
+                  <option value="xai" />
+                  <option value="bedrock" />
+                  <option value="vertex_ai" />
+                  <option value="azure" />
+                  <option value="deepseek" />
+                  <option value="mistral" />
+                  <option value="cohere" />
+                </datalist>
               </label>
               <label class="block text-sm">
-                <span class="mb-1 block text-gray-600 dark:text-gray-300">Mode</span>
+                <span class="mb-1 block text-gray-600 dark:text-gray-300">模式</span>
                 <input
                   v-model="form.mode"
                   class="form-input w-full"
@@ -68,14 +81,15 @@
                 </datalist>
               </label>
               <label class="block text-sm">
-                <span class="mb-1 block text-gray-600 dark:text-gray-300">Model Group</span>
+                <span class="mb-1 block text-gray-600 dark:text-gray-300">模型分组</span>
                 <input
                   v-model="form.modelGroup"
                   class="form-input w-full"
+                  placeholder="可选，如 claude / gpt / gemini"
                 />
               </label>
               <label class="block text-sm">
-                <span class="mb-1 block text-gray-600 dark:text-gray-300">最大输入 tokens</span>
+                <span class="mb-1 block text-gray-600 dark:text-gray-300">最大输入 Token</span>
                 <input
                   v-model.number="form.maxInputTokens"
                   class="form-input w-full"
@@ -84,7 +98,7 @@
                 />
               </label>
               <label class="block text-sm">
-                <span class="mb-1 block text-gray-600 dark:text-gray-300">最大输出 tokens</span>
+                <span class="mb-1 block text-gray-600 dark:text-gray-300">最大输出 Token</span>
                 <input
                   v-model.number="form.maxOutputTokens"
                   class="form-input w-full"
@@ -97,7 +111,7 @@
                 <input
                   v-model="form.deprecationDate"
                   class="form-input w-full"
-                  placeholder="YYYY-MM-DD"
+                  type="date"
                 />
               </label>
             </div>
@@ -511,11 +525,12 @@
 </template>
 
 <script setup>
-import { reactive, ref, watch } from 'vue'
+import { onUnmounted, reactive, ref, watch } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
 import { createInternalModelApi, saveInternalModelApi } from '@/libs/http_apis.js'
 import { isOk, msgOf } from '@/libs/http_envelope'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { showToast } from '@/libs/tools.js'
 
 const props = defineProps({
@@ -526,9 +541,27 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'saved'])
 const created = ref(false)
+let releaseEsc = null
 
-watch(() => props.show, () => {
-  created.value = false
+watch(
+  () => props.show,
+  (visible) => {
+    created.value = false
+    if (visible) {
+      if (!releaseEsc) releaseEsc = registerModalEscape(() => emit('close'))
+    } else if (releaseEsc) {
+      releaseEsc()
+      releaseEsc = null
+    }
+  },
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
 })
 
 const capabilityKeys = [

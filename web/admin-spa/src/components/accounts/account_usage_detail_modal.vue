@@ -6,7 +6,7 @@
     >
       <div class="absolute inset-0" @click="handleClose" />
       <div
-        class="modal-panel relative z-10 mx-3 flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-gray-200/70 bg-white/95 shadow-2xl ring-1 ring-black/5 transition-all dark:border-gray-700/60 dark:bg-gray-900/95 dark:ring-white/10 sm:mx-4 sm:p-1"
+        class="modal-panel relative z-10 mx-3 flex h-[min(88dvh,880px)] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-gray-200/70 bg-white/95 shadow-2xl ring-1 ring-black/5 transition-all dark:border-gray-700/60 dark:bg-gray-900/95 dark:ring-white/10 sm:mx-4 sm:p-1"
       >
         <!-- 顶部栏 -->
         <div
@@ -47,9 +47,10 @@
           <div class="flex items-center gap-2">
             <button
               class="flex items-center gap-2 rounded-full bg-purple-100 px-3 py-2 text-sm font-semibold text-purple-700 transition hover:bg-purple-200 dark:bg-purple-500/10 dark:text-purple-200 dark:hover:bg-purple-500/20"
+              type="button"
               @click="goTimeline"
             >
-              <i class="i-lucide-clock" /> 请求时间线
+              <i class="i-lucide-scroll-text" /> 请求日志
             </button>
             <button
               class="flex h-10 w-10 items-center justify-center rounded-full bg-gray-100 text-gray-500 transition hover:bg-gray-200 hover:text-gray-700 dark:bg-gray-800 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-gray-200"
@@ -345,6 +346,7 @@ import AccountUsageWindows from './account_usage_windows.vue'
 import Chart from 'chart.js/auto'
 import { useThemeStore } from '@/stores/theme'
 
+import { registerModalEscape } from '@/libs/modal_escape'
 import { formatNumber } from '@/libs/tools'
 import { formatLocalDate, formatLocalDateTime } from '@/libs/time'
 
@@ -370,8 +372,12 @@ const platformLabelMap = {
   'claude-console': 'Claude Console',
   openai: 'OpenAI',
   'openai-responses': 'OpenAI Responses',
+  'azure-openai': 'Azure OpenAI',
+  azure_openai: 'Azure OpenAI',
   gemini: 'Gemini',
   'gemini-api': 'Gemini API',
+  'gemini-antigravity': 'Gemini Antigravity',
+  ccr: 'CCR',
   droid: 'Droid',
   grok: 'Grok',
   bedrock: 'Claude AWS Bedrock'
@@ -590,19 +596,26 @@ const handleClose = () => {
 
 const goTimeline = () => {
   if (!props.account?.id) return
-  // 交给父级用 dialog 打开时间线，不再整页跳转
+  // 交给父级用 dialog 打开请求日志，不再整页跳转
   emit('open-timeline', props.account)
 }
 
+let releaseEsc = null
 watch(
   () => props.show,
   (visible) => {
-    if (visible && !props.loading) {
-      renderChart()
-    } else if (!visible) {
+    if (visible) {
+      if (!releaseEsc) releaseEsc = registerModalEscape(handleClose)
+      if (!props.loading) renderChart()
+    } else {
+      if (releaseEsc) {
+        releaseEsc()
+        releaseEsc = null
+      }
       cleanupChart()
     }
-  }
+  },
+  { immediate: true }
 )
 
 watch(
@@ -632,6 +645,10 @@ watch(
 )
 
 onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
   cleanupChart()
 })
 </script>

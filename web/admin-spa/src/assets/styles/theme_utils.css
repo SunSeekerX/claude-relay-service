@@ -184,7 +184,7 @@
   border-radius: 0.45rem;
   background: var(--surface-muted);
   color: var(--text-secondary);
-  font-size: 0.8rem;
+  font-size: 0.875rem;
 }
 .t-side-nav__item.is-active .t-side-nav__icon {
   background: var(--primary-color);

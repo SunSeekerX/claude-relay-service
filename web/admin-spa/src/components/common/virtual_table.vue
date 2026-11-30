@@ -41,10 +41,13 @@ provide('crs.virtual.table', { ...virtual, rows, columnCount })
 
 const viewportStyle = computed(() => {
   const cap = props.maxHeight
-  const height = availableHeight.value === null ? cap : `${availableHeight.value}px`
+  if (props.fillHeight) {
+    if (availableHeight.value === null) return {}
+    const height = `${availableHeight.value}px`
+    return { height, maxHeight: height }
+  }
   return {
-    maxHeight: props.fillHeight ? height : availableHeight.value === null ? cap : `min(${cap}, ${availableHeight.value}px)`,
-    ...(props.fillHeight ? { height } : {})
+    maxHeight: availableHeight.value === null ? cap : `min(${cap}, ${availableHeight.value}px)`
   }
 })
 let observer
@@ -90,16 +93,29 @@ const measureLayout = () => {
       group.style.minWidth = `${Math.ceil(buttonWidths.slice(0, 3).reduce((sum, width) => sum + width, gap * 2))}px`
     }
   }
-  cells.forEach((cell, index) => {
-    widths[index] = Math.max(Math.ceil(cell.getBoundingClientRect().width), widths[index] ?? 0)
-    const style = getComputedStyle(cell)
-    const extra = style.boxSizing === 'border-box' ? 0 :
-      ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce(
-        (sum, property) => sum + (Number.parseFloat(style[property]) || 0), 0
-      )
-    const minWidth = `${Math.max(0, widths[index] - extra)}px`
-    if (cell.style.minWidth !== minWidth) cell.style.minWidth = minWidth
-  })
+  if (getComputedStyle(table).tableLayout !== 'fixed') {
+    // 按真实内容宽度锁列，避免 min-w-full/w-full 拉伸空白与 Math.ceil 累加撑出假横向滚动条
+    const prevWidth = table.style.width
+    const prevMinWidth = table.style.minWidth
+    table.style.width = 'max-content'
+    table.style.minWidth = '0px'
+    try {
+      cells.forEach((cell, index) => {
+        const measured = Math.floor(cell.getBoundingClientRect().width * 100) / 100
+        widths[index] = Math.max(measured, widths[index] ?? 0)
+        const style = getComputedStyle(cell)
+        const extra = style.boxSizing === 'border-box' ? 0 :
+          ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce(
+            (sum, property) => sum + (Number.parseFloat(style[property]) || 0), 0
+          )
+        const minWidth = `${Math.max(0, widths[index] - extra)}px`
+        if (cell.style.minWidth !== minWidth) cell.style.minWidth = minWidth
+      })
+    } finally {
+      table.style.width = prevWidth
+      table.style.minWidth = prevMinWidth
+    }
+  }
 }
 const scheduleLayout = () => {
   if (!frame) frame = requestAnimationFrame(measureLayout)

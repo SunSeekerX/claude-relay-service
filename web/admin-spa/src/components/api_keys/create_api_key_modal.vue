@@ -561,8 +561,8 @@
                 <AppDateRangePicker
                   v-model="form.customExpireDate"
                   class="w-full"
-                  mode="single"
                   :min="minDateTime"
+                  mode="single"
                   :presets="false"
                   @change="updateCustomExpireAt"
                 />
@@ -962,7 +962,11 @@ import CuteOptionCards from '@/components/common/cute_option_cards.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 import { showToast } from '@/libs/tools'
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { toStoreDateTime, localDateTimeInputToISOString } from '@/libs/time'
+import {
+  formatLocalDateTime,
+  toStoreDateTime,
+  localDateTimeInputToISOString
+} from '@/libs/time'
 import { useClientsStore } from '@/stores/clients'
 import { useApiKeysStore } from '@/stores/api_keys'
 import * as httpApis from '@/libs/http_apis'
@@ -1442,14 +1446,8 @@ const updateCustomExpireAt = () => {
 
 // 格式化过期日期
 const formatExpireDate = (dateString) => {
-  const date = new Date(dateString)
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
+  if (!dateString) return ''
+  return formatLocalDateTime(dateString, 'YYYY-MM-DD HH:mm') || ''
 }
 
 // 添加限制的模型

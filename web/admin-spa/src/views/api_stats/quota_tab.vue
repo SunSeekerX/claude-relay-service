@@ -221,11 +221,16 @@
                       class="text-gray-400"
                       >无额度/时长变更</span
                     >
-                    <span
+                    <button
                       v-if="record.cardCode"
-                      class="truncate font-mono text-gray-400 dark:text-gray-500"
-                      >{{ record.cardCode }}</span
+                      class="inline-flex max-w-full items-center gap-1 truncate font-mono text-gray-500 transition-colors hover:text-blue-600 dark:text-gray-400 dark:hover:text-blue-400"
+                      :title="`点击复制卡号：${record.cardCode}`"
+                      type="button"
+                      @click="copyCardCode(record.cardCode)"
                     >
+                      <span class="truncate">{{ record.cardCode }}</span>
+                      <i class="i-lucide-copy shrink-0 text-sm opacity-70" />
+                    </button>
                   </p>
                 </div>
                 <div
@@ -249,7 +254,7 @@ import { storeToRefs } from 'pinia'
 import { useApiStatsStore } from '@/stores/api_stats'
 import { redeemCardByApiIdApi, getRedemptionHistoryByApiIdApi } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { formatDateTime, showToast } from '@/libs/tools'
+import { copyText, formatDateTime, showToast } from '@/libs/tools'
 
 defineProps({ embedded: { type: Boolean, default: false } })
 const emit = defineEmits(['busy-change'])
@@ -266,6 +271,10 @@ const redemptionHistory = ref([])
 const historyLoading = ref(false)
 
 const quotaSubTab = computed(() => route.meta.quotaSubTab || 'redeem')
+
+const copyCardCode = (code) => {
+  if (code) copyText(code, '已复制额度卡号')
+}
 
 const handleRedeem = async () => {
   if (!redeemCode.value.trim() || !apiId.value) return
@@ -372,7 +381,7 @@ watch(
   z-index: 1;
 }
 
-:global(.dark) .glass-strong {
+.dark .glass-strong {
   box-shadow:
     0 25px 50px -12px rgba(0, 0, 0, 0.7),
     0 0 0 1px rgba(55, 65, 81, 0.3),

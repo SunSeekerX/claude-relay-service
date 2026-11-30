@@ -6,7 +6,7 @@
       @click.self="close"
     >
       <div
-        class="modal-content mx-auto flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-xl bg-white shadow-xl dark:bg-gray-800"
+        class="modal-content mx-auto flex h-[min(78dvh,560px)] w-full max-w-lg flex-col overflow-hidden rounded-xl bg-white shadow-xl dark:bg-gray-800"
       >
         <!-- 头：标题单独一行 -->
         <div
@@ -64,13 +64,14 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { onUnmounted, ref, watch } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
 import ExportPanel from '@/components/accounts/migration/export_panel.vue'
 import ImportPanel from '@/components/accounts/migration/import_panel.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 
-defineProps({
+const props = defineProps({
   show: { type: Boolean, default: false },
   selectedIds: { type: Array, default: () => [] }
 })
@@ -78,4 +79,24 @@ defineProps({
 const emit = defineEmits(['close', 'imported'])
 const activeTab = ref('export')
 const close = () => emit('close')
+
+let releaseEsc = null
+watch(
+  () => props.show,
+  (visible) => {
+    if (visible) {
+      if (!releaseEsc) releaseEsc = registerModalEscape(close)
+    } else if (releaseEsc) {
+      releaseEsc()
+      releaseEsc = null
+    }
+  },
+  { immediate: true }
+)
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
 </script>

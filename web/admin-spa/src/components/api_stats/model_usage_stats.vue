@@ -257,6 +257,7 @@ const getServiceFromModel = (model) => {
     return 'codex'
   }
   if (lowerName.includes('gemini')) return 'gemini'
+  if (lowerName.includes('grok')) return 'grok'
   if (lowerName.includes('droid') || lowerName.includes('factory')) return 'droid'
   if (lowerName.includes('bedrock') || lowerName.includes('amazon')) return 'bedrock'
   if (lowerName.includes('azure')) return 'azure'
@@ -306,7 +307,7 @@ const calculateCcCost = (model) => {
 .model-stats-heading > span,
 .model-stats-note {
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .model-stats-note {
   margin: 7px 0 10px;
@@ -321,14 +322,14 @@ const calculateCcCost = (model) => {
   width: 100%;
   min-width: 1010px;
   border-collapse: collapse;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   table-layout: fixed;
 }
 .model-stats-table :is(th, td) {
   padding: 8px 7px;
   text-align: right;
   white-space: nowrap;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   border-bottom: 1px solid var(--divider-color);
   font-variant-numeric: tabular-nums;
 }
@@ -357,7 +358,7 @@ const calculateCcCost = (model) => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .model-copy:hover {
   color: var(--primary-color);
@@ -378,7 +379,7 @@ const calculateCcCost = (model) => {
   justify-content: center;
   gap: 7px;
   padding: 28px 12px;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   color: var(--text-secondary);
 }
 @media (max-width: 1099px) {
@@ -400,7 +401,7 @@ const calculateCcCost = (model) => {
   }
   .model-mobile-row header > span {
     flex-shrink: 0;
-    font-size: 14px;
+    font-size: var(--base-font-size, 14px);
     color: var(--text-secondary);
   }
   .model-mobile-row dl {
@@ -415,7 +416,7 @@ const calculateCcCost = (model) => {
     align-items: baseline;
     gap: 8px;
     min-width: 0;
-    font-size: 14px;
+    font-size: var(--base-font-size, 14px);
   }
   .model-mobile-row dt {
     color: var(--text-secondary);

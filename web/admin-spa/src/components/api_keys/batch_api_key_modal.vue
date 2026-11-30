@@ -190,9 +190,10 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { showToast } from '@/libs/tools'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 
@@ -207,8 +208,16 @@ const emit = defineEmits(['close'])
 
 // 弹窗进入/退出动画：挂载后置 visible 触发进入，关闭时先播退出动画再通知父级卸载
 const visible = ref(false)
+let releaseEsc = null
 onMounted(() => {
   visible.value = true
+  releaseEsc = registerModalEscape(() => handleClose())
+})
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
 })
 const requestClose = () => {
   visible.value = false
@@ -267,8 +276,17 @@ const getPermissionText = () => {
   const permissions = props.apiKeys[0].permissions
   const permissionMap = {
     all: '全部服务',
-    claude: '仅 Claude',
-    gemini: '仅 Gemini'
+    claude: 'Claude',
+    gemini: 'Gemini',
+    openai: 'OpenAI',
+    droid: 'Droid',
+    grok: 'Grok'
+  }
+  if (!permissions || (Array.isArray(permissions) && permissions.length === 0)) {
+    return '全部服务'
+  }
+  if (Array.isArray(permissions)) {
+    return permissions.map((item) => permissionMap[item] || item).join('、')
   }
   return permissionMap[permissions] || permissions
 }

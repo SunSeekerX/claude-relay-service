@@ -103,55 +103,76 @@
 
       <!-- Cards Tab -->
       <div v-if="activeTab === 'cards'" class="flex flex-col md:min-h-0 md:flex-1">
-        <!-- 查询栏：筛选贴搜索；创建卡片在列表上方右侧 -->
-        <div class="mb-3 flex flex-none flex-wrap items-center gap-2 px-0.5">
-          <div class="toolbar-search-wrap">
-            <i class="input-affix-icon input-affix-icon--left i-lucide-search" />
-            <input
-              v-model="cardSearch"
-              aria-label="搜索额度卡"
-              class="toolbar-search-input"
-              placeholder="搜索卡号 / 备注 / 核销用户"
-              type="text"
-              @keyup.enter="applyCardFilters"
-            />
+        <!-- 查询栏：筛选组与操作组分离，操作按钮间距 4px -->
+        <div class="admin-toolbar flex-none px-0.5">
+          <div class="admin-filter-group">
+            <div class="toolbar-search-wrap">
+              <i class="input-affix-icon input-affix-icon--left i-lucide-search" />
+              <input
+                v-model="cardSearch"
+                aria-label="搜索额度卡"
+                class="toolbar-search-input pr-8"
+                placeholder="搜索卡号 / 备注 / 核销用户"
+                type="text"
+                @keyup.enter="applyCardFilters"
+              />
+              <button
+                v-if="cardSearch"
+                aria-label="清空搜索"
+                class="input-affix-icon input-affix-icon--right cursor-pointer text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                title="清空搜索"
+                type="button"
+                @click="cardSearch = ''; applyCardFilters()"
+              >
+                <i class="i-lucide-x text-sm" />
+              </button>
+            </div>
+            <div class="w-[140px] shrink-0">
+              <CustomDropdown
+                v-model="cardTypeFilter"
+                accent="blue"
+                icon="i-lucide-ticket"
+                :options="cardTypeFilterOptions"
+                placeholder="全部类型"
+                @change="applyCardFilters"
+              />
+            </div>
+            <div class="w-[140px] shrink-0">
+              <CustomDropdown
+                v-model="cardStatusFilter"
+                accent="indigo"
+                icon="i-lucide-filter"
+                :options="cardStatusFilterOptions"
+                placeholder="全部状态"
+                @change="applyCardFilters"
+              />
+            </div>
+            <button
+              class="toolbar-btn"
+              type="button"
+              @click="applyCardFilters"
+            >
+              <i class="i-lucide-search mr-1" />查询
+            </button>
+            <button
+              class="toolbar-btn"
+              :disabled="!cardSearch && !cardTypeFilter && !cardStatusFilter"
+              type="button"
+              @click="resetCardFilters"
+            >
+              重置
+            </button>
           </div>
-          <div class="w-[140px] shrink-0">
-            <CustomDropdown
-              v-model="cardTypeFilter"
-              accent="blue"
-              icon="i-lucide-ticket"
-              :options="cardTypeFilterOptions"
-              placeholder="全部类型"
-              @change="applyCardFilters"
-            />
-          </div>
-          <div class="w-[140px] shrink-0">
-            <CustomDropdown
-              v-model="cardStatusFilter"
-              accent="indigo"
-              icon="i-lucide-filter"
-              :options="cardStatusFilterOptions"
-              placeholder="全部状态"
-              @change="applyCardFilters"
-            />
-          </div>
-          <button
-            class="toolbar-btn"
-            type="button"
-            @click="applyCardFilters"
-          >
-            <i class="i-lucide-search mr-1.5" />查询
-          </button>
-          <button
-            v-if="cardSearch || cardTypeFilter || cardStatusFilter"
-            class="toolbar-btn"
-            type="button"
-            @click="resetCardFilters"
-          >
-            重置
-          </button>
-          <div class="ml-auto flex shrink-0 items-center gap-2">
+          <div class="admin-actions">
+            <button
+              class="toolbar-btn"
+              :disabled="loading"
+              type="button"
+              @click="loadCards"
+            >
+              <i :class="loading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'" />
+              刷新
+            </button>
             <button
               class="btn btn-primary toolbar-btn-primary"
               type="button"
@@ -160,85 +181,49 @@
               <i class="i-lucide-plus" />
               创建卡片
             </button>
-          <button
-            class="toolbar-btn"
-            type="button"
-            @click="openLimitsModal"
-          >
-            <i class="i-lucide-shield" />
-            上限保护
-            <span
-              v-if="limitsStatus === 'loaded'"
-              class="toolbar-btn__badge"
-              :class="limitsConfig.enabled ? 'is-on' : 'is-off'"
-            >
-              {{ limitsConfig.enabled ? '已开启' : '已关闭' }}
-            </span>
-            <span v-else-if="limitsStatus === 'loading'" class="text-sm text-gray-400">加载中</span>
-            <span v-else class="text-sm text-red-500">加载失败</span>
-          </button>
-          <button
-            class="toolbar-btn"
-            type="button"
-            @click="openRedeemLocksModal"
-          >
-            <i class="i-lucide-lock-keyhole" />
-            兑换失败锁
-            <span
-              v-if="redeemLocksBadgeCount > 0"
-              class="toolbar-btn__badge is-on"
-            >
-              {{ redeemLocksBadgeCount }}
-            </span>
-          </button>
-          </div>
-        </div>
-
-
-        <!-- Table（内部滚动，表头吸顶） -->
-        <div
-          v-if="totalCards > 0"
-          class="flex flex-none flex-col items-center justify-between gap-3 border-t border-gray-200 px-1 pt-3 dark:border-gray-700 sm:flex-row"
-        >
-          <div class="flex items-center gap-4">
-            <span class="text-sm text-gray-600 dark:text-gray-400">
-              共 {{ totalCards }} 条记录
-            </span>
-            <div class="flex items-center gap-2">
-              <span class="text-sm text-gray-600 dark:text-gray-400">每页</span>
-              <div class="w-[90px]">
-                <CustomDropdown
-                  v-model="cardPageSize"
-                  accent="gray"
-                  :options="pageSizeDropdownOptions"
-                  placeholder="每页"
-                  size="sm"
-                  @change="changeCardPageSize"
-                />
-              </div>
-              <span class="text-sm text-gray-600 dark:text-gray-400">条</span>
-            </div>
-          </div>
-          <div class="flex items-center gap-2">
             <button
-              class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
-              :disabled="cardCurrentPage === 1"
-              @click="changeCardPage(cardCurrentPage - 1)"
+              class="toolbar-btn"
+              type="button"
+              @click="openLimitsModal"
             >
-              <i class="i-lucide-chevron-left" />
+              <i class="i-lucide-shield" />
+              上限保护
+              <span
+                v-if="limitsStatus === 'loaded'"
+                class="toolbar-btn__badge"
+                :class="limitsConfig.enabled ? 'is-on' : 'is-off'"
+              >
+                {{ limitsConfig.enabled ? '已开启' : '已关闭' }}
+              </span>
+              <span v-else-if="limitsStatus === 'loading'" class="text-sm text-gray-400">加载中</span>
+              <span v-else class="text-sm text-red-500">加载失败</span>
             </button>
-            <span class="text-sm text-gray-600 dark:text-gray-400">
-              {{ cardCurrentPage }} / {{ cardTotalPages }}
-            </span>
             <button
-              class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
-              :disabled="cardCurrentPage >= cardTotalPages"
-              @click="changeCardPage(cardCurrentPage + 1)"
+              class="toolbar-btn"
+              type="button"
+              @click="openRedeemLocksModal"
             >
-              <i class="i-lucide-chevron-right" />
+              <i class="i-lucide-lock-keyhole" />
+              兑换失败锁
+              <span
+                v-if="redeemLocksBadgeCount > 0"
+                class="toolbar-btn__badge is-on"
+              >
+                {{ redeemLocksBadgeCount }}
+              </span>
             </button>
           </div>
         </div>
+
+        <!-- 分页栏（居左、分页在前、统计在右、上下 4px 左右 0、常显） -->
+        <AppPagination
+          :current-page="cardCurrentPage"
+          :page-size="cardPageSize"
+          :page-sizes="[20, 50, 100]"
+          :total="totalCards"
+          @current-change="changeCardPage"
+          @size-change="(size) => { cardPageSize = size; changeCardPageSize() }"
+        />
 <VirtualTable class="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700 md:min-h-0 md:flex-1 md:overflow-auto" fill-height mobile-fill :row-key="card => card.id" :rows="cards">
 <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
             <thead class="sticky top-0 z-10 bg-gray-100 dark:bg-gray-700">
@@ -393,7 +378,19 @@
                     class="px-4 py-5 text-center text-sm text-gray-500 dark:text-gray-400"
                     colspan="8"
                   >
-                    暂无卡片数据
+                    <span>{{
+                      cardSearch || cardTypeFilter || cardStatusFilter
+                        ? '没有符合筛选条件的卡片'
+                        : '暂无卡片数据'
+                    }}</span>
+                    <button
+                      v-if="cardSearch || cardTypeFilter || cardStatusFilter"
+                      class="ml-2 text-blue-600 hover:underline dark:text-blue-400"
+                      type="button"
+                      @click="resetCardFilters"
+                    >
+                      重置筛选
+                    </button>
                   </td>
                 </tr></tbody></template>
           </table>
@@ -406,112 +403,99 @@
       <!-- Redemptions Tab -->
       <div v-else-if="activeTab === 'redemptions'" class="flex flex-col md:min-h-0 md:flex-1">
         <!-- 查询栏 -->
-        <div class="mb-3 flex flex-none flex-wrap items-center gap-2 px-0.5">
-          <div class="toolbar-search-wrap">
-            <i
-              class="input-affix-icon input-affix-icon--left i-lucide-search"
-            />
-            <input
-              v-model="redemptionSearch"
-              class="toolbar-search-input"
-              placeholder="搜索卡号 / 用户 / API Key"
-              type="text"
-              @keyup.enter="applyRedemptionFilters"
-            />
+        <div class="admin-toolbar flex-none px-0.5">
+          <div class="admin-filter-group">
+            <div class="toolbar-search-wrap">
+              <i
+                class="input-affix-icon input-affix-icon--left i-lucide-search"
+              />
+              <input
+                v-model="redemptionSearch"
+                class="toolbar-search-input pr-8"
+                placeholder="搜索卡号 / 用户 / API Key"
+                type="text"
+                @keyup.enter="applyRedemptionFilters"
+              />
+              <button
+                v-if="redemptionSearch"
+                aria-label="清空核销搜索"
+                class="input-affix-icon input-affix-icon--right cursor-pointer text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                title="清空搜索"
+                type="button"
+                @click="resetRedemptionFilters"
+              >
+                <i class="i-lucide-x text-sm" />
+              </button>
+            </div>
+            <button
+              class="btn btn-primary toolbar-btn-primary"
+              type="button"
+              @click="applyRedemptionFilters"
+            >
+              <i class="i-lucide-search mr-1" />查询
+            </button>
+            <button
+              class="toolbar-btn"
+              :disabled="!redemptionSearch"
+              type="button"
+              @click="resetRedemptionFilters"
+            >
+              重置
+            </button>
           </div>
-          <button
-            class="btn btn-primary toolbar-btn-primary"
-            @click="applyRedemptionFilters"
-          >
-            <i class="i-lucide-search mr-1.5" />查询
-          </button>
-          <button
-            v-if="redemptionSearch"
-            class="toolbar-btn"
-            type="button"
-            @click="resetRedemptionFilters"
-          >
-            重置
-          </button>
-          <div class="ml-auto flex shrink-0 items-center gap-2">
-          <button
-            class="toolbar-btn"
-            type="button"
-            @click="openLimitsModal"
-          >
-            <i class="i-lucide-shield" />
-            上限保护
-            <span
-              v-if="limitsStatus === 'loaded'"
-              class="toolbar-btn__badge"
-              :class="limitsConfig.enabled ? 'is-on' : 'is-off'"
+          <div class="admin-actions">
+            <button
+              class="toolbar-btn"
+              :disabled="redemptionLoading"
+              type="button"
+              @click="loadRedemptions"
             >
-              {{ limitsConfig.enabled ? '已开启' : '已关闭' }}
-            </span>
-            <span v-else-if="limitsStatus === 'loading'" class="text-sm text-gray-400">加载中</span>
-            <span v-else class="text-sm text-red-500">加载失败</span>
-          </button>
-          <button
-            class="toolbar-btn"
-            type="button"
-            @click="openRedeemLocksModal"
-          >
-            <i class="i-lucide-lock-keyhole" />
-            兑换失败锁
-            <span
-              v-if="redeemLocksBadgeCount > 0"
-              class="toolbar-btn__badge is-on"
+              <i :class="redemptionLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'" />
+              刷新
+            </button>
+            <button
+              class="toolbar-btn"
+              type="button"
+              @click="openLimitsModal"
             >
-              {{ redeemLocksBadgeCount }}
-            </span>
-          </button>
+              <i class="i-lucide-shield" />
+              上限保护
+              <span
+                v-if="limitsStatus === 'loaded'"
+                class="toolbar-btn__badge"
+                :class="limitsConfig.enabled ? 'is-on' : 'is-off'"
+              >
+                {{ limitsConfig.enabled ? '已开启' : '已关闭' }}
+              </span>
+              <span v-else-if="limitsStatus === 'loading'" class="text-sm text-gray-400">加载中</span>
+              <span v-else class="text-sm text-red-500">加载失败</span>
+            </button>
+            <button
+              class="toolbar-btn"
+              type="button"
+              @click="openRedeemLocksModal"
+            >
+              <i class="i-lucide-lock-keyhole" />
+              兑换失败锁
+              <span
+                v-if="redeemLocksBadgeCount > 0"
+                class="toolbar-btn__badge is-on"
+              >
+                {{ redeemLocksBadgeCount }}
+              </span>
+            </button>
           </div>
         </div>
 
-        <!-- Table（内部滚动，表头吸顶） -->
-        <div
-          v-if="totalRedemptions > 0"
-          class="flex flex-none flex-col items-center justify-between gap-3 border-t border-gray-200 px-1 pt-3 dark:border-gray-700 sm:flex-row"
-        >
-          <div class="flex items-center gap-4">
-            <span class="text-sm text-gray-600 dark:text-gray-400">
-              共 {{ totalRedemptions }} 条记录
-            </span>
-            <div class="flex items-center gap-2">
-              <span class="text-sm text-gray-600 dark:text-gray-400">每页</span>
-              <div class="w-[90px]">
-                <CustomDropdown
-                  v-model="redemptionPageSize"
-                  accent="gray"
-                  :options="pageSizeDropdownOptions"
-                  placeholder="每页"
-                  size="sm"
-                  @change="changeRedemptionPageSize"
-                />
-              </div>
-              <span class="text-sm text-gray-600 dark:text-gray-400">条</span>
-            </div>
-          </div>
-          <div class="flex items-center gap-2">
-            <button
-              class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
-              :disabled="redemptionCurrentPage === 1"
-              @click="changeRedemptionPage(redemptionCurrentPage - 1)"
-            >
-              <i class="i-lucide-chevron-left" />
-            </button>
-            <span class="text-sm text-gray-600 dark:text-gray-400">
-              {{ redemptionCurrentPage }} / {{ redemptionTotalPages }}
-            </span>
-            <button
-              class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
-              :disabled="redemptionCurrentPage >= redemptionTotalPages"
-              @click="changeRedemptionPage(redemptionCurrentPage + 1)"
-            >
-              <i class="i-lucide-chevron-right" />
-            </button>
-          </div>
-        </div>
+        <!-- 分页栏 -->
+        <AppPagination
+          :current-page="redemptionCurrentPage"
+          :page-size="redemptionPageSize"
+          :page-sizes="[20, 50, 100]"
+          :total="totalRedemptions"
+          @current-change="changeRedemptionPage"
+          @size-change="(size) => { redemptionPageSize = size; changeRedemptionPageSize() }"
+        />
 <VirtualTable class="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700 md:min-h-0 md:flex-1 md:overflow-auto" fill-height mobile-fill :row-key="redemption => redemption.id" :rows="redemptions">
 <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
             <thead class="sticky top-0 z-10 bg-gray-100 dark:bg-gray-700">
@@ -619,11 +603,13 @@
                   <td class="whitespace-nowrap px-4 py-3 text-right">
                     <button
                       v-if="redemption.status === 'active'"
-                      class="text-red-600 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300"
+                      class="inline-flex items-center gap-1 rounded px-2 py-1 text-sm font-medium text-red-600 hover:bg-red-50 hover:text-red-900 dark:text-red-400 dark:hover:bg-red-900/20 dark:hover:text-red-300"
                       title="撤销核销"
+                      type="button"
                       @click="revokeRedemption(redemption)"
                     >
                       <i class="i-lucide-undo-2" />
+                      <span>撤销</span>
                     </button>
                   </td>
                 </tr></VirtualTableRows><tbody v-if="redemptions.length === 0" class="divide-y divide-gray-200 bg-white dark:divide-gray-700 dark:bg-gray-800"><tr >
@@ -631,7 +617,15 @@
                     class="px-4 py-5 text-center text-sm text-gray-500 dark:text-gray-400"
                     colspan="7"
                   >
-                    暂无核销记录
+                    <span>{{ redemptionSearch ? '没有符合筛选条件的核销记录' : '暂无核销记录' }}</span>
+                    <button
+                      v-if="redemptionSearch"
+                      class="ml-2 text-blue-600 hover:underline dark:text-blue-400"
+                      type="button"
+                      @click="resetRedemptionFilters"
+                    >
+                      重置筛选
+                    </button>
                   </td>
                 </tr></tbody></template>
           </table>
@@ -874,267 +868,255 @@
     </ModalTransition>
 
     <!-- 兑换失败锁管理 -->
-    <ModalTransition>
-      <div
-        v-if="showRedeemLocksModal"
-        class="modal fixed inset-0 z-50 flex items-center justify-center p-4"
-      >
-        <div class="modal-content mx-auto flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden p-3 sm:p-4">
-          <div class="mb-3 flex shrink-0 items-center justify-between">
-            <div class="flex items-center gap-3">
-              <div
-                class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-red-500 to-orange-600"
-              >
-                <i class="i-lucide-lock-keyhole text-white" />
-              </div>
-              <div>
-                <h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">兑换失败锁</h3>
-                <p class="text-sm text-gray-500 dark:text-gray-400">
-                  公开兑换页错码累计达 {{ redeemLocksMeta.threshold || 5 }} 次会锁 IP
-                  {{ Math.round((redeemLocksMeta.windowSeconds || 3600) / 3600) }} 小时
-                </p>
-              </div>
-            </div>
-            <button
-              class="p-1 text-gray-400 transition-colors hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300"
-              type="button"
-              @click="showRedeemLocksModal = false"
-            >
-              <i class="i-lucide-x text-xl" />
-            </button>
-          </div>
-
-          <div class="mb-3 flex shrink-0 flex-wrap items-center gap-2">
-            <button
-              class="toolbar-btn"
-              :disabled="redeemLocksLoading"
-              type="button"
-              @click="loadRedeemLocks"
-            >
-              <i
-                :class="[
-                  redeemLocksLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw',
-                  'mr-1'
-                ]"
-              />
-              刷新
-            </button>
-            <button
-              class="toolbar-btn text-red-600 dark:text-red-400"
-              :disabled="redeemLocksLoading || redeemLocks.length === 0 || redeemLocksClearing"
-              type="button"
-              @click="clearAllRedeemLocks"
-            >
-              <i
-                :class="[
-                  redeemLocksClearing ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-trash-2',
-                  'mr-1'
-                ]"
-              />
-              全部解锁
-            </button>
-          </div>
-
-          <div class="min-h-0 flex-1 overflow-y-auto">
-            <p
-              v-if="redeemLocksLoading && redeemLocks.length === 0"
-              class="py-8 text-center text-sm text-gray-500"
-            >
-              加载中...
-            </p>
-            <p
-              v-else-if="!redeemLocksLoading && redeemLocks.length === 0"
-              class="py-8 text-center text-sm text-gray-500"
-            >
-              当前没有兑换失败锁
-            </p>
-            <VirtualTable v-else :row-key="row => row.ip" :rows="redeemLocks">
-<table
-
-              class="min-w-full divide-y divide-gray-200 dark:divide-gray-700"
-            >
-              <thead class="bg-gray-50 dark:bg-gray-800">
-                <tr class="text-left text-sm text-gray-500 dark:text-gray-400">
-                  <th class="px-3 py-2">IP</th>
-                  <th class="px-3 py-2">失败次数</th>
-                  <th class="px-3 py-2">状态</th>
-                  <th class="px-3 py-2">剩余 TTL</th>
-                  <th class="px-3 py-2 text-right">操作</th>
-                </tr>
-              </thead>
-              <VirtualTableRows class="divide-y divide-gray-100 dark:divide-gray-800" v-slot="{ row: row }"><tr
-
-                  :key="row.ip"
-                  class="text-sm"
-                >
-                  <td class="px-3 py-2 font-medium text-gray-900 dark:text-gray-100">
-                    {{ row.ip }}
-                  </td>
-                  <td class="px-3 py-2 text-gray-700 dark:text-gray-300">
-                    {{ row.failCount }} / {{ row.threshold || redeemLocksMeta.threshold || 5 }}
-                  </td>
-                  <td class="px-3 py-2">
-                    <span
-                      class="inline-flex rounded-full px-2 py-0.5 text-sm font-medium"
-                      :class="
-                        row.locked
-                          ? 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300'
-                          : 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300'
-                      "
-                    >
-                      {{ row.locked ? '已锁定' : '计数中' }}
-                    </span>
-                  </td>
-                  <td class="px-3 py-2 text-gray-600 dark:text-gray-400">
-                    {{ formatRedeemLockTtl(row.ttlSeconds) }}
-                  </td>
-                  <td class="px-3 py-2 text-right">
-                    <button
-                      class="rounded border border-gray-200 px-2 py-1 text-sm text-blue-600 hover:bg-gray-50 dark:border-gray-600 dark:text-blue-400 dark:hover:bg-gray-800"
-                      :disabled="redeemLocksUnlockingIp === row.ip"
-                      type="button"
-                      @click="unlockRedeemLock(row.ip)"
-                    >
-                      {{ redeemLocksUnlockingIp === row.ip ? '解锁中...' : '解锁' }}
-                    </button>
-                  </td>
-                </tr></VirtualTableRows>
-            </table>
-</VirtualTable>
-          </div>
-        </div>
+    <AppDialog
+      v-model="showRedeemLocksModal"
+      :description="`公开兑换页错码累计达 ${redeemLocksMeta.threshold || 5} 次会锁 IP ${Math.round((redeemLocksMeta.windowSeconds || 3600) / 3600)} 小时`"
+      fixed-height
+      icon="i-lucide-lock-keyhole"
+      icon-tone="red"
+      size="xl"
+      title="兑换失败锁"
+    >
+      <div class="mb-3 flex shrink-0 flex-wrap items-center gap-2">
+        <button
+          class="toolbar-btn"
+          :disabled="redeemLocksLoading"
+          type="button"
+          @click="loadRedeemLocks"
+        >
+          <i
+            :class="[
+              redeemLocksLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw',
+              'mr-1'
+            ]"
+          />
+          刷新
+        </button>
+        <button
+          class="toolbar-btn text-red-600 dark:text-red-400"
+          :disabled="redeemLocksLoading || redeemLocks.length === 0 || redeemLocksClearing"
+          type="button"
+          @click="clearAllRedeemLocks"
+        >
+          <i
+            :class="[
+              redeemLocksClearing ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-trash-2',
+              'mr-1'
+            ]"
+          />
+          全部解锁
+        </button>
       </div>
-    </ModalTransition>
+
+      <p
+        v-if="redeemLocksLoading && redeemLocks.length === 0"
+        class="py-8 text-center text-sm text-gray-500"
+      >
+        <i class="i-lucide-loader-circle mr-1.5 inline-block animate-spin" />加载中...
+      </p>
+      <p
+        v-else-if="!redeemLocksLoading && redeemLocks.length === 0"
+        class="py-8 text-center text-sm text-gray-500"
+      >
+        当前没有兑换失败锁
+      </p>
+      <VirtualTable v-else :row-key="row => row.ip" :rows="redeemLocks">
+        <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+          <thead class="bg-gray-50 dark:bg-gray-800">
+            <tr class="text-left text-sm text-gray-500 dark:text-gray-400">
+              <th class="px-3 py-2">IP</th>
+              <th class="px-3 py-2">失败次数</th>
+              <th class="px-3 py-2">状态</th>
+              <th class="px-3 py-2">剩余锁定时间</th>
+              <th class="px-3 py-2 text-right">操作</th>
+            </tr>
+          </thead>
+          <VirtualTableRows class="divide-y divide-gray-100 dark:divide-gray-800" v-slot="{ row: row }">
+            <tr :key="row.ip" class="text-sm">
+              <td class="px-3 py-2 font-mono font-medium text-gray-900 dark:text-gray-100">
+                <button
+                  class="inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400"
+                  :title="`点击复制 IP：${row.ip}`"
+                  type="button"
+                  @click="copyText(row.ip, '已复制 IP')"
+                >
+                  <span>{{ row.ip }}</span>
+                  <i class="i-lucide-copy text-sm opacity-60" />
+                </button>
+              </td>
+              <td class="px-3 py-2 text-gray-700 dark:text-gray-300">
+                {{ row.failCount }} / {{ row.threshold || redeemLocksMeta.threshold || 5 }}
+              </td>
+              <td class="px-3 py-2">
+                <span
+                  class="inline-flex rounded-full px-2 py-0.5 text-sm font-medium"
+                  :class="
+                    row.locked
+                      ? 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300'
+                      : 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300'
+                  "
+                >
+                  {{ row.locked ? '已锁定' : '计数中' }}
+                </span>
+              </td>
+              <td class="whitespace-nowrap px-3 py-2 text-gray-600 dark:text-gray-400">
+                {{ formatRedeemLockTtl(row.ttlSeconds) }}
+              </td>
+              <td class="px-3 py-2 text-right">
+                <button
+                  class="rounded border border-gray-200 px-2 py-1 text-sm text-blue-600 hover:bg-gray-50 dark:border-gray-600 dark:text-blue-400 dark:hover:bg-gray-800"
+                  :disabled="redeemLocksUnlockingIp === row.ip"
+                  type="button"
+                  @click="unlockRedeemLock(row.ip)"
+                >
+                  {{ redeemLocksUnlockingIp === row.ip ? '解锁中...' : '解锁' }}
+                </button>
+              </td>
+            </tr>
+          </VirtualTableRows>
+        </table>
+      </VirtualTable>
+      <template #footer>
+        <button class="btn btn-secondary ml-auto" type="button" @click="showRedeemLocksModal = false">
+          关闭
+        </button>
+      </template>
+    </AppDialog>
 
     <!-- Result Modal -->
-    <ModalTransition>
-      <div
-        v-if="showResultModal"
-        class="modal fixed inset-0 z-50 flex items-center justify-center p-4"
-      >
-        <div class="modal-content mx-auto w-full max-w-lg p-3 sm:p-4">
-          <!-- Header -->
-          <div class="mb-3 flex items-center justify-between">
-            <div class="flex items-center gap-3">
-              <div
-                class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-green-500 to-green-600"
-              >
-                <i class="i-lucide-check text-white" />
-              </div>
-              <div>
-                <h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">创建成功</h3>
-                <p class="text-sm text-gray-500 dark:text-gray-400">
-                  已创建 {{ createdCards.length }} 张卡片
-                </p>
-              </div>
-            </div>
-            <button
-              class="p-1 text-gray-400 transition-colors hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300"
-              @click="showResultModal = false"
-            >
-              <i class="i-lucide-x text-xl" />
-            </button>
-          </div>
-
-          <!-- Card List -->
-          <div class="mb-4 max-h-60 overflow-y-auto rounded-lg bg-gray-50 p-3 dark:bg-gray-700/50">
-            <div
-              v-for="(card, index) in createdCards"
-              :key="card.id"
-              class="flex items-center justify-between border-b border-gray-200 py-2 last:border-0 dark:border-gray-600"
-            >
-              <div class="flex items-center gap-2">
-                <span class="text-sm text-gray-400">{{ index + 1 }}.</span>
-                <code class="font-mono text-sm text-gray-900 dark:text-white">{{ card.code }}</code>
-              </div>
-              <span class="text-sm text-gray-500 dark:text-gray-400">
-                <template v-if="card.type === 'quota' || card.type === 'combo'">
-                  ${{ card.quotaAmount }}
-                </template>
-                <template v-if="card.type === 'combo'"> + </template>
-                <template v-if="card.type === 'time' || card.type === 'combo'">
-                  {{ card.timeAmount }}
-                  {{ card.timeUnit === 'hours' ? '小时' : card.timeUnit === 'days' ? '天' : '月' }}
-                </template>
-              </span>
-            </div>
-          </div>
-
-          <!-- Warning -->
-          <div
-            class="mb-4 rounded-lg border border-yellow-200 bg-yellow-50 p-3 dark:border-yellow-700 dark:bg-yellow-900/20"
-          >
-            <div class="flex items-start gap-2">
-              <i class="i-lucide-triangle-alert mt-0.5 text-yellow-500" />
-              <p class="text-sm text-yellow-700 dark:text-yellow-300">
-                请立即下载或复制卡号，关闭后将无法再次查看完整卡号列表。
-              </p>
-            </div>
-          </div>
-
-          <!-- Actions -->
-          <div class="flex gap-3">
-            <button
-              class="btn btn-primary h-10 flex-1 px-4 text-sm font-medium"
-              type="button"
-              @click="downloadCards"
-            >
-              <i class="i-lucide-download mr-2" />
-              下载 TXT
-            </button>
-            <button
-              class="toolbar-btn h-10 flex-1 px-4 text-sm font-medium"
-              type="button"
-              @click="copyAllCards"
-            >
-              <i class="i-lucide-copy mr-2" />
-              复制全部
-            </button>
-          </div>
-        </div>
-      </div>
-    </ModalTransition>
-    <!-- Revoke Modal -->
-    <ModalTransition>
-      <div
-        v-if="showRevokeModal"
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
-        @click.self="showRevokeModal = false"
-      >
+    <AppDialog
+      v-model="showResultModal"
+      :description="`已创建 ${createdCards.length} 张卡片`"
+      icon="i-lucide-check"
+      icon-tone="green"
+      size="lg"
+      title="创建成功"
+    >
+      <!-- Card List -->
+      <div class="mb-4 max-h-64 overflow-y-auto rounded-lg bg-gray-50 p-3 dark:bg-gray-700/50">
         <div
-          class="modal-panel w-full max-w-md rounded-2xl bg-white p-4 shadow-2xl dark:bg-gray-800"
+          v-for="(card, index) in createdCards"
+          :key="card.id"
+          class="flex items-center justify-between gap-2 border-b border-gray-200 py-2 last:border-0 dark:border-gray-600"
         >
-          <h3 class="mb-4 text-lg font-semibold text-gray-900 dark:text-white">撤销核销</h3>
-          <div class="mb-4">
-            <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
-              撤销原因（可选）
-            </label>
-            <input
-              v-model="revokeReason"
-              class="form-input w-full"
-              placeholder="请输入撤销原因"
-              type="text"
-            />
-          </div>
-          <div class="flex shrink-0 items-center justify-end gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="text-sm text-gray-400">{{ index + 1 }}.</span>
+            <code class="truncate font-mono text-sm text-gray-900 dark:text-white">{{ card.code }}</code>
             <button
-              class="inline-flex h-10 items-center justify-center rounded-lg bg-gray-100 px-4 text-sm font-medium text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+              class="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-200 hover:text-blue-600 dark:hover:bg-gray-600 dark:hover:text-blue-300"
+              title="复制此卡号"
               type="button"
-              @click="showRevokeModal = false"
+              @click="copyText(card.code, '已复制卡号')"
             >
-              取消
-            </button>
-            <button
-              class="inline-flex h-10 items-center justify-center rounded-lg bg-red-500 px-4 text-sm font-medium text-white hover:bg-red-600"
-              type="button"
-              @click="executeRevoke"
-            >
-              确认撤销
+              <i class="i-lucide-copy text-sm" />
             </button>
           </div>
+          <span class="shrink-0 text-sm text-gray-500 dark:text-gray-400">
+            <template v-if="card.type === 'quota' || card.type === 'combo'">
+              ${{ card.quotaAmount }}
+            </template>
+            <template v-if="card.type === 'combo'"> + </template>
+            <template v-if="card.type === 'time' || card.type === 'combo'">
+              {{ card.timeAmount }}
+              {{ card.timeUnit === 'hours' ? '小时' : card.timeUnit === 'days' ? '天' : '月' }}
+            </template>
+          </span>
         </div>
       </div>
-    </ModalTransition>
+
+      <!-- Warning -->
+      <div
+        class="rounded-lg border border-yellow-200 bg-yellow-50 p-3 dark:border-yellow-700 dark:bg-yellow-900/20"
+      >
+        <div class="flex items-start gap-2">
+          <i class="i-lucide-triangle-alert mt-0.5 text-yellow-500" />
+          <p class="text-sm text-yellow-700 dark:text-yellow-300">
+            请立即下载或复制卡号，关闭后将无法再次查看完整卡号列表。
+          </p>
+        </div>
+      </div>
+
+      <template #footer>
+        <button
+          class="btn btn-primary h-10 flex-1 px-4 text-sm font-medium"
+          type="button"
+          @click="downloadCards"
+        >
+          <i class="i-lucide-download mr-2" />
+          下载 TXT
+        </button>
+        <button
+          class="toolbar-btn h-10 flex-1 px-4 text-sm font-medium"
+          type="button"
+          @click="copyAllCards"
+        >
+          <i class="i-lucide-copy mr-2" />
+          复制全部
+        </button>
+      </template>
+    </AppDialog>
+
+    <!-- Revoke Modal -->
+    <AppDialog
+      v-model="showRevokeModal"
+      :closable="!revoking"
+      :close-on-mask="!revoking"
+      icon="i-lucide-undo-2"
+      icon-tone="red"
+      size="md"
+      title="撤销核销"
+    >
+      <div
+        v-if="revokingRedemption"
+        class="mb-4 space-y-1 rounded-lg border border-red-200 bg-red-50/70 p-3 text-sm text-red-900 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-200"
+      >
+        <div>
+          <span class="text-red-700 dark:text-red-300">目标卡号：</span>
+          <span class="font-mono font-semibold">{{ revokingRedemption.cardCode || revokingRedemption.cardId || '-' }}</span>
+        </div>
+        <div>
+          <span class="text-red-700 dark:text-red-300">核销对象：</span>
+          <span>{{ revokingRedemption.apiKeyName || revokingRedemption.username || revokingRedemption.apiKeyId || '-' }}</span>
+        </div>
+        <div v-if="revokingRedemption.quotaAmount || revokingRedemption.timeAmount">
+          <span class="text-red-700 dark:text-red-300">核销内容：</span>
+          <span>
+            <template v-if="revokingRedemption.quotaAmount">${{ revokingRedemption.quotaAmount }}</template>
+            <template v-if="revokingRedemption.quotaAmount && revokingRedemption.timeAmount"> + </template>
+            <template v-if="revokingRedemption.timeAmount">{{ revokingRedemption.timeAmount }}</template>
+          </span>
+        </div>
+      </div>
+      <div>
+        <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+          撤销原因（可选）
+        </label>
+        <input
+          v-model="revokeReason"
+          class="form-input w-full"
+          placeholder="请输入撤销原因"
+          type="text"
+        />
+      </div>
+      <template #footer>
+        <button
+          class="toolbar-btn h-10 flex-1 text-sm"
+          :disabled="revoking"
+          type="button"
+          @click="showRevokeModal = false"
+        >
+          取消
+        </button>
+        <button
+          class="btn btn-danger h-10 flex-1 text-sm"
+          :disabled="revoking"
+          type="button"
+          @click="executeRevoke"
+        >
+          {{ revoking ? '撤销中...' : '确认撤销' }}
+        </button>
+      </template>
+    </AppDialog>
 
     <!-- Confirm Modal -->
     <ConfirmModal
@@ -1186,6 +1168,8 @@ import SegmentedTabs from '@/components/common/segmented_tabs.vue'
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
+import AppDialog from '@/components/common/app_dialog.vue'
+import AppPagination from '@/components/common/app_pagination.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 
@@ -1228,13 +1212,6 @@ const revokeReason = ref('')
 const revokingRedemption = ref(null)
 const activeTab = ref('cards')
 const selectedCards = ref([])
-
-const pageSizeDropdownOptions = [
-  { value: 20, label: '20' },
-  { value: 50, label: '50' },
-  { value: 100, label: '100' },
-  { value: 200, label: '200' }
-]
 
 const cardTypeFilterOptions = [
   { value: '', label: '全部类型' },
@@ -1733,14 +1710,7 @@ const copyAllCards = async () => {
   if (createdCards.value.length === 0) return
 
   const content = createdCards.value.map((card) => card.code).join('\n')
-
-  try {
-    await navigator.clipboard.writeText(content)
-    showToast('已复制所有卡号', 'success')
-  } catch (error) {
-    console.error('Failed to copy:', error)
-    showToast('复制失败', 'error')
-  }
+  await copyText(content, '已复制所有卡号')
 }
 
 const cardStatusLabel = (status) => {
@@ -1838,6 +1808,7 @@ const deleteSelectedCards = async () => {
   loadCards()
 }
 
+const revoking = ref(false)
 const revokeRedemption = (redemption) => {
   revokingRedemption.value = redemption
   revokeReason.value = ''
@@ -1845,20 +1816,25 @@ const revokeRedemption = (redemption) => {
 }
 
 const executeRevoke = async () => {
-  if (!revokingRedemption.value) return
-  const result = await httpApis.revokeRedemptionApi(revokingRedemption.value.id, {
-    reason: revokeReason.value
-  })
-  if (!isOk(result)) {
-    showToast(msgOf(result, '撤销失败'), 'error')
-    return
+  if (!revokingRedemption.value || revoking.value) return
+  revoking.value = true
+  try {
+    const result = await httpApis.revokeRedemptionApi(revokingRedemption.value.id, {
+      reason: revokeReason.value
+    })
+    if (!isOk(result)) {
+      showToast(msgOf(result, '撤销失败'), 'error')
+      return
+    }
+    showToast('核销已撤销', 'success')
+    showRevokeModal.value = false
+    revokingRedemption.value = null
+    // 撤销会同时影响卡片状态、核销记录与统计
+    loadRedemptions()
+    loadCards()
+  } finally {
+    revoking.value = false
   }
-  showToast('核销已撤销', 'success')
-  showRevokeModal.value = false
-  revokingRedemption.value = null
-  // 撤销会同时影响卡片状态、核销记录与统计
-  loadRedemptions()
-  loadCards()
 }
 
 // 让卡片填满 AppHeader 以下的剩余视口空间（动态测量，避免魔数与双滚动）

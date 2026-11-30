@@ -16,96 +16,7 @@
         <RelayRoutesPanel v-if="activeTab === 'routes'" />
         <!-- 活跃 API Keys Tab Panel -->
         <div v-if="activeTab === 'active'" class="tab-panel">
-          <!-- 工具栏区域 - 添加 mb-4 增加与表格的间距 -->
-          <div
-            v-if="sortedApiKeys.length > 0"
-            class="my-1 flex flex-wrap items-center justify-start gap-3"
-          >
-            <div class="flex flex-wrap items-center gap-3">
-              <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">
-                共 {{ sortedApiKeys.length }} 条记录
-              </span>
-              <div class="flex items-center gap-2">
-                <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">每页显示</span>
-                <div class="w-20">
-                  <CustomDropdown
-                    v-model="pageSize"
-                    accent="blue"
-                    :options="pageSizeOptions"
-                    placeholder="条数"
-                  />
-                </div>
-                <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">条</span>
-              </div>
-            </div>
-
-            <div class="flex items-center gap-2">
-              <!-- 上一页 -->
-              <button
-                class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:py-1 sm:text-sm"
-                :disabled="currentPage === 1"
-                @click="currentPage--"
-              >
-                <i class="i-lucide-chevron-left" />
-              </button>
-
-              <!-- 页码 -->
-              <div class="flex items-center gap-1">
-                <!-- 第一页 -->
-                <button
-                  v-if="shouldShowFirstPage"
-                  class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
-                  @click="currentPage = 1"
-                >
-                  1
-                </button>
-                <span
-                  v-if="showLeadingEllipsis"
-                  class="hidden px-2 text-gray-500 dark:text-gray-400 sm:inline"
-                  >...</span
-                >
-
-                <!-- 中间页码 -->
-                <button
-                  v-for="page in pageNumbers"
-                  :key="page"
-                  :class="[
-                    'rounded-md px-2 py-1 text-sm font-medium sm:px-3 sm:text-sm',
-                    page === currentPage
-                      ? 'bg-blue-600 text-white'
-                      : 'border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
-                  ]"
-                  @click="currentPage = page"
-                >
-                  {{ page }}
-                </button>
-
-                <!-- 最后一页 -->
-                <span
-                  v-if="showTrailingEllipsis"
-                  class="hidden px-2 text-gray-500 dark:text-gray-400 sm:inline"
-                  >...</span
-                >
-                <button
-                  v-if="shouldShowLastPage"
-                  class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
-                  @click="currentPage = totalPages"
-                >
-                  {{ totalPages }}
-                </button>
-              </div>
-
-              <!-- 下一页 -->
-              <button
-                class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:py-1 sm:text-sm"
-                :disabled="currentPage === totalPages || totalPages === 0"
-                @click="currentPage++"
-              >
-                <i class="i-lucide-chevron-right" />
-              </button>
-            </div>
-          </div>
-<div class="admin-toolbar">
+          <div class="admin-toolbar">
             <!-- 左侧：查询筛选器组 -->
             <div class="admin-filter-group">
               <!-- 时间范围筛选 -->
@@ -285,6 +196,100 @@
                 <span>创建新 Key</span>
               </button>
             </div>
+          </div>
+
+          <!-- 分页栏：位于工具栏与表格之间，分页在前、统计在右，上下 4px 左右 0 -->
+          <div
+            v-if="!apiKeysLoading"
+            class="flex flex-wrap items-center justify-start gap-3 py-1"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                aria-label="上一页"
+                class="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+                :disabled="currentPage <= 1"
+                title="上一页"
+                type="button"
+                @click="currentPage--"
+              >
+                <i class="i-lucide-chevron-left" />
+                <span>上一页</span>
+              </button>
+
+              <div class="flex items-center gap-1">
+                <button
+                  v-if="shouldShowFirstPage"
+                  class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
+                  type="button"
+                  @click="currentPage = 1"
+                >
+                  1
+                </button>
+                <span
+                  v-if="showLeadingEllipsis"
+                  class="hidden px-2 text-gray-500 dark:text-gray-400 sm:inline"
+                  >...</span
+                >
+
+                <button
+                  v-for="page in pageNumbers"
+                  :key="page"
+                  :class="[
+                    'rounded-md px-2 py-1 text-sm font-medium sm:px-3',
+                    page === currentPage
+                      ? 'bg-blue-600 text-white'
+                      : 'border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
+                  ]"
+                  type="button"
+                  @click="currentPage = page"
+                >
+                  {{ page }}
+                </button>
+
+                <span
+                  v-if="showTrailingEllipsis"
+                  class="hidden px-2 text-gray-500 dark:text-gray-400 sm:inline"
+                  >...</span
+                >
+                <button
+                  v-if="shouldShowLastPage"
+                  class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
+                  type="button"
+                  @click="currentPage = totalPages"
+                >
+                  {{ totalPages }}
+                </button>
+              </div>
+
+              <button
+                aria-label="下一页"
+                class="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+                :disabled="currentPage >= totalPages || totalPages === 0"
+                title="下一页"
+                type="button"
+                @click="currentPage++"
+              >
+                <span>下一页</span>
+                <i class="i-lucide-chevron-right" />
+              </button>
+
+              <div class="flex items-center gap-1.5">
+                <span class="text-sm text-gray-600 dark:text-gray-400">每页</span>
+                <div class="w-20">
+                  <CustomDropdown
+                    v-model="pageSize"
+                    accent="blue"
+                    :options="pageSizeOptions"
+                    placeholder="条数"
+                  />
+                </div>
+                <span class="text-sm text-gray-600 dark:text-gray-400">条</span>
+              </div>
+            </div>
+
+            <span class="text-sm text-gray-600 dark:text-gray-400">
+              共 {{ serverPagination.total }} 条记录
+            </span>
           </div>
 
           <div v-if="apiKeysLoading" class="py-12 text-center">
@@ -487,7 +492,7 @@
                           <!-- 显示所有者信息 -->
                           <div
                             v-if="isLdapEnabled && key.ownerDisplayName"
-                            class="mt-1 text-sm text-red-600"
+                            class="mt-1 text-sm text-gray-600 dark:text-gray-400"
                           >
                             <i class="i-lucide-user mr-1" />
                             {{ key.ownerDisplayName }}
@@ -650,7 +655,7 @@
                         </div>
                       </td>
                       <!-- 费用 -->
-                      <td class="whitespace-nowrap px-3 py-3 text-right" style="font-size: 14px">
+                      <td class="whitespace-nowrap px-3 py-3 text-right">
                         <!-- 加载中状态 - 骨架屏 -->
                         <template v-if="isStatsLoading(key.id)">
                           <div class="flex items-center justify-end">
@@ -663,7 +668,7 @@
                         <template v-else-if="getCachedStats(key.id)">
                           <span
                             class="font-semibold text-blue-600 dark:text-blue-400"
-                            style="font-size: 14px"
+
                           >
                             {{ getCachedStats(key.id).formattedCost || '$0.00' }}
                           </span>
@@ -674,7 +679,7 @@
                         </template>
                       </td>
                       <!-- 限制 -->
-                      <td class="px-2 py-2" style="font-size: 14px">
+                      <td class="px-2 py-2">
                         <div class="flex flex-col gap-2">
                           <!-- 加载中状态 - 骨架屏（仅在有费用限制配置时显示） -->
                           <template
@@ -787,7 +792,7 @@
                         </div>
                       </td>
                       <!-- Token数量 -->
-                      <td class="whitespace-nowrap px-3 py-3 text-right" style="font-size: 14px">
+                      <td class="whitespace-nowrap px-3 py-3 text-right">
                         <!-- 加载中状态 - 骨架屏 -->
                         <template v-if="isStatsLoading(key.id)">
                           <div class="flex items-center justify-end">
@@ -801,7 +806,7 @@
                           <div class="flex items-center justify-end gap-1">
                             <span
                               class="font-medium text-purple-600 dark:text-purple-400"
-                              style="font-size: 14px"
+
                             >
                               {{ formatTokenCount(getCachedStats(key.id).tokens || 0) }}
                             </span>
@@ -813,7 +818,7 @@
                         </template>
                       </td>
                       <!-- 请求数 -->
-                      <td class="whitespace-nowrap px-3 py-3 text-right" style="font-size: 14px">
+                      <td class="whitespace-nowrap px-3 py-3 text-right">
                         <!-- 加载中状态 - 骨架屏 -->
                         <template v-if="isStatsLoading(key.id)">
                           <div class="flex items-center justify-end">
@@ -827,7 +832,7 @@
                           <div class="flex items-center justify-end gap-1">
                             <span
                               class="font-medium text-gray-900 dark:text-gray-100"
-                              style="font-size: 14px"
+
                             >
                               {{ formatNumber(getCachedStats(key.id).requests || 0) }}
                             </span>
@@ -842,18 +847,18 @@
                       <!-- 最后使用 -->
                       <td
                         class="whitespace-nowrap px-3 py-3 text-gray-700 dark:text-gray-300"
-                        style="font-size: 14px"
+
                       >
                         <div class="flex flex-col leading-tight">
                           <span
                             v-if="key.lastUsedAt"
                             class="cursor-help"
-                            style="font-size: 14px"
+
                             :title="formatLocalDateTime(key.lastUsedAt) || ''"
                           >
                             {{ formatLastUsed(key.lastUsedAt) }}
                           </span>
-                          <span v-else class="text-gray-400" style="font-size: 14px">从未使用</span>
+                          <span v-else class="text-gray-400">从未使用</span>
                           <!-- 最后使用账号 loading 状态 -->
                           <span
                             v-if="key.lastUsedAt && isLastUsageLoading(key.id)"
@@ -883,7 +888,7 @@
                       <!-- 创建时间 -->
                       <td
                         class="whitespace-nowrap px-3 py-3 text-gray-700 dark:text-gray-300"
-                        style="font-size: 14px"
+
                       >
                         {{ formatLocalDate(key.createdAt) || '' }}
                       </td>
@@ -895,7 +900,7 @@
                           <span
                             v-if="key.expirationMode === 'activation' && !key.isActivated"
                             class="inline-flex items-center text-blue-600 dark:text-blue-400"
-                            style="font-size: 14px"
+
                           >
                             <i class="i-lucide-circle-pause mr-1 text-sm" />
                             未激活 (
@@ -907,7 +912,7 @@
                             <span
                               v-if="isApiKeyExpired(key.expiresAt)"
                               class="inline-flex cursor-pointer items-center text-red-600 hover:underline"
-                              style="font-size: 14px"
+
                               @click.stop="startEditExpiry(key)"
                             >
                               <i class="i-lucide-circle-alert mr-1 text-sm" />
@@ -916,7 +921,7 @@
                             <span
                               v-else-if="isApiKeyExpiringSoon(key.expiresAt)"
                               class="inline-flex cursor-pointer items-center text-orange-600 hover:underline"
-                              style="font-size: 14px"
+
                               @click.stop="startEditExpiry(key)"
                             >
                               <i class="i-lucide-clock mr-1 text-sm" />
@@ -925,7 +930,7 @@
                             <span
                               v-else
                               class="cursor-pointer text-gray-600 hover:underline dark:text-gray-400"
-                              style="font-size: 14px"
+
                               @click.stop="startEditExpiry(key)"
                             >
                               {{ formatExpireDate(key.expiresAt) }}
@@ -935,7 +940,7 @@
                           <span
                             v-else
                             class="inline-flex cursor-pointer items-center text-gray-400 hover:underline dark:text-gray-500"
-                            style="font-size: 14px"
+
                             @click.stop="startEditExpiry(key)"
                           >
                             <i class="i-lucide-infinity mr-1 text-sm" />
@@ -944,39 +949,42 @@
                         </div>
                       </td>
                       <td
-                        class="operations-column operations-cell px-3 py-3"
-                        style="font-size: 14px"
+                        class="operations-column operations-cell px-3 py-3 text-sm"
                       >
-                        <!-- 操作按钮：自动换行平铺 -->
+                        <!-- 操作按钮：编辑第一 -> 非破坏操作 -> 续期 -> 高危/破坏操作最后 -->
                         <div class="flex min-w-[260px] max-w-[260px] flex-wrap items-center gap-1">
                           <button
-                            class="rounded px-2 py-1 text-sm font-medium text-blue-600 transition-colors hover:bg-blue-50 hover:text-blue-900 dark:hover:bg-blue-900/20"
+                            class="rounded px-2 py-1 text-sm font-medium text-blue-600 transition-colors hover:bg-blue-50 hover:text-blue-900 dark:text-blue-400 dark:hover:bg-blue-900/20"
                             title="编辑"
+                            type="button"
                             @click="openEditApiKeyModal(key)"
                           >
                             <i class="i-lucide-pen-line" />
                             <span class="ml-1">编辑</span>
                           </button>
                           <button
-                            class="rounded px-2 py-1 text-sm font-medium text-purple-600 transition-colors hover:bg-purple-50 hover:text-purple-900 dark:hover:bg-purple-900/20"
+                            class="rounded px-2 py-1 text-sm font-medium text-purple-600 transition-colors hover:bg-purple-50 hover:text-purple-900 dark:text-purple-400 dark:hover:bg-purple-900/20"
                             title="查看详细统计"
+                            type="button"
                             @click="showUsageDetails(key)"
                           >
                             <i class="i-lucide-chart-line" />
                             <span class="ml-1">详情</span>
                           </button>
                           <button
-                            class="rounded px-2 py-1 text-sm font-medium text-cyan-600 transition-colors hover:bg-cyan-50 hover:text-cyan-900 dark:hover:bg-cyan-900/20"
-                            title="查看请求时间线"
+                            class="rounded px-2 py-1 text-sm font-medium text-cyan-600 transition-colors hover:bg-cyan-50 hover:text-cyan-900 dark:text-cyan-400 dark:hover:bg-cyan-900/20"
+                            title="查看请求日志"
+                            type="button"
                             @click="openTimeline(key.id)"
                           >
-                            <i class="i-lucide-clock" />
-                            <span class="ml-1">时间线</span>
+                            <i class="i-lucide-scroll-text" />
+                            <span class="ml-1">日志</span>
                           </button>
                           <button
                             v-if="key && key.id"
-                            class="rounded px-2 py-1 text-sm font-medium text-indigo-600 transition-colors hover:bg-indigo-50 hover:text-indigo-900 dark:hover:bg-indigo-900/20"
+                            class="rounded px-2 py-1 text-sm font-medium text-indigo-600 transition-colors hover:bg-indigo-50 hover:text-indigo-900 dark:text-indigo-400 dark:hover:bg-indigo-900/20"
                             title="模型使用分布"
+                            type="button"
                             @click="toggleApiKeyModelStats(key.id)"
                           >
                             <i
@@ -989,52 +997,73 @@
                             <span class="ml-1">模型</span>
                           </button>
                           <button
-                            class="rounded px-2 py-1 text-sm font-medium text-amber-600 transition-colors hover:bg-amber-50 hover:text-amber-900 dark:hover:bg-amber-900/20"
+                            class="rounded px-2 py-1 text-sm font-medium text-amber-600 transition-colors hover:bg-amber-50 hover:text-amber-900 dark:text-amber-400 dark:hover:bg-amber-900/20"
                             title="快捷调整额度/有效期"
+                            type="button"
                             @click="openQuickAdjustModal(key)"
                           >
                             <i class="i-lucide-zap" />
                             <span class="ml-1">调整</span>
                           </button>
                           <button
-                            class="rounded px-2 py-1 text-sm font-medium text-purple-600 transition-colors hover:bg-purple-50 hover:text-purple-900 dark:hover:bg-purple-900/20"
+                            class="rounded px-2 py-1 text-sm font-medium text-purple-600 transition-colors hover:bg-purple-50 hover:text-purple-900 dark:text-purple-400 dark:hover:bg-purple-900/20"
                             title="变更记录"
+                            type="button"
                             @click="openChangeHistoryModal(key)"
                           >
                             <i class="i-lucide-scroll-text" />
                             <span class="ml-1">记录</span>
                           </button>
-                          <button class="rounded px-2 py-1 text-sm text-purple-600 hover:bg-purple-50 dark:hover:bg-purple-900/20" @click="credentialHistory.open(key)">Key 轨迹</button>
-                          <button class="rounded px-2 py-1 text-sm text-orange-600 hover:bg-orange-50 dark:hover:bg-orange-900/20" @click="keyRotation.open(key)">更换 Key</button>
+                          <button
+                            class="rounded px-2 py-1 text-sm font-medium text-purple-600 transition-colors hover:bg-purple-50 dark:text-purple-400 dark:hover:bg-purple-900/20"
+                            title="查看 Key 换发轨迹"
+                            type="button"
+                            @click="credentialHistory.open(key)"
+                          >
+                            <i class="i-lucide-history" />
+                            <span class="ml-1">Key 轨迹</span>
+                          </button>
                           <button
                             v-if="
                               key.expiresAt &&
                               (isApiKeyExpired(key.expiresAt) ||
                                 isApiKeyExpiringSoon(key.expiresAt))
                             "
-                            class="rounded px-2 py-1 text-sm font-medium text-green-600 transition-colors hover:bg-green-50 hover:text-green-900 dark:hover:bg-green-900/20"
+                            class="rounded px-2 py-1 text-sm font-medium text-green-600 transition-colors hover:bg-green-50 hover:text-green-900 dark:text-green-400 dark:hover:bg-green-900/20"
                             title="续期"
+                            type="button"
                             @click="openRenewApiKeyModal(key)"
                           >
-                            <i class="i-lucide-clock" />
+                            <i class="i-lucide-calendar-plus" />
                             <span class="ml-1">续期</span>
+                          </button>
+                          <button
+                            class="rounded px-2 py-1 text-sm font-medium text-orange-600 transition-colors hover:bg-orange-50 dark:text-orange-400 dark:hover:bg-orange-900/20"
+                            title="更换新的 API Key"
+                            type="button"
+                            @click="keyRotation.open(key)"
+                          >
+                            <i class="i-lucide-key-round" />
+                            <span class="ml-1">更换 Key</span>
                           </button>
                           <button
                             :class="[
                               key.isActive
-                                ? 'text-orange-600 hover:bg-orange-50 hover:text-orange-900 dark:hover:bg-orange-900/20'
-                                : 'text-green-600 hover:bg-green-50 hover:text-green-900 dark:hover:bg-green-900/20',
+                                ? 'text-orange-600 hover:bg-orange-50 hover:text-orange-900 dark:text-orange-400 dark:hover:bg-orange-900/20'
+                                : 'text-green-600 hover:bg-green-50 hover:text-green-900 dark:text-green-400 dark:hover:bg-green-900/20',
                               'rounded px-2 py-1 text-sm font-medium transition-colors'
                             ]"
                             :title="key.isActive ? '禁用' : '激活'"
+                            type="button"
                             @click="toggleApiKeyStatus(key)"
                           >
                             <i :class="[key.isActive ? 'i-lucide-ban' : 'i-lucide-circle-check']" />
                             <span class="ml-1">{{ key.isActive ? '禁用' : '激活' }}</span>
                           </button>
                           <button
-                            class="rounded px-2 py-1 text-sm font-medium text-red-600 transition-colors hover:bg-red-50 hover:text-red-900 dark:hover:bg-red-900/20"
+                            class="rounded px-2 py-1 text-sm font-medium text-red-600 transition-colors hover:bg-red-50 hover:text-red-900 dark:text-red-400 dark:hover:bg-red-900/20"
                             title="删除"
+                            type="button"
                             @click="deleteApiKey(key.id)"
                           >
                             <i class="i-lucide-trash-2" />
@@ -1447,7 +1476,7 @@
                   使用共享池
                 </div>
                 <!-- 显示所有者信息 -->
-                <div v-if="isLdapEnabled && key.ownerDisplayName" class="text-sm text-red-600">
+                <div v-if="isLdapEnabled && key.ownerDisplayName" class="text-sm text-gray-600 dark:text-gray-400">
                   <i class="i-lucide-user mr-1" />
                   {{ key.ownerDisplayName }}
                 </div>
@@ -1455,11 +1484,11 @@
 
               <!-- 统计信息 -->
               <div class="mb-3 space-y-2">
-                <!-- 今日使用 -->
+                <!-- 周期使用 -->
                 <div class="rounded-lg bg-gray-50 p-3 dark:bg-gray-700">
                   <div class="mb-2 flex items-center justify-between">
                     <span class="text-sm text-gray-600 dark:text-gray-400">{{
-                      globalDateFilter.type === 'custom' ? '累计统计' : '今日使用'
+                      mobileStatsPeriodLabel
                     }}</span>
                     <button
                       class="text-sm text-blue-600 hover:text-blue-800"
@@ -1654,11 +1683,13 @@
                       {{ key.expiresAt ? formatDate(key.expiresAt) : '永不过期' }}
                     </span>
                     <button
-                      class="inline-flex h-5 w-5 items-center justify-center rounded text-gray-300 transition-all duration-200 hover:bg-blue-50 hover:text-blue-500 dark:hover:bg-blue-900/20"
+                      aria-label="编辑过期时间"
+                      class="inline-flex h-7 w-7 items-center justify-center rounded text-gray-500 transition-all duration-200 hover:bg-blue-50 hover:text-blue-600 dark:text-gray-400 dark:hover:bg-blue-900/20 dark:hover:text-blue-400"
                       title="编辑过期时间"
+                      type="button"
                       @click.stop="startEditExpiry(key)"
                     >
-                      <i aria-hidden="true" class="i-lucide-pencil h-3 w-3" />
+                      <i aria-hidden="true" class="i-lucide-pencil text-sm" />
                     </button>
                   </div>
                 </div>
@@ -1675,75 +1706,99 @@
                 </span>
               </div>
 
-              <!-- 操作按钮 -->
+              <!-- 操作按钮（与桌面端同序：编辑 -> 非破坏 -> 续期 -> 更换/禁用/删除） -->
               <div
-                class="mt-3 flex flex-wrap gap-2 border-t border-gray-100 pt-3 dark:border-gray-600"
+                class="mt-3 flex flex-wrap gap-1 border-t border-gray-100 pt-3 dark:border-gray-600"
               >
                 <button
-                  class="flex flex-1 items-center justify-center gap-1 rounded-lg bg-blue-50 px-3 py-1.5 text-sm text-blue-600 transition-colors hover:bg-blue-100 dark:bg-blue-900/30 dark:hover:bg-blue-900/50"
+                  class="flex items-center justify-center gap-1 rounded-lg bg-blue-50 px-3 py-1.5 text-sm text-blue-600 transition-colors hover:bg-blue-100 dark:bg-blue-900/30 dark:text-blue-300 dark:hover:bg-blue-900/50"
+                  type="button"
+                  @click="openEditApiKeyModal(key)"
+                >
+                  <i class="i-lucide-pen-line" />
+                  编辑
+                </button>
+                <button
+                  class="flex items-center justify-center gap-1 rounded-lg bg-purple-50 px-3 py-1.5 text-sm text-purple-600 transition-colors hover:bg-purple-100 dark:bg-purple-900/30 dark:text-purple-300 dark:hover:bg-purple-900/50"
+                  type="button"
                   @click="showUsageDetails(key)"
                 >
                   <i class="i-lucide-chart-line" />
                   详情
                 </button>
                 <button
-                  class="flex flex-1 items-center justify-center gap-1 rounded-lg bg-cyan-50 px-3 py-1.5 text-sm text-cyan-600 transition-colors hover:bg-cyan-100 dark:bg-cyan-900/30 dark:hover:bg-cyan-900/50"
+                  class="flex items-center justify-center gap-1 rounded-lg bg-cyan-50 px-3 py-1.5 text-sm text-cyan-600 transition-colors hover:bg-cyan-100 dark:bg-cyan-900/30 dark:text-cyan-300 dark:hover:bg-cyan-900/50"
+                  type="button"
                   @click="openTimeline(key.id)"
                 >
-                  <i class="i-lucide-clock" />
-                  时间线
+                  <i class="i-lucide-scroll-text" />
+                  日志
                 </button>
                 <button
-                  class="flex-1 rounded-lg bg-gray-50 px-3 py-1.5 text-sm text-gray-600 transition-colors hover:bg-gray-100 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
-                  @click="openEditApiKeyModal(key)"
-                >
-                  <i class="i-lucide-pen-line mr-1" />
-                  编辑
-                </button>
-                <button
-                  class="flex-1 rounded-lg bg-amber-50 px-3 py-1.5 text-sm text-amber-600 transition-colors hover:bg-amber-100 dark:bg-amber-900/30 dark:hover:bg-amber-900/50"
+                  class="flex items-center justify-center gap-1 rounded-lg bg-amber-50 px-3 py-1.5 text-sm text-amber-600 transition-colors hover:bg-amber-100 dark:bg-amber-900/30 dark:text-amber-300 dark:hover:bg-amber-900/50"
+                  type="button"
                   @click="openQuickAdjustModal(key)"
                 >
-                  <i class="i-lucide-zap mr-1" />
+                  <i class="i-lucide-zap" />
                   调整
                 </button>
                 <button
-                  class="flex-1 rounded-lg bg-purple-50 px-3 py-1.5 text-sm text-purple-600 transition-colors hover:bg-purple-100 dark:bg-purple-900/30 dark:hover:bg-purple-900/50"
+                  class="flex items-center justify-center gap-1 rounded-lg bg-purple-50 px-3 py-1.5 text-sm text-purple-600 transition-colors hover:bg-purple-100 dark:bg-purple-900/30 dark:text-purple-300 dark:hover:bg-purple-900/50"
+                  type="button"
                   @click="openChangeHistoryModal(key)"
                 >
-                  <i class="i-lucide-scroll-text mr-1" />
+                  <i class="i-lucide-scroll-text" />
                   记录
                 </button>
-                <button class="btn btn-secondary" @click="credentialHistory.open(key)">Key 轨迹</button>
-                <button class="btn btn-secondary" @click="keyRotation.open(key)">更换 Key</button>
+                <button
+                  class="flex items-center justify-center gap-1 rounded-lg bg-purple-50 px-3 py-1.5 text-sm text-purple-600 transition-colors hover:bg-purple-100 dark:bg-purple-900/30 dark:text-purple-300 dark:hover:bg-purple-900/50"
+                  type="button"
+                  @click="credentialHistory.open(key)"
+                >
+                  <i class="i-lucide-history" />
+                  Key 轨迹
+                </button>
                 <button
                   v-if="
                     key.expiresAt &&
                     (isApiKeyExpired(key.expiresAt) || isApiKeyExpiringSoon(key.expiresAt))
                   "
-                  class="flex-1 rounded-lg bg-orange-50 px-3 py-1.5 text-sm text-orange-600 transition-colors hover:bg-orange-100 dark:bg-orange-900/30 dark:hover:bg-orange-900/50"
+                  class="flex items-center justify-center gap-1 rounded-lg bg-green-50 px-3 py-1.5 text-sm text-green-600 transition-colors hover:bg-green-100 dark:bg-green-900/30 dark:text-green-300 dark:hover:bg-green-900/50"
+                  type="button"
                   @click="openRenewApiKeyModal(key)"
                 >
-                  <i class="i-lucide-clock mr-1" />
+                  <i class="i-lucide-calendar-plus" />
                   续期
+                </button>
+                <button
+                  class="flex items-center justify-center gap-1 rounded-lg bg-orange-50 px-3 py-1.5 text-sm text-orange-600 transition-colors hover:bg-orange-100 dark:bg-orange-900/30 dark:text-orange-300 dark:hover:bg-orange-900/50"
+                  type="button"
+                  @click="keyRotation.open(key)"
+                >
+                  <i class="i-lucide-key-round" />
+                  更换 Key
                 </button>
                 <button
                   :class="[
                     key.isActive
-                      ? 'bg-orange-50 text-orange-600 hover:bg-orange-100 dark:bg-orange-900/30 dark:hover:bg-orange-900/50'
-                      : 'bg-green-50 text-green-600 hover:bg-green-100 dark:bg-green-900/30 dark:hover:bg-green-900/50',
-                    'rounded-lg px-3 py-1.5 text-sm transition-colors'
+                      ? 'bg-orange-50 text-orange-600 hover:bg-orange-100 dark:bg-orange-900/30 dark:text-orange-300 dark:hover:bg-orange-900/50'
+                      : 'bg-green-50 text-green-600 hover:bg-green-100 dark:bg-green-900/30 dark:text-green-300 dark:hover:bg-green-900/50',
+                    'flex items-center justify-center gap-1 rounded-lg px-3 py-1.5 text-sm transition-colors'
                   ]"
+                  type="button"
                   @click="toggleApiKeyStatus(key)"
                 >
-                  <i :class="[key.isActive ? 'i-lucide-ban' : 'i-lucide-circle-check', 'mr-1']" />
+                  <i :class="[key.isActive ? 'i-lucide-ban' : 'i-lucide-circle-check']" />
                   {{ key.isActive ? '禁用' : '激活' }}
                 </button>
                 <button
-                  class="rounded-lg bg-red-50 px-3 py-1.5 text-sm text-red-600 transition-colors hover:bg-red-100 dark:bg-red-900/30 dark:hover:bg-red-900/50"
+                  class="flex items-center justify-center gap-1 rounded-lg bg-red-50 px-3 py-1.5 text-sm text-red-600 transition-colors hover:bg-red-100 dark:bg-red-900/30 dark:text-red-300 dark:hover:bg-red-900/50"
+                  title="删除"
+                  type="button"
                   @click="deleteApiKey(key.id)"
                 >
                   <i class="i-lucide-trash-2" />
+                  删除
                 </button>
               </div>
             </div>
@@ -1755,49 +1810,55 @@
 
         <!-- 已删除 API Keys Tab Panel -->
         <div v-else-if="activeTab === 'deleted'" class="tab-panel">
-          <!-- 工具栏：搜索 + 刷新 + 清空（始终显示，便于无匹配时清除搜索）-->
-          <div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <!-- 搜索（按名称）：点"搜索"按钮或回车才查，输入框本身不触发搜索 -->
-            <div class="flex w-full items-center gap-2 sm:max-w-md">
-              <div class="group relative flex-1">
-                <div
-                  class="pointer-events-none absolute -inset-0.5 rounded-lg bg-gradient-to-r from-cyan-500 to-teal-500 opacity-0 blur transition duration-300 group-hover:opacity-20"
-                />
-                <div class="relative flex items-center">
-                  <input
-                    v-model="deletedSearchKeyword"
-                    class="toolbar-search-input"
-                    placeholder="搜索已删除 Key 名称..."
-                    type="text"
-                    @keyup.enter="applyDeletedSearch"
+          <!-- 工具栏：按筛选组 + 操作组拆分，批量操作常显并按条件禁用 -->
+          <div class="admin-toolbar">
+            <div class="admin-filter-group">
+              <div class="flex w-full items-center gap-2 sm:max-w-md">
+                <div class="group relative flex-1">
+                  <div
+                    class="pointer-events-none absolute -inset-0.5 rounded-lg bg-gradient-to-r from-cyan-500 to-teal-500 opacity-0 blur transition duration-300 group-hover:opacity-20"
                   />
-                  <i
-                    class="input-affix-icon input-affix-icon--left i-lucide-search text-cyan-500"
-                  />
-                  <button
-                    v-if="deletedSearchKeyword"
-                    class="absolute right-2 flex h-5 w-5 items-center justify-center rounded-full text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-700 dark:hover:text-gray-300"
-                    @click="clearDeletedSearch"
-                  >
-                    <i class="i-lucide-x text-sm" />
-                  </button>
+                  <div class="relative flex items-center">
+                    <input
+                      v-model="deletedSearchKeyword"
+                      class="toolbar-search-input pr-8"
+                      placeholder="搜索已删除 Key 名称..."
+                      type="text"
+                      @keyup.enter="applyDeletedSearch"
+                    />
+                    <i
+                      class="input-affix-icon input-affix-icon--left i-lucide-search text-cyan-500"
+                    />
+                    <button
+                      v-if="deletedSearchKeyword"
+                      aria-label="清空已删除 Key 搜索"
+                      class="absolute right-2 flex h-5 w-5 items-center justify-center rounded-full text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-700 dark:hover:text-gray-300"
+                      title="清空搜索"
+                      type="button"
+                      @click="clearDeletedSearch"
+                    >
+                      <i class="i-lucide-x text-sm" />
+                    </button>
+                  </div>
                 </div>
+                <button
+                  class="flex h-10 flex-shrink-0 items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-teal-500 px-4 text-sm font-medium text-white shadow-sm transition-all duration-200 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="deletedApiKeysLoading"
+                  type="button"
+                  @click="applyDeletedSearch"
+                >
+                  <i class="i-lucide-search" />
+                  <span>搜索</span>
+                </button>
               </div>
-              <button
-                class="flex h-10 flex-shrink-0 items-center gap-2 rounded-lg bg-gradient-to-r from-cyan-500 to-teal-500 px-4 text-sm font-medium text-white shadow-sm transition-all duration-200 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50"
-                :disabled="deletedApiKeysLoading"
-                @click="applyDeletedSearch"
-              >
-                <i class="i-lucide-search" />
-                <span>搜索</span>
-              </button>
             </div>
 
             <!-- 操作：刷新 + 批量彻底删除选中 + 清空所有 -->
-            <div class="flex flex-wrap items-center gap-3">
+            <div class="admin-actions">
               <button
-                class="group relative flex items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200 dark:hover:border-gray-500"
+                class="group relative flex items-center justify-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200 dark:hover:border-gray-500"
                 :disabled="deletedApiKeysLoading"
+                type="button"
                 @click="loadDeletedApiKeys()"
               >
                 <i
@@ -1807,22 +1868,73 @@
                 <span>刷新</span>
               </button>
               <button
-                v-if="selectedDeletedKeys.length > 0"
-                class="rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm font-medium text-red-700 transition-colors hover:bg-red-100 dark:border-red-700 dark:bg-red-900/30 dark:text-red-300 dark:hover:bg-red-900/50"
+                class="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm font-medium text-red-700 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-700 dark:bg-red-900/30 dark:text-red-300 dark:hover:bg-red-900/50"
+                :disabled="selectedDeletedKeys.length === 0"
+                type="button"
                 @click="batchPermanentDeleteApiKeys"
               >
-                <i class="i-lucide-trash-2 mr-2" />
+                <i class="i-lucide-trash-2 mr-1" />
                 彻底删除选中 ({{ selectedDeletedKeys.length }})
               </button>
               <button
-                v-if="deletedPagination.total > 0 && !deletedSearchApplied"
-                class="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-700"
+                class="rounded-lg bg-red-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-red-600 dark:hover:bg-red-700"
+                :disabled="deletedPagination.total === 0 || !!deletedSearchApplied"
+                :title="deletedSearchApplied ? '请先清空搜索条件再执行清空全部' : '清空所有已删除 API Keys'"
+                type="button"
                 @click="clearAllDeletedApiKeys"
               >
-                <i class="i-lucide-trash-2 mr-2" />
+                <i class="i-lucide-trash-2 mr-1" />
                 清空所有已删除 ({{ deletedPagination.total }})
               </button>
             </div>
+          </div>
+
+          <div
+            v-if="!deletedApiKeysLoading"
+            class="flex flex-wrap items-center justify-start gap-3 py-1"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                aria-label="上一页"
+                class="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+                :disabled="deletedCurrentPage <= 1"
+                title="上一页"
+                type="button"
+                @click="deletedCurrentPage--"
+              >
+                <i class="i-lucide-chevron-left" />
+                <span>上一页</span>
+              </button>
+              <span class="px-2 text-sm text-gray-600 dark:text-gray-400">
+                第 {{ deletedCurrentPage }} / {{ Math.max(1, deletedTotalPages) }} 页
+              </span>
+              <button
+                aria-label="下一页"
+                class="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+                :disabled="deletedCurrentPage >= deletedTotalPages || deletedTotalPages === 0"
+                title="下一页"
+                type="button"
+                @click="deletedCurrentPage++"
+              >
+                <span>下一页</span>
+                <i class="i-lucide-chevron-right" />
+              </button>
+              <div class="flex items-center gap-1.5">
+                <span class="text-sm text-gray-600 dark:text-gray-400">每页</span>
+                <div class="w-20">
+                  <CustomDropdown
+                    v-model="deletedPageSize"
+                    accent="blue"
+                    :options="pageSizeOptions"
+                    placeholder="条数"
+                  />
+                </div>
+                <span class="text-sm text-gray-600 dark:text-gray-400">条</span>
+              </div>
+            </div>
+            <span class="text-sm text-gray-600 dark:text-gray-400">
+              共 {{ deletedPagination.total }} 条记录
+            </span>
           </div>
 
           <div v-if="deletedApiKeysLoading" class="py-12 text-center">
@@ -1850,50 +1962,7 @@
 
           <!-- 已删除的 API Keys 表格 -->
           <div v-else>
-            <div
-              v-if="deletedPagination.total > 0"
-
-              class="my-1 flex flex-wrap items-center justify-start gap-3"
-            >
-              <div class="flex flex-wrap items-center gap-3">
-                <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">
-                  共 {{ deletedPagination.total }} 条记录
-                </span>
-                <div class="flex items-center gap-2">
-                  <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">每页显示</span>
-                  <div class="w-20">
-                    <CustomDropdown
-                      v-model="deletedPageSize"
-                      accent="blue"
-                      :options="pageSizeOptions"
-                      placeholder="条数"
-                    />
-                  </div>
-                  <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">条</span>
-                </div>
-              </div>
-
-              <div class="flex items-center gap-2">
-                <button
-                  class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:py-1 sm:text-sm"
-                  :disabled="deletedCurrentPage === 1"
-                  @click="deletedCurrentPage--"
-                >
-                  <i class="i-lucide-chevron-left" />
-                </button>
-                <span class="px-2 text-sm text-gray-600 dark:text-gray-400 sm:text-sm">
-                  第 {{ deletedCurrentPage }} / {{ deletedTotalPages }} 页
-                </span>
-                <button
-                  class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:py-1 sm:text-sm"
-                  :disabled="deletedCurrentPage >= deletedTotalPages"
-                  @click="deletedCurrentPage++"
-                >
-                  <i class="i-lucide-chevron-right" />
-                </button>
-              </div>
-            </div>
-<div class="table-wrapper">
+            <div class="table-wrapper">
               <VirtualTable  class="table-container table-container--scroll" fill-height mobile-fill :row-key="key => key.id" :rows="deletedApiKeys">
 <table class="w-full">
                   <thead
@@ -2003,57 +2072,71 @@
                       </td>
                       <!-- 所属账号 -->
                       <td class="px-3 py-3">
-                        <div class="space-y-1">
-                          <!-- Claude OAuth 绑定 -->
-                          <div v-if="key.claudeAccountId" class="flex items-center gap-1 text-sm">
-                            <span
-                              class="inline-flex items-center rounded bg-blue-100 px-1.5 py-0.5 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300"
-                            >
-                              <i
-                                aria-hidden="true"
-                                class="mr-1 text-base shrink-0"
-                                :class="PLATFORM_ICONS.claude"
-                              />
-                              Claude OAuth
-                            </span>
-                          </div>
-                          <!-- Claude Console 绑定 -->
-                          <div
-                            v-else-if="key.claudeConsoleAccountId"
-                            class="flex items-center gap-1 text-sm"
+                        <div class="flex flex-wrap gap-1">
+                          <span
+                            v-if="key.claudeAccountId"
+                            class="inline-flex items-center rounded bg-blue-100 px-1.5 py-0.5 text-sm text-blue-700 dark:bg-blue-900/30 dark:text-blue-300"
                           >
-                            <span
-                              class="inline-flex items-center rounded bg-green-100 px-1.5 py-0.5 text-green-700 dark:bg-green-900/30 dark:text-green-300"
-                            >
-                              <i
-                                aria-hidden="true"
-                                class="mr-1 text-base shrink-0"
-                                :class="PLATFORM_ICONS.claude"
-                              />
-                              Claude Console
-                            </span>
-                          </div>
-                          <!-- Gemini 绑定 -->
-                          <div
-                            v-else-if="key.geminiAccountId"
-                            class="flex items-center gap-1 text-sm"
+                            <i aria-hidden="true" class="mr-1 shrink-0 text-base" :class="PLATFORM_ICONS.claude" />
+                            Claude OAuth
+                          </span>
+                          <span
+                            v-if="key.claudeConsoleAccountId"
+                            class="inline-flex items-center rounded bg-green-100 px-1.5 py-0.5 text-sm text-green-700 dark:bg-green-900/30 dark:text-green-300"
                           >
-                            <span
-                              class="inline-flex items-center rounded bg-purple-100 px-1.5 py-0.5 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300"
-                            >
-                              <i
-                                aria-hidden="true"
-                                class="mr-1 text-base shrink-0"
-                                :class="PLATFORM_ICONS.gemini"
-                              />
-                              Gemini
-                            </span>
-                          </div>
-                          <!-- 共享池 -->
-                          <div v-else class="text-sm text-gray-500 dark:text-gray-400">
+                            <i aria-hidden="true" class="mr-1 shrink-0 text-base" :class="PLATFORM_ICONS.claude" />
+                            Claude Console
+                          </span>
+                          <span
+                            v-if="key.geminiAccountId"
+                            class="inline-flex items-center rounded bg-purple-100 px-1.5 py-0.5 text-sm text-purple-700 dark:bg-purple-900/30 dark:text-purple-300"
+                          >
+                            <i aria-hidden="true" class="mr-1 shrink-0 text-base" :class="PLATFORM_ICONS.gemini" />
+                            Gemini
+                          </span>
+                          <span
+                            v-if="key.openaiAccountId"
+                            class="inline-flex items-center rounded bg-teal-100 px-1.5 py-0.5 text-sm text-teal-700 dark:bg-teal-900/30 dark:text-teal-300"
+                          >
+                            <i aria-hidden="true" class="mr-1 shrink-0 text-base" :class="PLATFORM_ICONS.openai" />
+                            OpenAI
+                          </span>
+                          <span
+                            v-if="key.bedrockAccountId"
+                            class="inline-flex items-center rounded bg-orange-100 px-1.5 py-0.5 text-sm text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
+                          >
+                            <i aria-hidden="true" class="mr-1 shrink-0 text-base" :class="PLATFORM_ICONS.bedrock" />
+                            Bedrock
+                          </span>
+                          <span
+                            v-if="key.droidAccountId"
+                            class="inline-flex items-center rounded bg-cyan-100 px-1.5 py-0.5 text-sm text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-300"
+                          >
+                            <i aria-hidden="true" class="mr-1 shrink-0 text-base" :class="PLATFORM_ICONS.droid" />
+                            Droid
+                          </span>
+                          <span
+                            v-if="key.grokAccountId"
+                            class="inline-flex items-center rounded bg-gray-100 px-1.5 py-0.5 text-sm text-gray-700 dark:bg-gray-700 dark:text-gray-200"
+                          >
+                            <i aria-hidden="true" class="mr-1 shrink-0 text-base" :class="PLATFORM_ICONS.grok" />
+                            Grok
+                          </span>
+                          <span
+                            v-if="
+                              !key.claudeAccountId &&
+                              !key.claudeConsoleAccountId &&
+                              !key.geminiAccountId &&
+                              !key.openaiAccountId &&
+                              !key.bedrockAccountId &&
+                              !key.droidAccountId &&
+                              !key.grokAccountId
+                            "
+                            class="text-sm text-gray-500 dark:text-gray-400"
+                          >
                             <i class="i-lucide-share-2 mr-1" />
                             共享池
-                          </div>
+                          </span>
                         </div>
                       </td>
                       <!-- 创建者 -->
@@ -2076,7 +2159,7 @@
                       <!-- 创建时间 -->
                       <td
                         class="whitespace-nowrap px-3 py-3 text-gray-700 dark:text-gray-300"
-                        style="font-size: 14px"
+
                       >
                         {{ formatDate(key.createdAt) }}
                       </td>
@@ -2100,34 +2183,34 @@
                       <!-- 删除时间 -->
                       <td
                         class="whitespace-nowrap px-3 py-3 text-gray-700 dark:text-gray-300"
-                        style="font-size: 14px"
+
                       >
                         {{ formatDate(key.deletedAt) }}
                       </td>
                       <!-- 费用 -->
-                      <td class="whitespace-nowrap px-3 py-3 text-right" style="font-size: 14px">
+                      <td class="whitespace-nowrap px-3 py-3 text-right">
                         <span
                           class="font-medium text-blue-600 dark:text-blue-400"
-                          style="font-size: 14px"
+
                         >
                           ${{ (key.usage?.total?.cost || 0).toFixed(2) }}
                         </span>
                       </td>
                       <!-- Token -->
-                      <td class="whitespace-nowrap px-3 py-3 text-right" style="font-size: 14px">
+                      <td class="whitespace-nowrap px-3 py-3 text-right">
                         <span
                           class="font-medium text-purple-600 dark:text-purple-400"
-                          style="font-size: 14px"
+
                         >
                           {{ formatTokenCount(key.usage?.total?.tokens || 0) }}
                         </span>
                       </td>
                       <!-- 请求数 -->
-                      <td class="whitespace-nowrap px-3 py-3 text-right" style="font-size: 14px">
+                      <td class="whitespace-nowrap px-3 py-3 text-right">
                         <div class="flex items-center justify-end gap-1">
                           <span
                             class="font-medium text-gray-900 dark:text-gray-100"
-                            style="font-size: 14px"
+
                           >
                             {{ formatNumber(key.usage?.total?.requests || 0) }}
                           </span>
@@ -2137,18 +2220,18 @@
                       <!-- 最后使用 -->
                       <td
                         class="whitespace-nowrap px-3 py-3 text-gray-700 dark:text-gray-300"
-                        style="font-size: 14px"
+
                       >
                         <div class="flex flex-col leading-tight">
                           <span
                             v-if="key.lastUsedAt"
                             class="cursor-help"
-                            style="font-size: 14px"
+
                             :title="formatLocalDateTime(key.lastUsedAt) || ''"
                           >
                             {{ formatLastUsed(key.lastUsedAt) }}
                           </span>
-                          <span v-else class="text-gray-400" style="font-size: 14px">从未使用</span>
+                          <span v-else class="text-gray-400">从未使用</span>
                           <!-- 最后使用账号 loading 状态 -->
                           <span
                             v-if="key.lastUsedAt && isLastUsageLoading(key.id)"
@@ -2354,7 +2437,7 @@ const apiKeySectionTabs = computed(() => [
   {
     key: 'active',
     label: '活跃 API Keys',
-    badge: apiKeys.value.length > 0 ? apiKeys.value.length : null
+    badge: serverPagination.value.total > 0 ? serverPagination.value.total : null
   },
   {
     key: 'deleted',
@@ -2363,6 +2446,17 @@ const apiKeySectionTabs = computed(() => [
   },
   { key: 'routes', label: '调用入口' }
 ])
+
+const mobileStatsPeriodLabel = computed(() => {
+  if (globalDateFilter.type === 'custom') return '自定义范围统计'
+  const presetMap = {
+    today: '今日使用',
+    '7days': '近7天使用',
+    '30days': '近30天使用',
+    all: '累计统计'
+  }
+  return presetMap[globalDateFilter.preset] || '周期统计'
+})
 
 const onApiKeyTabChange = (key) => {
   if (key === 'deleted') {
@@ -4243,15 +4337,27 @@ const handleRenewSuccess = () => {
 
 // 切换API Key状态（激活/禁用）
 const toggleApiKeyStatus = async (key) => {
+  if (key.isActive) {
+    const confirmed = await showConfirm(
+      '禁用 API Key',
+      `确定要禁用 API Key “${key.name || key.id}” 吗？禁用后该 Key 将立即无法发起请求。`,
+      '确定禁用',
+      '取消',
+      'warning'
+    )
+    if (!confirmed) return
+  }
+
   try {
-    const data = await httpApis.updateApiKeyApi(key.id, { isActive: !key.isActive })
+    const nextActive = !key.isActive
+    const data = await httpApis.updateApiKeyApi(key.id, { isActive: nextActive })
 
     if (isOk(data)) {
-      showToast(`API Key 已${key.isActive ? '禁用' : '激活'}`, 'success')
+      showToast(`API Key 已${nextActive ? '激活' : '禁用'}`, 'success')
       // 更新本地数据
       const localKey = apiKeys.value.find((k) => k.id === key.id)
       if (localKey) {
-        localKey.isActive = !key.isActive
+        localKey.isActive = nextActive
       }
     } else {
       showToast(msgOf(data, '操作失败'), 'error')
@@ -4264,9 +4370,11 @@ const toggleApiKeyStatus = async (key) => {
 // 更新API Key图标
 // 删除API Key
 const deleteApiKey = async (keyId) => {
+  const targetKey = apiKeys.value.find((item) => item.id === keyId)
+  const keyLabel = targetKey?.name || keyId
   const confirmed = await showConfirm(
     '删除 API Key',
-    '确定要删除这个 API Key 吗？此操作不可恢复。',
+    `确定要删除 API Key “${keyLabel}” 吗？删除后可在“已删除 API Keys”页签中恢复。`,
     '确定删除',
     '取消',
     'danger'
@@ -4295,9 +4403,11 @@ const deleteApiKey = async (keyId) => {
 
 // 恢复API Key
 const restoreApiKey = async (keyId) => {
+  const targetKey = deletedApiKeys.value.find((item) => item.id === keyId)
+  const keyLabel = targetKey?.name || keyId
   const confirmed = await showConfirm(
     '恢复 API Key',
-    '确定要恢复这个 API Key 吗？恢复后可以重新使用。',
+    `确定要恢复 API Key “${keyLabel}” 吗？恢复后可以重新使用。`,
     '确定恢复',
     '取消',
     'primary'
@@ -4323,9 +4433,11 @@ const restoreApiKey = async (keyId) => {
 
 // 彻底删除API Key
 const permanentDeleteApiKey = async (keyId) => {
+  const targetKey = deletedApiKeys.value.find((item) => item.id === keyId)
+  const keyLabel = targetKey?.name || keyId
   const confirmed = await showConfirm(
     '彻底删除 API Key',
-    '确定要彻底删除这个 API Key 吗？此操作不可恢复，所有相关数据将被永久删除。',
+    `确定要彻底删除 API Key “${keyLabel}” 吗？此操作不可恢复，所有相关数据将被永久删除。`,
     '确定彻底删除',
     '取消',
     'danger'
@@ -4684,7 +4796,11 @@ const ACCOUNT_TYPE_LABELS = {
   claude: 'Claude',
   openai: 'OpenAI',
   gemini: 'Gemini',
+  antigravity: 'Antigravity',
   droid: 'Droid',
+  grok: 'Grok',
+  bedrock: 'Bedrock',
+  ccr: 'CCR',
   deleted: '已删除',
   other: '其他'
 }
@@ -4696,7 +4812,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const normalizeFrontendAccountCategory = (type) => {
   if (!type) return 'other'
   const lower = String(type).toLowerCase()
-  if (lower === 'claude-console' || lower === 'claude_console' || lower === 'claude') {
+  if (lower === 'claude-console' || lower === 'claude_console' || lower === 'claude' || lower === 'claude-oauth') {
     return 'claude'
   }
   if (
@@ -4708,11 +4824,23 @@ const normalizeFrontendAccountCategory = (type) => {
   ) {
     return 'openai'
   }
+  if (lower === 'gemini-antigravity' || lower === 'antigravity') {
+    return 'antigravity'
+  }
   if (lower === 'gemini' || lower === 'gemini-api' || lower === 'gemini_api') {
     return 'gemini'
   }
   if (lower === 'droid') {
     return 'droid'
+  }
+  if (lower === 'grok') {
+    return 'grok'
+  }
+  if (lower === 'bedrock') {
+    return 'bedrock'
+  }
+  if (lower === 'ccr') {
+    return 'ccr'
   }
   return 'other'
 }
@@ -5273,20 +5401,24 @@ onUnmounted(() => {
   background-color: rgba(var(--primary-rgb), 0.16) !important;
 }
 
-/* 所有 td 的斑马纹背景 */
-.table-container tbody tr:nth-child(odd) > td {
+/* 所有 td 的斑马纹背景（同时兼容虚拟表独立 tbody） */
+.table-container tbody tr:nth-child(odd) > td,
+.table-container tbody[data-row-parity='0'] > tr > td {
   background-color: #ffffff;
 }
 
-.table-container tbody tr:nth-child(even) > td {
+.table-container tbody tr:nth-child(even) > td,
+.table-container tbody[data-row-parity='1'] > tr > td {
   background-color: #f9fafb;
 }
 
-.dark .table-container tbody tr:nth-child(odd) > td {
+.dark .table-container tbody tr:nth-child(odd) > td,
+.dark .table-container tbody[data-row-parity='0'] > tr > td {
   background-color: var(--bg-gradient-start);
 }
 
-.dark .table-container tbody tr:nth-child(even) > td {
+.dark .table-container tbody tr:nth-child(even) > td,
+.dark .table-container tbody[data-row-parity='1'] > tr > td {
   background-color: var(--bg-gradient-mid);
 }
 
@@ -5408,7 +5540,7 @@ table td.operations-column,
   flex-wrap: wrap;
   justify-content: flex-start;
   align-items: center;
-  gap: 0.375rem;
+  gap: 4px;
 }
 .table-container td > .flex:not(.flex-col),
 table td > .flex:not(.flex-col) {

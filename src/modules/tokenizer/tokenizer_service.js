@@ -198,7 +198,7 @@ export const getTokenizerInventory = async () => {
     })
   }
   const tokenizers = [
-    { value: 'claude_ctok', label: 'Claude ctok 1.3.0（逆向内容计数）', local: true },
+    { value: 'claude_ctok', label: `Claude ctok ${ctokVersion}（逆向内容计数）`, local: true },
     { value: 'openai_o200k_base', label: 'OpenAI o200k_base', local: true },
     { value: 'openai_cl100k_base', label: 'OpenAI cl100k_base', local: true },
     ...resources

@@ -23,7 +23,7 @@
                 {{ accountName || '错误历史' }}
               </h3>
               <p class="text-sm text-gray-500 dark:text-gray-400">
-                上游错误时间线 · 可筛选 / 分页 / 导出
+                上游错误记录 · 可筛选 / 分页 / 导出
               </p>
             </div>
           </div>
@@ -31,8 +31,8 @@
             <button
               v-if="list.length > 0"
               class="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-sm text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-              type="button"
               :disabled="exporting"
+              type="button"
               @click="handleCopyAll"
             >
               <i :class="exporting ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-copy'" />
@@ -41,8 +41,8 @@
             <button
               v-if="list.length > 0"
               class="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-sm text-gray-700 transition hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-              type="button"
               :disabled="exporting"
+              type="button"
               @click="handleDownloadAll"
             >
               <i :class="exporting ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-download'" />
@@ -51,9 +51,9 @@
             <button
               v-if="total > 0"
               class="rounded-lg bg-red-50 px-2.5 py-1.5 text-sm font-medium text-red-600 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-red-500/10 dark:text-red-400 dark:hover:bg-red-500/20"
-              type="button"
               :disabled="clearing || loading || exporting"
-              @click="handleClear"
+              type="button"
+              @click="requestClear"
             >
               {{ clearing ? '清空中...' : '清空' }}
             </button>
@@ -74,15 +74,15 @@
           <AppDateRangePicker
             v-model="dateRange"
             class="w-full min-w-0 sm:max-w-md"
-            :disabled="loading || clearing || exporting"
             clearable
+            :disabled="loading || clearing || exporting"
             presets="filter"
             size="sm"
           />
           <button
             class="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-            type="button"
             :disabled="loading || clearing || exporting"
+            type="button"
             @click="handleRefresh"
           >
             <i :class="loading || clearing ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'" />
@@ -274,18 +274,31 @@
       </div>
     </div>
   </ModalTransition>
+
+  <ConfirmModal
+    cancel-text="取消"
+    confirm-text="确认清空"
+    :message="`确定清空账号「${accountName || accountId}」的全部 ${total} 条错误历史吗？清空后无法恢复。`"
+    :show="showClearConfirm"
+    title="确认清空错误历史"
+    type="danger"
+    @cancel="showClearConfirm = false"
+    @confirm="confirmClear"
+  />
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 import AppPagination from '@/components/common/app_pagination.vue'
+import ConfirmModal from '@/components/common/confirm_modal.vue'
 
 import * as httpApis from '@/libs/http_apis'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { formatLocalDateTime } from '@/libs/time'
-import { showToast } from '@/libs/tools'
+import { copyText as copyToClipboard, showToast } from '@/libs/tools'
 
 const props = defineProps({
   show: Boolean,
@@ -298,6 +311,7 @@ const emit = defineEmits(['close'])
 
 const loading = ref(false)
 const clearing = ref(false)
+const showClearConfirm = ref(false)
 const list = ref([])
 const total = ref(0)
 const currentPage = ref(1)
@@ -402,7 +416,40 @@ watch(
   { deep: true }
 )
 
-const handleClose = () => emit('close')
+const handleClose = () => {
+  showClearConfirm.value = false
+  emit('close')
+}
+
+let releaseEsc = null
+watch(
+  () => props.show,
+  (visible) => {
+    if (visible) {
+      if (!releaseEsc) releaseEsc = registerModalEscape(handleClose)
+    } else if (releaseEsc) {
+      releaseEsc()
+      releaseEsc = null
+    }
+  },
+  { immediate: true }
+)
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
+
+const requestClear = () => {
+  if (clearing.value || exporting.value) return
+  showClearConfirm.value = true
+}
+
+const confirmClear = async () => {
+  showClearConfirm.value = false
+  await handleClear()
+}
 
 const handleClear = async () => {
   if (clearing.value || exporting.value) return
@@ -669,7 +716,8 @@ const runExport = async (mode) => {
   try {
     const { text, count, expected, truncatedByCap, truncatedBySize } = await buildExportStreaming()
     if (mode === 'copy') {
-      await navigator.clipboard.writeText(text)
+      const ok = await copyToClipboard(text, '')
+      if (!ok) throw new Error('复制失败')
     } else {
       const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
       const url = URL.createObjectURL(blob)
@@ -701,15 +749,12 @@ const handleCopyAll = () => runExport('copy')
 const handleDownloadAll = () => runExport('download')
 
 const copyText = async (text, key) => {
-  try {
-    await navigator.clipboard.writeText(text)
-    copiedKey.value = key
-    setTimeout(() => {
-      if (copiedKey.value === key) copiedKey.value = null
-    }, 1500)
-  } catch (error) {
-    console.error(error)
-  }
+  const ok = await copyToClipboard(text, '已复制')
+  if (!ok) return
+  copiedKey.value = key
+  setTimeout(() => {
+    if (copiedKey.value === key) copiedKey.value = null
+  }, 1500)
 }
 
 const statusClass = (status) => {

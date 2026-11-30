@@ -174,7 +174,7 @@
                   v-if="apiKey.rateLimitWindow <= 0"
                   class="rounded-lg border border-yellow-200 bg-yellow-50 px-3 py-2 text-sm text-yellow-800 dark:border-yellow-700/50 dark:bg-yellow-900/20 dark:text-yellow-200"
                 >
-                  未设置窗口时长（rateLimitWindow=0），窗口限制不会生效。
+                  未设置时间窗口时长，窗口限制不会生效。
                 </div>
                 <WindowCountdown
                   :cost-limit="apiKey.rateLimitCost"
@@ -271,10 +271,11 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, onUnmounted, watch } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import LimitProgressBar from './limit_progress_bar.vue'
 import WindowCountdown from './window_countdown.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 
 import { formatCost, formatNumber } from '@/libs/tools'
 
@@ -334,11 +335,24 @@ const allowedClients = computed(() =>
 )
 const permissions = computed(() => props.apiKey.permissions || [])
 
+const PERMISSION_LABELS = {
+  all: '全部服务',
+  claude: 'Claude',
+  gemini: 'Gemini',
+  openai: 'OpenAI',
+  droid: 'Droid',
+  grok: 'Grok'
+}
+
 const permissionsDisplay = computed(() => {
-  if (!Array.isArray(permissions.value) || permissions.value.length === 0) {
-    return '全部'
+  const val = permissions.value
+  if (!val || (Array.isArray(val) && val.length === 0)) {
+    return '全部服务'
   }
-  return permissions.value.join(', ')
+  if (Array.isArray(val)) {
+    return val.map((item) => PERMISSION_LABELS[item] || item).join('、')
+  }
+  return PERMISSION_LABELS[val] || val
 })
 
 const hasAccessRestrictions = computed(() => {
@@ -397,4 +411,24 @@ const formatPercent = (value) => {
 const close = () => {
   emit('close')
 }
+
+let releaseEsc = null
+watch(
+  () => props.show,
+  (visible) => {
+    if (visible) {
+      if (!releaseEsc) releaseEsc = registerModalEscape(close)
+    } else if (releaseEsc) {
+      releaseEsc()
+      releaseEsc = null
+    }
+  },
+  { immediate: true }
+)
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
 </script>

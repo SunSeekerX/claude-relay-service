@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import _fs_ns from 'node:fs'
 import crypto from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 import { redis } from '../src/infra/redis.js'
 import { logger } from '../src/common/logger.js'
 import readline from 'node:readline'
@@ -11,26 +12,111 @@ import { config } from '../config/config.js'
  */
 
 const fs = _fs_ns.promises
+const SCAN_COUNT = 200
 
-// 解析命令行参数
-const args = process.argv.slice(2)
-const command = args[0]
-const params = {}
+// 解析布尔标志（正确处理 --decrypt=false / --decrypt=0 / --decrypt=true）
+const parseBooleanFlag = (value, defaultValue) => {
+  if (value === undefined) {
+    return defaultValue
+  }
+  if (typeof value === 'boolean') {
+    return value
+  }
+  const normalized = String(value).trim().toLowerCase()
+  if (['false', '0', 'no', 'off'].includes(normalized)) {
+    return false
+  }
+  if (['true', '1', 'yes', 'on', ''].includes(normalized)) {
+    return true
+  }
+  throw new Error(`布尔参数值无效: ${value}（仅支持 true/false）`)
+}
 
-args.slice(1).forEach((arg) => {
-  const [key, value] = arg.split('=')
-  params[key.replace('--', '')] = value || true
-})
+export const parseTransferArgs = (argv = process.argv.slice(2)) => {
+  const command = argv[0]
+  const params = {}
 
-// 创建 readline 接口
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-})
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '-h' || arg === '--help') {
+      params.help = true
+      continue
+    }
+    if (!arg.startsWith('--')) {
+      continue
+    }
+    const eqIndex = arg.indexOf('=')
+    if (eqIndex !== -1) {
+      const key = arg.slice(2, eqIndex)
+      const value = arg.slice(eqIndex + 1)
+      params[key] = value
+    } else {
+      const key = arg.slice(2)
+      const next = argv[i + 1]
+      if (next !== undefined && !next.startsWith('-')) {
+        params[key] = next
+        i++
+      } else {
+        params[key] = true
+      }
+    }
+  }
+
+  return {
+    command,
+    params,
+    shouldSanitize: parseBooleanFlag(params.sanitize, false),
+    shouldDecrypt: parseBooleanFlag(params.decrypt, true),
+    forceOverwrite: parseBooleanFlag(params.force, false),
+    skipConflicts: parseBooleanFlag(params['skip-conflicts'], false),
+  }
+}
+
+// 延迟创建 readline 接口，避免 --help 或非交互场景挂住事件循环
+let rl = null
+const getReadline = () => {
+  if (!rl) {
+    rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    })
+  }
+  return rl
+}
+
+const closeReadline = () => {
+  if (rl) {
+    rl.close()
+    rl = null
+  }
+}
+
+const scanKeys = async (pattern) => {
+  let cursor = '0'
+  const keys = []
+  do {
+    const [nextCursor, batch] = await redis.client.scan(cursor, 'MATCH', pattern, 'COUNT', SCAN_COUNT)
+    cursor = nextCursor
+    if (Array.isArray(batch) && batch.length > 0) {
+      keys.push(...batch)
+    }
+  } while (cursor !== '0')
+  return keys
+}
+
+const formatFileSize = (bytes) => {
+  if (bytes < 1024) {
+    return `${bytes} B`
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(2)} KB`
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
 
 async function askConfirmation(question) {
   return new Promise((resolve) => {
-    rl.question(`${question} (yes/no): `, (answer) => {
+    getReadline().question(`${question} (yes/no): `, (answer) => {
       resolve(answer.toLowerCase() === 'yes' || answer.toLowerCase() === 'y')
     })
   })
@@ -56,7 +142,7 @@ function decryptClaudeData(encryptedData) {
     }
     return encryptedData
   } catch (error) {
-    logger.warn(` Failed to decrypt data: ${error.message}`)
+    logger.warn(`解密 Claude 字段失败: ${error.message}`)
     return encryptedData
   }
 }
@@ -81,7 +167,7 @@ function decryptGeminiData(encryptedData) {
     }
     return encryptedData
   } catch (error) {
-    logger.warn(` Failed to decrypt data: ${error.message}`)
+    logger.warn(`解密 Gemini 字段失败: ${error.message}`)
     return encryptedData
   }
 }
@@ -181,7 +267,7 @@ async function exportUsageStats(keyId) {
     }
 
     // 导出每日统计（扫描现有 key，避免时区问题）
-    const dailyKeys = await redis.client.keys(`usage:daily:${keyId}:*`)
+    const dailyKeys = await scanKeys(`usage:daily:${keyId}:*`)
     for (const key of dailyKeys) {
       const date = key.split(':').pop()
       const data = await redis.client.hgetall(key)
@@ -191,7 +277,7 @@ async function exportUsageStats(keyId) {
     }
 
     // 导出每日费用（扫描现有 key）
-    const costDailyKeys = await redis.client.keys(`usage:cost:daily:${keyId}:*`)
+    const costDailyKeys = await scanKeys(`usage:cost:daily:${keyId}:*`)
     for (const key of costDailyKeys) {
       const date = key.split(':').pop()
       const value = await redis.client.get(key)
@@ -201,7 +287,7 @@ async function exportUsageStats(keyId) {
     }
 
     // 导出每月统计（扫描现有 key）
-    const monthlyKeys = await redis.client.keys(`usage:monthly:${keyId}:*`)
+    const monthlyKeys = await scanKeys(`usage:monthly:${keyId}:*`)
     for (const key of monthlyKeys) {
       const month = key.split(':').pop()
       const data = await redis.client.hgetall(key)
@@ -211,7 +297,7 @@ async function exportUsageStats(keyId) {
     }
 
     // 导出每月费用（扫描现有 key）
-    const costMonthlyKeys = await redis.client.keys(`usage:cost:monthly:${keyId}:*`)
+    const costMonthlyKeys = await scanKeys(`usage:cost:monthly:${keyId}:*`)
     for (const key of costMonthlyKeys) {
       const month = key.split(':').pop()
       const value = await redis.client.get(key)
@@ -221,7 +307,7 @@ async function exportUsageStats(keyId) {
     }
 
     // 导出 Opus 周费用（扫描现有 key）
-    const opusWeeklyKeys = await redis.client.keys(`usage:opus:weekly:${keyId}:*`)
+    const opusWeeklyKeys = await scanKeys(`usage:opus:weekly:${keyId}:*`)
     for (const key of opusWeeklyKeys) {
       const week = key.split(':').pop()
       const value = await redis.client.get(key)
@@ -232,7 +318,7 @@ async function exportUsageStats(keyId) {
 
     // 导出小时统计（扫描现有 key）
     // key 格式: usage:hourly:{keyId}:{YYYY-MM-DD}:{HH}
-    const hourlyKeys = await redis.client.keys(`usage:hourly:${keyId}:*`)
+    const hourlyKeys = await scanKeys(`usage:hourly:${keyId}:*`)
     for (const key of hourlyKeys) {
       const parts = key.split(':')
       const hourKey = `${parts[parts.length - 2]}:${parts[parts.length - 1]}` // YYYY-MM-DD:HH
@@ -244,7 +330,7 @@ async function exportUsageStats(keyId) {
 
     // 导出小时费用（扫描现有 key）
     // key 格式: usage:cost:hourly:{keyId}:{YYYY-MM-DD}:{HH}
-    const costHourlyKeys = await redis.client.keys(`usage:cost:hourly:${keyId}:*`)
+    const costHourlyKeys = await scanKeys(`usage:cost:hourly:${keyId}:*`)
     for (const key of costHourlyKeys) {
       const parts = key.split(':')
       const hourKey = `${parts[parts.length - 2]}:${parts[parts.length - 1]}` // YYYY-MM-DD:HH
@@ -255,7 +341,7 @@ async function exportUsageStats(keyId) {
     }
 
     // 导出模型统计（每日）
-    const modelDailyKeys = await redis.client.keys(`usage:${keyId}:model:daily:*`)
+    const modelDailyKeys = await scanKeys(`usage:${keyId}:model:daily:*`)
     for (const key of modelDailyKeys) {
       const match = key.match(/usage:.+:model:daily:(.+):(\d{4}-\d{2}-\d{2})$/)
       if (match) {
@@ -272,7 +358,7 @@ async function exportUsageStats(keyId) {
     }
 
     // 导出模型统计（每月）
-    const modelMonthlyKeys = await redis.client.keys(`usage:${keyId}:model:monthly:*`)
+    const modelMonthlyKeys = await scanKeys(`usage:${keyId}:model:monthly:*`)
     for (const key of modelMonthlyKeys) {
       const match = key.match(/usage:.+:model:monthly:(.+):(\d{4}-\d{2})$/)
       if (match) {
@@ -290,7 +376,7 @@ async function exportUsageStats(keyId) {
 
     return stats
   } catch (error) {
-    logger.warn(` Failed to export usage stats for ${keyId}: ${error.message}`)
+    logger.warn(`导出 API Key ${keyId} 使用统计失败: ${error.message}`)
     return null
   }
 }
@@ -411,9 +497,9 @@ async function importUsageStats(keyId, stats) {
     }
 
     await pipeline.exec()
-    logger.info(`  Imported ${importCount} usage stat entries for API Key ${keyId}`)
+    logger.info(`已为 API Key ${keyId} 导入 ${importCount} 条使用统计`)
   } catch (error) {
-    logger.warn(` Failed to import usage stats for ${keyId}: ${error.message}`)
+    logger.warn(`导入 API Key ${keyId} 使用统计失败: ${error.message}`)
   }
 }
 
@@ -475,21 +561,26 @@ function sanitizeData(data, type) {
 }
 
 // 导出数据
-async function exportData() {
+async function exportData(cliOptions) {
+  const startedAt = Date.now()
   try {
+    const { params, shouldSanitize, shouldDecrypt } = cliOptions
     const outputFile = params.output || `backup-${new Date().toISOString().split('T')[0]}.json`
-    const types = params.types ? params.types.split(',') : ['all']
-    const shouldSanitize = params.sanitize === true
-    const shouldDecrypt = params.decrypt !== false // 默认解密
+    const types = params.types
+      ? params.types
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : ['all']
 
-    logger.info('Starting data export...')
-    logger.info(`Output file: ${outputFile}`)
-    logger.info(`Data types: ${types.join(', ')}`)
-    logger.info(`Sanitize sensitive data: ${shouldSanitize ? 'YES' : 'NO'}`)
-    logger.info(`Decrypt data: ${shouldDecrypt ? 'YES' : 'NO'}`)
+    logger.info('开始导出增强版数据...')
+    logger.info(`输出文件: ${outputFile}`)
+    logger.info(`数据类型: ${types.join(', ')}`)
+    logger.info(`敏感数据脱敏: ${shouldSanitize ? '是' : '否'}`)
+    logger.info(`解密导出: ${shouldDecrypt ? '是（跨环境迁移）' : '否（保持原密文）'}`)
 
     await redis.connect()
-    logger.success('Connected to Redis')
+    logger.success('已连接 Redis')
 
     const exportDataObj = {
       metadata: {
@@ -504,17 +595,21 @@ async function exportData() {
 
     // 导出 API Keys
     if (types.includes('all') || types.includes('apikeys')) {
-      logger.info('Exporting API Keys...')
-      const keys = await redis.client.keys('apikey:*')
+      logger.info('正在导出 API Keys...')
+      const keys = await scanKeys('apikey:*')
       const apiKeys = []
 
       for (const key of keys) {
-        if (key === 'apikey:hash_map') {
+        if (key === 'apikey:hash_map' || key.split(':').length !== 2) {
+          continue
+        }
+        const keyType = await redis.client.type(key)
+        if (keyType !== 'hash') {
           continue
         }
 
         const data = await redis.client.hgetall(key)
-        if (data && Object.keys(data).length > 0) {
+        if (data && Object.keys(data).length > 0 && data.id) {
           // 获取该 API Key 的 ID
           const keyId = data.id
 
@@ -528,17 +623,20 @@ async function exportData() {
       }
 
       exportDataObj.data.apiKeys = apiKeys
-      logger.success(`Exported ${apiKeys.length} API Keys`)
+      logger.success(`已导出 ${apiKeys.length} 个 API Keys`)
     }
 
     // 导出 Claude 账户
     if (types.includes('all') || types.includes('accounts')) {
-      logger.info('Exporting Claude accounts...')
-      const keys = await redis.client.keys('claude:account:*')
-      logger.info(`Found ${keys.length} Claude account keys in Redis`)
+      logger.info('正在导出 Claude 账户...')
+      const keys = await scanKeys('claude:account:*')
+      logger.info(`扫描到 ${keys.length} 个 Claude 账户键`)
       const accounts = []
 
       for (const key of keys) {
+        if ((await redis.client.type(key)) !== 'hash') {
+          continue
+        }
         const data = await redis.client.hgetall(key)
 
         if (data && Object.keys(data).length > 0) {
@@ -571,15 +669,18 @@ async function exportData() {
       }
 
       exportDataObj.data.claudeAccounts = accounts
-      logger.success(`Exported ${accounts.length} Claude accounts`)
+      logger.success(`已导出 ${accounts.length} 个 Claude 账户`)
 
       // 导出 Gemini 账户
-      logger.info('Exporting Gemini accounts...')
-      const geminiKeys = await redis.client.keys('gemini_account:*')
-      logger.info(`Found ${geminiKeys.length} Gemini account keys in Redis`)
+      logger.info('正在导出 Gemini 账户...')
+      const geminiKeys = await scanKeys('gemini_account:*')
+      logger.info(`扫描到 ${geminiKeys.length} 个 Gemini 账户键`)
       const geminiAccounts = []
 
       for (const key of geminiKeys) {
+        if ((await redis.client.type(key)) !== 'hash') {
+          continue
+        }
         const data = await redis.client.hgetall(key)
 
         if (data && Object.keys(data).length > 0) {
@@ -606,17 +707,17 @@ async function exportData() {
       }
 
       exportDataObj.data.geminiAccounts = geminiAccounts
-      logger.success(`Exported ${geminiAccounts.length} Gemini accounts`)
+      logger.success(`已导出 ${geminiAccounts.length} 个 Gemini 账户`)
     }
 
     // 导出管理员
     if (types.includes('all') || types.includes('admins')) {
-      logger.info('Exporting admins...')
-      const keys = await redis.client.keys('admin:*')
+      logger.info('正在导出管理员账户...')
+      const keys = await scanKeys('admin:*')
       const admins = []
 
       for (const key of keys) {
-        if (key.includes('admin_username:')) {
+        if (key.includes('admin_username:') || (await redis.client.type(key)) !== 'hash') {
           continue
         }
 
@@ -627,12 +728,12 @@ async function exportData() {
       }
 
       exportDataObj.data.admins = admins
-      logger.success(`Exported ${admins.length} admins`)
+      logger.success(`已导出 ${admins.length} 个管理员账户`)
     }
 
     // 导出全局模型统计（如果需要）
     if (types.includes('all') || types.includes('stats')) {
-      logger.info('Exporting global model statistics...')
+      logger.info('正在导出全局模型统计...')
       const globalStats = {
         daily: {},
         monthly: {},
@@ -648,18 +749,17 @@ async function exportData() {
       const monthlyMonths = await redis.client.smembers('usage:model:monthly:months')
       if (monthlyMonths && monthlyMonths.length > 0) {
         globalStats.monthlyMonths = monthlyMonths
-        logger.info(`Found ${monthlyMonths.length} months in index`)
+        logger.info(`月份索引: ${monthlyMonths.length} 个月`)
       }
 
       // 导出全局统计
       const globalTotal = await redis.client.hgetall('usage:global:total')
       if (globalTotal && Object.keys(globalTotal).length > 0) {
         globalStats.globalTotal = globalTotal
-        logger.info('Found global total stats')
       }
 
       // 导出全局每日统计
-      const globalDailyKeys = await redis.client.keys('usage:global:daily:*')
+      const globalDailyKeys = await scanKeys('usage:global:daily:*')
       for (const key of globalDailyKeys) {
         const date = key.replace('usage:global:daily:', '')
         const data = await redis.client.hgetall(key)
@@ -667,10 +767,10 @@ async function exportData() {
           globalStats.globalDaily[date] = data
         }
       }
-      logger.info(`Found ${Object.keys(globalStats.globalDaily).length} global daily stats`)
+      logger.info(`全局每日统计: ${Object.keys(globalStats.globalDaily).length} 天`)
 
       // 导出全局每月统计
-      const globalMonthlyKeys = await redis.client.keys('usage:global:monthly:*')
+      const globalMonthlyKeys = await scanKeys('usage:global:monthly:*')
       for (const key of globalMonthlyKeys) {
         const month = key.replace('usage:global:monthly:', '')
         const data = await redis.client.hgetall(key)
@@ -678,11 +778,10 @@ async function exportData() {
           globalStats.globalMonthly[month] = data
         }
       }
-      logger.info(`Found ${Object.keys(globalStats.globalMonthly).length} global monthly stats`)
+      logger.info(`全局每月统计: ${Object.keys(globalStats.globalMonthly).length} 月`)
 
       // 导出全局每日模型统计
-      const modelDailyPattern = 'usage:model:daily:*'
-      const modelDailyKeys = await redis.client.keys(modelDailyPattern)
+      const modelDailyKeys = await scanKeys('usage:model:daily:*')
       for (const key of modelDailyKeys) {
         const match = key.match(/usage:model:daily:(.+):(\d{4}-\d{2}-\d{2})$/)
         if (match) {
@@ -699,8 +798,7 @@ async function exportData() {
       }
 
       // 导出全局每月模型统计
-      const modelMonthlyPattern = 'usage:model:monthly:*'
-      const modelMonthlyKeys = await redis.client.keys(modelMonthlyPattern)
+      const modelMonthlyKeys = await scanKeys('usage:model:monthly:*')
       for (const key of modelMonthlyKeys) {
         const match = key.match(/usage:model:monthly:(.+):(\d{4}-\d{2})$/)
         if (match) {
@@ -717,8 +815,7 @@ async function exportData() {
       }
 
       // 导出全局每小时模型统计
-      const globalHourlyPattern = 'usage:model:hourly:*'
-      const globalHourlyKeys = await redis.client.keys(globalHourlyPattern)
+      const globalHourlyKeys = await scanKeys('usage:model:hourly:*')
       for (const key of globalHourlyKeys) {
         const match = key.match(/usage:model:hourly:(.+):(\d{4}-\d{2}-\d{2}:\d{2})$/)
         if (match) {
@@ -735,117 +832,96 @@ async function exportData() {
       }
 
       exportDataObj.data.globalModelStats = globalStats
-      logger.success('Exported global model statistics')
+      logger.success('全局模型统计导出完成')
     }
 
     // 写入文件
     await fs.writeFile(outputFile, JSON.stringify(exportDataObj, null, 2))
 
     // 显示导出摘要
+    const fileSize = (await fs.stat(outputFile)).size
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2)
     console.log(`\n${'='.repeat(60)}`)
-    console.log('Export Complete!')
+    console.log('数据导出完成')
     console.log('='.repeat(60))
-    console.log(`Output file: ${outputFile}`)
-    console.log(`File size: ${(await fs.stat(outputFile)).size} bytes`)
+    console.log(`输出文件: ${outputFile} (${formatFileSize(fileSize)})`)
+    console.log(`耗时: ${elapsedSec} 秒`)
 
     if (exportDataObj.data.apiKeys) {
       console.log(`API Keys: ${exportDataObj.data.apiKeys.length}`)
     }
     if (exportDataObj.data.claudeAccounts) {
-      console.log(`Claude Accounts: ${exportDataObj.data.claudeAccounts.length}`)
+      console.log(`Claude 账户: ${exportDataObj.data.claudeAccounts.length}`)
     }
     if (exportDataObj.data.geminiAccounts) {
-      console.log(`Gemini Accounts: ${exportDataObj.data.geminiAccounts.length}`)
+      console.log(`Gemini 账户: ${exportDataObj.data.geminiAccounts.length}`)
     }
     if (exportDataObj.data.admins) {
-      console.log(`Admins: ${exportDataObj.data.admins.length}`)
+      console.log(`管理员账户: ${exportDataObj.data.admins.length}`)
     }
     console.log('='.repeat(60))
 
     if (shouldSanitize) {
-      logger.warn(' Sensitive data has been sanitized in this export.')
-    }
-    if (shouldDecrypt) {
-      logger.info('Encrypted data has been decrypted for portability.')
+      logger.warn('本次导出已脱敏敏感字段，仅适合查看，不能用于完整恢复')
+    } else if (shouldDecrypt) {
+      logger.info('本次导出已解密凭据以便跨环境迁移，请妥善保管导出文件')
+    } else {
+      logger.info('本次导出保留了原始加密密文，导入目标环境需配置相同 ENCRYPTION_KEY')
     }
   } catch (error) {
-    logger.error('Export failed:', error)
-    process.exit(1)
+    logger.error('导出失败:', error)
+    process.exitCode = 1
   } finally {
     await redis.disconnect()
-    rl.close()
+    closeReadline()
   }
 }
 
 // 显示帮助信息
 function showHelp() {
   console.log(`
-Enhanced Data Transfer Tool for Claude Relay Service
+增强版数据导出/导入工具（支持跨环境加解密与使用统计迁移）
 
-This tool handles encrypted data export/import between environments.
+用法:
+  node scripts/data-transfer-enhanced.js <export|import> [选项]
 
-Usage:
-  node scripts/data-transfer-enhanced.js <command> [options]
+命令:
+  export               从 Redis 导出数据到 JSON 文件
+  import               从 JSON 文件导入数据到 Redis
 
-Commands:
-  export    Export data from Redis to a JSON file
-  import    Import data from a JSON file to Redis
+导出选项:
+  --output=FILE        输出文件路径（默认: backup-YYYY-MM-DD.json）
+  --types=TYPE,...     数据类型: apikeys,accounts,admins,stats,all（默认: all）
+  --sanitize           导出时脱敏敏感凭据
+  --decrypt=false      保留加密密文（默认: true，解密导出便于跨环境迁移）
 
-Export Options:
-  --output=FILE        Output filename (default: backup-YYYY-MM-DD.json)
-  --types=TYPE,...     Data types: apikeys,accounts,admins,stats,all (default: all)
-                       stats: Include usage statistics with API keys
-  --sanitize           Remove sensitive data from export
-  --decrypt=false      Keep data encrypted (default: true - decrypt for portability)
+导入选项:
+  --input=FILE         输入文件路径（必填）
+  --force              遇到冲突直接覆盖，不逐条询问
+  --skip-conflicts     遇到冲突自动跳过，不逐条询问
 
-Import Options:
-  --input=FILE         Input filename (required)
-  --force              Overwrite existing data without asking
-  --skip-conflicts     Skip conflicting data without asking
-
-Important Notes:
-  - The tool automatically handles encryption/decryption during import
-  - If importing decrypted data, it will be re-encrypted automatically
-  - If importing encrypted data, it will be stored as-is
-  - Sanitized exports cannot be properly imported (missing sensitive data)
-  - Automatic handling of plaintext API Keys
-    * Uses your configured API_KEY_PREFIX from config (sk-, cr_, etc.)
-    * Automatically detects plaintext vs hashed API Keys by format
-    * Plaintext API Keys are automatically hashed during import
-    * Hash mappings are created correctly for plaintext keys
-    * Supports custom prefixes and legacy format detection
-    * No manual conversion needed - just import your backup file
-
-Examples:
-  # Export all data with decryption (for migration)
-  node scripts/data-transfer-enhanced.js export
-
-  # Export without decrypting (for backup)
-  node scripts/data-transfer-enhanced.js export --decrypt=false
-
-  # Import data (auto-handles encryption and plaintext API keys)
-  node scripts/data-transfer-enhanced.js import --input=backup.json
-
-  # Import with force overwrite
-  node scripts/data-transfer-enhanced.js import --input=backup.json --force
+示例:
+  pnpm run data:export:enhanced -- --output=migration.json
+  pnpm run data:export:encrypted -- --output=backup-encrypted.json
+  pnpm run data:import:enhanced -- --input=migration.json --skip-conflicts
 `)
 }
 
 // 导入数据
-async function importData() {
+async function importData(cliOptions) {
+  const startedAt = Date.now()
   try {
+    const { params, forceOverwrite, skipConflicts } = cliOptions
     const inputFile = params.input
     if (!inputFile) {
-      logger.error('Please specify input file with --input=filename.json')
-      process.exit(1)
+      logger.error('请通过 --input=filename.json 指定待导入文件')
+      process.exitCode = 2
+      return
     }
 
-    const forceOverwrite = params.force === true
-    const skipConflicts = params['skip-conflicts'] === true
-
-    logger.info('Starting data import...')
-    logger.info(`Input file: ${inputFile}`)
-    logger.info(`Mode: ${forceOverwrite ? 'FORCE OVERWRITE' : skipConflicts ? 'SKIP CONFLICTS' : 'ASK ON CONFLICT'}`)
+    logger.info('开始导入增强版数据...')
+    logger.info(`输入文件: ${inputFile}`)
+    logger.info(`冲突策略: ${forceOverwrite ? '强制覆盖' : skipConflicts ? '跳过冲突' : '逐条询问'}`)
 
     // 读取文件
     const fileContent = await fs.readFile(inputFile, 'utf8')
@@ -853,51 +929,52 @@ async function importData() {
 
     // 验证文件格式
     if (!importDataObj.metadata || !importDataObj.data) {
-      logger.error('Invalid backup file format')
-      process.exit(1)
+      logger.error('备份文件格式无效（缺少 metadata 或 data 字段）')
+      process.exitCode = 1
+      return
     }
 
-    logger.info(`Backup date: ${importDataObj.metadata.exportDate}`)
-    logger.info(`Sanitized: ${importDataObj.metadata.sanitized ? 'YES' : 'NO'}`)
-    logger.info(`Decrypted: ${importDataObj.metadata.decrypted ? 'YES' : 'NO'}`)
+    logger.info(`备份时间: ${importDataObj.metadata.exportDate}`)
+    logger.info(`已脱敏: ${importDataObj.metadata.sanitized ? '是' : '否'}`)
+    logger.info(`已解密: ${importDataObj.metadata.decrypted ? '是' : '否'}`)
 
     if (importDataObj.metadata.sanitized) {
-      logger.warn(' This backup contains sanitized data. Sensitive fields will be missing!')
-      const proceed = await askConfirmation('Continue with sanitized data?')
+      logger.warn('该备份文件已脱敏，敏感字段缺失，导入后无法正常鉴权')
+      const proceed = await askConfirmation('确认继续导入脱敏备份吗？')
       if (!proceed) {
-        logger.info('Import cancelled')
+        logger.info('已取消导入')
         return
       }
     }
 
     // 显示导入摘要
     console.log(`\n${'='.repeat(60)}`)
-    console.log('Import Summary:')
+    console.log('待导入数据摘要')
     console.log('='.repeat(60))
     if (importDataObj.data.apiKeys) {
-      console.log(`API Keys to import: ${importDataObj.data.apiKeys.length}`)
+      console.log(`API Keys: ${importDataObj.data.apiKeys.length}`)
     }
     if (importDataObj.data.claudeAccounts) {
-      console.log(`Claude Accounts to import: ${importDataObj.data.claudeAccounts.length}`)
+      console.log(`Claude 账户: ${importDataObj.data.claudeAccounts.length}`)
     }
     if (importDataObj.data.geminiAccounts) {
-      console.log(`Gemini Accounts to import: ${importDataObj.data.geminiAccounts.length}`)
+      console.log(`Gemini 账户: ${importDataObj.data.geminiAccounts.length}`)
     }
     if (importDataObj.data.admins) {
-      console.log(`Admins to import: ${importDataObj.data.admins.length}`)
+      console.log(`管理员账户: ${importDataObj.data.admins.length}`)
     }
     console.log(`${'='.repeat(60)}\n`)
 
     // 确认导入
-    const confirmed = await askConfirmation(' Proceed with import?')
+    const confirmed = await askConfirmation('确认开始写入 Redis 吗？')
     if (!confirmed) {
-      logger.info('Import cancelled')
+      logger.info('已取消导入')
       return
     }
 
     // 连接 Redis
     await redis.connect()
-    logger.success('Connected to Redis')
+    logger.success('已连接 Redis')
 
     const stats = {
       imported: 0,
@@ -907,18 +984,18 @@ async function importData() {
 
     // 导入 API Keys
     if (importDataObj.data.apiKeys) {
-      logger.info('\nImporting API Keys...')
+      logger.info('\n正在导入 API Keys...')
       for (const apiKey of importDataObj.data.apiKeys) {
         try {
           const exists = await redis.client.exists(`apikey:${apiKey.id}`)
 
           if (exists && !forceOverwrite) {
             if (skipConflicts) {
-              logger.warn(` Skipped existing API Key: ${apiKey.name} (${apiKey.id})`)
+              logger.warn(`跳过已存在的 API Key: ${apiKey.name} (${apiKey.id})`)
               stats.skipped++
               continue
             } else {
-              const overwrite = await askConfirmation(`API Key "${apiKey.name}" (${apiKey.id}) exists. Overwrite?`)
+              const overwrite = await askConfirmation(`API Key "${apiKey.name}" (${apiKey.id}) 已存在，是否覆盖？`)
               if (!overwrite) {
                 stats.skipped++
                 continue
@@ -941,11 +1018,10 @@ async function importData() {
             // 如果是明文API Key，保存明文并计算哈希
             plainTextApiKey = apiKeyData.apiKey
             hashedApiKey = hashApiKey(plainTextApiKey)
-            logger.info(`Detected plaintext API Key for: ${apiKey.name} (${apiKey.id})`)
+            logger.info(`检测到明文 API Key，已自动计算哈希: ${apiKey.name} (${apiKey.id})`)
           } else if (apiKeyData.apiKey) {
             // 如果已经是哈希值，直接使用
             hashedApiKey = apiKeyData.apiKey
-            logger.info(`Using existing hashed API Key for: ${apiKey.name} (${apiKey.id})`)
           }
 
           // API Key字段始终存储哈希值
@@ -963,7 +1039,6 @@ async function importData() {
           // 更新哈希映射：hash_map的key必须是哈希值
           if (!importDataObj.metadata.sanitized && hashedApiKey) {
             await redis.client.hset('apikey:hash_map', hashedApiKey, apiKey.id)
-            logger.info(`Updated hash mapping: ${hashedApiKey.substring(0, 8)}... -> ${apiKey.id}`)
           }
 
           // 导入使用统计数据
@@ -971,10 +1046,10 @@ async function importData() {
             await importUsageStats(apiKey.id, usageStats)
           }
 
-          logger.success(`Imported API Key: ${apiKey.name} (${apiKey.id})`)
+          logger.success(`已导入 API Key: ${apiKey.name} (${apiKey.id})`)
           stats.imported++
         } catch (error) {
-          logger.error(`Failed to import API Key ${apiKey.id}:`, error.message)
+          logger.error(`导入 API Key ${apiKey.id} 失败:`, error.message)
           stats.errors++
         }
       }
@@ -982,19 +1057,19 @@ async function importData() {
 
     // 导入 Claude 账户
     if (importDataObj.data.claudeAccounts) {
-      logger.info('\nImporting Claude accounts...')
+      logger.info('\n正在导入 Claude 账户...')
       for (const account of importDataObj.data.claudeAccounts) {
         try {
           const exists = await redis.client.exists(`claude:account:${account.id}`)
 
           if (exists && !forceOverwrite) {
             if (skipConflicts) {
-              logger.warn(` Skipped existing Claude account: ${account.name} (${account.id})`)
+              logger.warn(`跳过已存在的 Claude 账户: ${account.name} (${account.id})`)
               stats.skipped++
               continue
             } else {
               const overwrite = await askConfirmation(
-                `Claude account "${account.name}" (${account.id}) exists. Overwrite?`,
+                `Claude 账户 "${account.name}" (${account.id}) 已存在，是否覆盖？`,
               )
               if (!overwrite) {
                 stats.skipped++
@@ -1008,8 +1083,6 @@ async function importData() {
 
           // 如果数据已解密且不是脱敏数据，需要重新加密
           if (importDataObj.metadata.decrypted && !importDataObj.metadata.sanitized) {
-            logger.info(`Re-encrypting sensitive data for Claude account: ${account.name}`)
-
             if (accountData.email) {
               accountData.email = encryptClaudeData(accountData.email)
             }
@@ -1032,22 +1105,20 @@ async function importData() {
             }
           }
 
-          // 使用 hset 存储到哈希表
-          const pipeline = redis.client.pipeline()
-          for (const [field, value] of Object.entries(accountData)) {
-            if (field === 'claudeAiOauth' && typeof value === 'object') {
-              // 确保对象被序列化
-              pipeline.hset(`claude:account:${account.id}`, field, JSON.stringify(value))
-            } else {
-              pipeline.hset(`claude:account:${account.id}`, field, value)
-            }
+          if (typeof accountData.claudeAiOauth === 'object') {
+            accountData.claudeAiOauth = JSON.stringify(accountData.claudeAiOauth)
           }
-          await pipeline.exec()
+          const modelSettings = Object.fromEntries(
+            ['modelCatalog', 'supportedModels', 'modelIdentityVersion']
+              .filter((field) => Object.hasOwn(accountData, field))
+              .map((field) => [field, accountData[field]]),
+          )
+          await redis.setClaudeAccount(account.id, accountData, modelSettings)
 
-          logger.success(`Imported Claude account: ${account.name} (${account.id})`)
+          logger.success(`已导入 Claude 账户: ${account.name} (${account.id})`)
           stats.imported++
         } catch (error) {
-          logger.error(`Failed to import Claude account ${account.id}:`, error.message)
+          logger.error(`导入 Claude 账户 ${account.id} 失败:`, error.message)
           stats.errors++
         }
       }
@@ -1055,19 +1126,19 @@ async function importData() {
 
     // 导入 Gemini 账户
     if (importDataObj.data.geminiAccounts) {
-      logger.info('\nImporting Gemini accounts...')
+      logger.info('\n正在导入 Gemini 账户...')
       for (const account of importDataObj.data.geminiAccounts) {
         try {
           const exists = await redis.client.exists(`gemini_account:${account.id}`)
 
           if (exists && !forceOverwrite) {
             if (skipConflicts) {
-              logger.warn(` Skipped existing Gemini account: ${account.name} (${account.id})`)
+              logger.warn(`跳过已存在的 Gemini 账户: ${account.name} (${account.id})`)
               stats.skipped++
               continue
             } else {
               const overwrite = await askConfirmation(
-                `Gemini account "${account.name}" (${account.id}) exists. Overwrite?`,
+                `Gemini 账户 "${account.name}" (${account.id}) 已存在，是否覆盖？`,
               )
               if (!overwrite) {
                 stats.skipped++
@@ -1081,8 +1152,6 @@ async function importData() {
 
           // 如果数据已解密且不是脱敏数据，需要重新加密
           if (importDataObj.metadata.decrypted && !importDataObj.metadata.sanitized) {
-            logger.info(`Re-encrypting sensitive data for Gemini account: ${account.name}`)
-
             if (accountData.geminiOauth) {
               const oauthStr =
                 typeof accountData.geminiOauth === 'object'
@@ -1105,10 +1174,10 @@ async function importData() {
           }
           await pipeline.exec()
 
-          logger.success(`Imported Gemini account: ${account.name} (${account.id})`)
+          logger.success(`已导入 Gemini 账户: ${account.name} (${account.id})`)
           stats.imported++
         } catch (error) {
-          logger.error(`Failed to import Gemini account ${account.id}:`, error.message)
+          logger.error(`导入 Gemini 账户 ${account.id} 失败:`, error.message)
           stats.errors++
         }
       }
@@ -1116,18 +1185,18 @@ async function importData() {
 
     // 导入管理员账户
     if (importDataObj.data.admins) {
-      logger.info('\nImporting admins...')
+      logger.info('\n正在导入管理员账户...')
       for (const admin of importDataObj.data.admins) {
         try {
           const exists = await redis.client.exists(`admin:${admin.id}`)
 
           if (exists && !forceOverwrite) {
             if (skipConflicts) {
-              logger.warn(` Skipped existing admin: ${admin.username} (${admin.id})`)
+              logger.warn(`跳过已存在的管理员: ${admin.username} (${admin.id})`)
               stats.skipped++
               continue
             } else {
-              const overwrite = await askConfirmation(`Admin "${admin.username}" (${admin.id}) exists. Overwrite?`)
+              const overwrite = await askConfirmation(`管理员 "${admin.username}" (${admin.id}) 已存在，是否覆盖？`)
               if (!overwrite) {
                 stats.skipped++
                 continue
@@ -1143,12 +1212,14 @@ async function importData() {
           await pipeline.exec()
 
           // 更新用户名映射
-          await redis.client.set(`admin_username:${admin.username}`, admin.id)
+          if (admin.username) {
+            await redis.client.set(`admin_username:${admin.username}`, admin.id)
+          }
 
-          logger.success(`Imported admin: ${admin.username} (${admin.id})`)
+          logger.success(`已导入管理员: ${admin.username} (${admin.id})`)
           stats.imported++
         } catch (error) {
-          logger.error(`Failed to import admin ${admin.id}:`, error.message)
+          logger.error(`导入管理员 ${admin.id} 失败:`, error.message)
           stats.errors++
         }
       }
@@ -1156,7 +1227,7 @@ async function importData() {
 
     // 导入全局模型统计
     if (importDataObj.data.globalModelStats) {
-      logger.info('\nImporting global model statistics...')
+      logger.info('\n正在导入全局模型统计...')
       try {
         const globalStats = importDataObj.data.globalModelStats
         const pipeline = redis.client.pipeline()
@@ -1167,7 +1238,6 @@ async function importData() {
           for (const month of globalStats.monthlyMonths) {
             pipeline.sadd('usage:model:monthly:months', month)
           }
-          logger.info(`Importing ${globalStats.monthlyMonths.length} months to index`)
         }
 
         // 导入全局统计
@@ -1175,7 +1245,6 @@ async function importData() {
           for (const [field, value] of Object.entries(globalStats.globalTotal)) {
             pipeline.hset('usage:global:total', field, value)
           }
-          logger.info('Importing global total stats')
         }
 
         // 导入全局每日统计
@@ -1185,7 +1254,6 @@ async function importData() {
               pipeline.hset(`usage:global:daily:${date}`, field, value)
             }
           }
-          logger.info(`Importing ${Object.keys(globalStats.globalDaily).length} global daily stats`)
         }
 
         // 导入全局每月统计
@@ -1195,7 +1263,6 @@ async function importData() {
               pipeline.hset(`usage:global:monthly:${month}`, field, value)
             }
           }
-          logger.info(`Importing ${Object.keys(globalStats.globalMonthly).length} global monthly stats`)
         }
 
         // 导入每日统计
@@ -1237,56 +1304,65 @@ async function importData() {
         }
 
         await pipeline.exec()
-        logger.success(`Imported ${globalStatCount} global model stat entries`)
+        logger.success(`已导入 ${globalStatCount} 条全局模型统计`)
         stats.imported += globalStatCount
       } catch (error) {
-        logger.error('Failed to import global model stats:', error.message)
+        logger.error('导入全局模型统计失败:', error.message)
         stats.errors++
       }
     }
 
     // 显示导入结果
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2)
     console.log(`\n${'='.repeat(60)}`)
-    console.log('Import Complete!')
+    console.log('数据导入完成')
     console.log('='.repeat(60))
-    console.log(`Successfully imported: ${stats.imported}`)
-    console.log(`Skipped: ${stats.skipped}`)
-    console.log(`Errors: ${stats.errors}`)
+    console.log(`成功导入: ${stats.imported}`)
+    console.log(`跳过冲突: ${stats.skipped}`)
+    console.log(`失败数量: ${stats.errors}`)
+    console.log(`耗时: ${elapsedSec} 秒`)
     console.log('='.repeat(60))
+    if (stats.errors > 0) {
+      process.exitCode = 1
+    }
   } catch (error) {
-    logger.error('Import failed:', error)
-    process.exit(1)
+    logger.error('导入失败:', error)
+    process.exitCode = 1
   } finally {
     await redis.disconnect()
-    rl.close()
+    closeReadline()
   }
 }
 
 // 主函数
 async function main() {
-  if (!command || command === '--help' || command === 'help') {
+  const cliOptions = parseTransferArgs(process.argv.slice(2))
+  const { command, params } = cliOptions
+
+  if (!command || command === '--help' || command === '-h' || command === 'help' || params.help) {
     showHelp()
-    process.exit(0)
+    return
   }
 
   switch (command) {
     case 'export':
-      await exportData()
+      await exportData(cliOptions)
       break
 
     case 'import':
-      await importData()
+      await importData(cliOptions)
       break
 
     default:
-      logger.error(`Unknown command: ${command}`)
+      logger.error(`未知命令: ${command}`)
       showHelp()
-      process.exit(1)
+      process.exitCode = 2
   }
 }
 
-// 运行
-main().catch((error) => {
-  logger.error('Unexpected error:', error)
-  process.exit(1)
-})
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    logger.error('执行异常:', error)
+    process.exitCode = 1
+  })
+}

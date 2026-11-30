@@ -36,70 +36,38 @@
         </div>
 
         <div
-          v-if="!captureEnabled && !loading && records.length === 0 && !hasActiveFilters"
-          class="rounded-2xl border border-dashed border-gray-300 bg-gray-50/80 p-3 shadow-sm dark:border-gray-700 dark:bg-gray-800/50 sm:p-4"
+          v-if="!captureEnabled"
+          class="rounded-2xl border border-dashed border-amber-300 bg-amber-50/80 p-3 shadow-sm dark:border-amber-700/70 dark:bg-amber-950/30 sm:p-4"
         >
-          <div class="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+          <div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div>
-              <h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">
-                请求明细采集尚未开启
+              <h3 class="text-base font-bold text-amber-900 dark:text-amber-100">
+                请求明细采集已关闭
               </h3>
-              <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
-                到「系统设置 →
-                转发配置」开启“请求明细采集”后，后台会开始记录新的请求摘要。历史请求不会回填。
+              <p class="mt-1 text-sm text-amber-800 dark:text-amber-200">
+                {{
+                  records.length > 0
+                    ? '当前展示仍在保留期内的历史记录，不会继续写入新记录。'
+                    : '到「系统设置 -> 转发配置」开启“请求明细采集”后，后台会开始记录新的请求摘要。历史请求不会回填。'
+                }}
               </p>
             </div>
-            <div class="flex flex-col gap-2 sm:flex-row">
+            <div class="flex shrink-0 flex-wrap gap-2">
               <button
-                class="group relative inline-flex items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:shadow-md dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:border-gray-500"
+                class="btn btn-secondary inline-flex items-center gap-1.5 text-sm"
+                type="button"
                 @click="goToSettings"
               >
-                <span
-                  class="absolute -inset-0.5 rounded-lg bg-gradient-to-r from-blue-500 to-indigo-500 opacity-0 blur transition duration-300 group-hover:opacity-20"
-                ></span>
-                <i class="i-lucide-settings relative text-blue-500" />
-                <span class="relative">前往系统设置</span>
+                <i class="i-lucide-settings text-blue-500" />
+                <span>前往系统设置</span>
               </button>
-              <AppTooltip placement="top">
-                <template #content>
-                  <div class="max-w-xs text-sm leading-relaxed">
-                    清理所有已保存的历史请求/响应快照数据；仅影响历史预览，不影响当前请求/响应快照开关设置
-                  </div>
-                </template>
-                <button
-                  class="group relative inline-flex items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:border-gray-500"
-                  :disabled="requestDetailBodyPreviewPurging"
-                  @click="handleRequestDetailBodyPreviewPurge"
-                >
-                  <span
-                    class="absolute -inset-0.5 rounded-lg bg-gradient-to-r from-red-500 to-orange-500 opacity-0 blur transition duration-300 group-hover:opacity-20"
-                  ></span>
-                  <i
-                    :class="[
-                      'relative text-red-500',
-                      requestDetailBodyPreviewPurging
-                        ? 'i-lucide-loader-circle animate-spin'
-                        : 'i-lucide-trash-2'
-                    ]"
-                  />
-                  <span class="relative">清理历史预览</span>
-                </button>
-              </AppTooltip>
             </div>
           </div>
         </div>
 
-        <template v-else>
-          <div
-            v-if="!captureEnabled"
-            class="rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-sm text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200"
-          >
-            请求明细采集已关闭，当前展示的是仍在保留期内的历史记录；不会继续写入新的请求明细。
-          </div>
-
-          <div
-            class="rounded-xl border border-gray-200 bg-white px-3 py-2 shadow-sm dark:border-gray-700 dark:bg-gray-900"
-          >
+        <div
+          class="rounded-xl border border-gray-200 bg-white px-3 py-2 shadow-sm dark:border-gray-700 dark:bg-gray-900"
+        >
             <div
               class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-600 dark:text-gray-400"
             >
@@ -181,10 +149,20 @@
                       />
                       <input
                         v-model="filters.keyword"
-                        class="toolbar-search-input"
+                        class="toolbar-search-input pr-8"
                         placeholder="搜索 Request ID / API Key / 账户 / 模型 / 接口"
                         type="text"
                       />
+                      <button
+                        v-if="filters.keyword"
+                        aria-label="清空搜索"
+                        class="input-affix-icon input-affix-icon--right cursor-pointer text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                        title="清空搜索"
+                        type="button"
+                        @click="filters.keyword = ''"
+                      >
+                        <i class="i-lucide-x text-sm" />
+                      </button>
                     </div>
                   </div>
 
@@ -327,7 +305,17 @@
               </div>
             </div>
           </div>
-        </template>
+      </div>
+
+      <div class="shrink-0">
+        <AppPagination
+          v-model:current-page="pagination.currentPage"
+          v-model:page-size="pagination.pageSize"
+          :page-sizes="[20, 50, 100, 200]"
+          :total="pagination.totalRecords"
+          @current-change="handlePageChange"
+          @size-change="handleSizeChange"
+        />
       </div>
 
       <div class="table-wrapper flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -347,40 +335,30 @@
           <p class="max-w-xl text-sm">
             {{ emptyHint }}
           </p>
+          <button
+            v-if="hasActiveFilters"
+            class="btn btn-secondary text-sm"
+            type="button"
+            @click="resetFilters"
+          >
+            <i class="i-lucide-undo-2 mr-1" />重置筛选
+          </button>
         </div>
 
         <div v-else class="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <!-- 桌面：表体内滚动，表头 sticky -->
-          <div class="shrink-0 border-t border-gray-200 px-2 pb-2 pt-2 dark:border-gray-700">
-            <AppPagination
-              v-model:current-page="pagination.currentPage"
-              v-model:page-size="pagination.pageSize"
-              :page-sizes="[20, 50, 100, 200]"
-              :total="pagination.totalRecords"
-              @current-change="handlePageChange"
-              @size-change="handleSizeChange"
-            />
-          </div>
+          <!-- 桌面：表体内滚动，表头 sticky，按内容适配宽度并在必要时内部横滚 -->
 <VirtualTable class="table-container hidden min-h-0 flex-1 md:block" fill-height mobile-fill :row-key="record => record.requestId" :rows="records">
 <table
-              class="request-table w-full table-fixed divide-y divide-gray-200 dark:divide-gray-700"
+              class="request-table min-w-full divide-y divide-gray-200 dark:divide-gray-700"
             >
-              <colgroup>
-                <col class="w-[14%]" />
-                <col class="w-[18%]" />
-                <col class="w-[24%]" />
-                <col class="w-[26%]" />
-                <col class="w-[12%]" />
-                <col class="w-[6%]" />
-              </colgroup>
               <thead class="sticky top-0 z-10 bg-gray-50 dark:bg-gray-800">
                 <tr class="text-left text-sm font-medium text-gray-500 dark:text-gray-400">
-                  <th class="px-2 py-2">时间</th>
-                  <th class="px-2 py-2">Key / 账户</th>
-                  <th class="px-2 py-2">模型 / 接口</th>
-                  <th class="px-2 py-2">Token</th>
-                  <th class="px-2 py-2">费用 / 耗时</th>
-                  <th class="px-2 py-2 text-right"></th>
+                  <th class="whitespace-nowrap px-2 py-2">时间</th>
+                  <th class="whitespace-nowrap px-2 py-2">Key / 账户</th>
+                  <th class="whitespace-nowrap px-2 py-2">模型 / 接口</th>
+                  <th class="whitespace-nowrap px-2 py-2">Token</th>
+                  <th class="whitespace-nowrap px-2 py-2">费用 / 耗时</th>
+                  <th class="whitespace-nowrap px-2 py-2 text-right">操作</th>
                 </tr>
               </thead>
               <VirtualTableRows class="divide-y divide-gray-100 bg-white dark:divide-gray-800 dark:bg-gray-900" v-slot="{ row: record }"><tr
@@ -389,7 +367,7 @@
                   class="hover:bg-gray-50 dark:hover:bg-gray-800/70"
                 >
                   <td class="table-cell align-top">
-                    <div class="flex flex-wrap items-center gap-1.5">
+                    <div class="flex items-center gap-1.5 whitespace-nowrap">
                       <span
                         class="inline-flex rounded px-1.5 py-0.5 text-sm font-semibold text-white"
                         :class="statusBadgeClass(record.statusCode)"
@@ -398,31 +376,31 @@
                         {{ formatStatusCode(record.statusCode) }}
                       </span>
                       <div
-                        class="cursor-pointer font-medium text-gray-900 hover:text-blue-600 dark:text-gray-100 dark:hover:text-blue-400"
+                        class="cursor-pointer whitespace-nowrap font-medium text-gray-900 hover:text-blue-600 dark:text-gray-100 dark:hover:text-blue-400"
                         title="点击复制时间"
-                        @click="copyText(formatDate(record.timestamp), '时间')"
+                        @click="copyField(formatDate(record.timestamp), '时间')"
                       >
                         {{ formatDate(record.timestamp) }}
                       </div>
                     </div>
                     <div
-                      class="cursor-pointer truncate text-sm text-gray-400 hover:text-blue-500"
+                      class="cursor-pointer whitespace-nowrap text-sm text-gray-400 hover:text-blue-500"
                       :title="`点击复制 Request ID：${record.requestId || ''}`"
-                      @click="copyText(record.requestId, 'Request ID')"
+                      @click="copyField(record.requestId, 'Request ID')"
                     >
                       {{ shortId(record.requestId) }}
                     </div>
                     <div
                       v-if="record.upstreamRequestId"
-                      class="cursor-pointer truncate text-sm text-gray-400 hover:text-blue-500"
+                      class="cursor-pointer whitespace-nowrap text-sm text-gray-400 hover:text-blue-500"
                       :title="`点击复制上游ID：${record.upstreamRequestId}`"
-                      @click="copyText(record.upstreamRequestId, '上游ID')"
+                      @click="copyField(record.upstreamRequestId, '上游ID')"
                     >
                       上游 {{ shortId(record.upstreamRequestId) }}
                     </div>
                     <div
                       v-if="record.errorMessage"
-                      class="mt-0.5 truncate text-sm text-red-600 dark:text-red-400"
+                      class="mt-0.5 max-w-[260px] whitespace-normal break-words text-sm text-red-600 dark:text-red-400"
                       :title="record.errorMessage"
                     >
                       {{ record.errorMessage }}
@@ -650,6 +628,17 @@
         :show="detailVisible"
         @close="closeDetail"
       />
+
+      <ConfirmModal
+        cancel-text="取消"
+        confirm-text="确认清理"
+        :message="purgeConfirmMessage"
+        :show="showPurgeConfirm"
+        title="清理历史请求/响应快照"
+        type="danger"
+        @cancel="showPurgeConfirm = false"
+        @confirm="confirmRequestDetailBodyPreviewPurge"
+      />
     </div>
   </div>
 </template>
@@ -666,8 +655,15 @@ import {
   purgeRequestDetailBodyPreviewApi
 } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { showToast, formatDate, formatNumber, debounce } from '@/libs/tools'
+import {
+  copyText as clipboardCopyText,
+  showToast,
+  formatDate,
+  formatNumber,
+  debounce
+} from '@/libs/tools'
 import RequestDetailModal from '@/components/admin/request_detail_modal.vue'
+import ConfirmModal from '@/components/common/confirm_modal.vue'
 import AppTooltip from '@/components/common/app_tooltip.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 import AppPagination from '@/components/common/app_pagination.vue'
@@ -678,6 +674,8 @@ let fetchVersion = 0
 const loading = ref(false)
 const exporting = ref(false)
 const requestDetailBodyPreviewPurging = ref(false)
+const showPurgeConfirm = ref(false)
+const purgeConfirmMessage = ref('')
 const detailVisible = ref(false)
 const activeRequestId = ref('')
 const activeSnapshotId = ref(null)
@@ -952,12 +950,20 @@ const handleRequestDetailBodyPreviewPurge = async () => {
       return
     }
 
-    const confirmed = window.confirm(
-      `检测到当前仍有 ${snapshotCount} 条请求明细保存了请求/响应快照。\n清理后将仅移除历史请求/响应快照，保留请求明细摘要字段。\n\n是否继续？`
-    )
-    if (!confirmed) return
+    purgeConfirmMessage.value =
+      `检测到当前仍有 ${snapshotCount} 条请求明细保存了请求/响应快照。\n清理后将仅移除历史请求/响应快照，保留请求明细摘要字段。\n\n确定继续吗？`
+    showPurgeConfirm.value = true
+  } catch (error) {
+    showToast('检查历史请求/响应快照失败', 'error')
+    console.error(error)
+  }
+}
 
-    requestDetailBodyPreviewPurging.value = true
+const confirmRequestDetailBodyPreviewPurge = async () => {
+  showPurgeConfirm.value = false
+  if (requestDetailBodyPreviewPurging.value) return
+  requestDetailBodyPreviewPurging.value = true
+  try {
     const purgeResponse = await purgeRequestDetailBodyPreviewApi()
 
     if (!isOk(purgeResponse)) {
@@ -1106,7 +1112,7 @@ const exportCsv = async () => {
       rows.push(row.map((cell) => escapeCsvCell(cell)).join(','))
     })
 
-    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' })
+    const blob = new Blob(['\uFEFF', rows.join('\n')], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
@@ -1152,13 +1158,9 @@ const copyText = async (value, label = '内容') => {
     showToast(`没有可复制的${label}`, 'info')
     return
   }
-  try {
-    await navigator.clipboard.writeText(text)
-    showToast(`已复制${label}`, 'success')
-  } catch (_error) {
-    showToast('复制失败，请手动复制', 'error')
-  }
+  await clipboardCopyText(text, `已复制${label}`)
 }
+const copyField = copyText
 
 const shortId = (value) => {
   const text = String(value || '').trim()
@@ -1345,7 +1347,7 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   align-content: flex-start;
-  gap: 6px;
+  gap: 4px;
 }
 
 .toolbar-action-button {
@@ -1361,7 +1363,7 @@ onMounted(() => {
 
 .table-cell {
   padding: 8px 8px;
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   color: rgb(31 41 55);
   vertical-align: top;
   text-align: left;
@@ -1386,8 +1388,7 @@ onMounted(() => {
 }
 
 .table-container {
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: auto;
   margin: 0;
   padding: 0;
   max-width: 100%;
@@ -1399,12 +1400,10 @@ onMounted(() => {
 
 .table-container table,
 .request-table {
-  width: 100%;
-  min-width: 0;
+  min-width: 100%;
   /* separate 才能稳定 sticky thead；collapse 下部分浏览器表头滚动会跟着跑 */
   border-collapse: separate;
   border-spacing: 0;
-  table-layout: fixed;
 }
 
 .table-container thead th {
@@ -1415,17 +1414,18 @@ onMounted(() => {
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.06);
 }
 
-:global(.dark) .table-container thead th,
 .dark .table-container thead th {
   background: rgb(31 41 55);
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
-.request-table tbody tr:nth-child(even) {
+.request-table tbody tr:nth-child(even),
+.request-table tbody[data-row-parity='1'] > tr {
   background: rgba(249, 250, 251, 0.65);
 }
 
-.dark .request-table tbody tr:nth-child(even) {
+.dark .request-table tbody tr:nth-child(even),
+.dark .request-table tbody[data-row-parity='1'] > tr {
   background: rgba(31, 41, 55, 0.55);
 }
 

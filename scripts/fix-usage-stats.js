@@ -17,12 +17,43 @@ import { logger } from '../src/common/logger.js'
 // 解析命令行参数
 const args = process.argv.slice(2)
 const isDryRun = args.includes('--dry-run')
+const showHelp = args.includes('--help') || args.includes('-h')
+const SCAN_COUNT = 200
+
+const HELP_TEXT = `修复历史使用统计数据的 allTokens 一致性
+
+用法:
+  pnpm run migrate:fix-usage-stats -- [--dry-run]
+
+选项:
+  --dry-run   仅预览需要修复的统计条目数量，不写入 Redis
+  -h, --help  显示帮助信息
+`
+
+const scanKeys = async (client, pattern) => {
+  let cursor = '0'
+  const keys = []
+  do {
+    const [nextCursor, batch] = await client.scan(cursor, 'MATCH', pattern, 'COUNT', SCAN_COUNT)
+    cursor = nextCursor
+    if (Array.isArray(batch) && batch.length > 0) {
+      keys.push(...batch)
+    }
+  } while (cursor !== '0')
+  return keys
+}
 
 async function fixUsageStats() {
+  if (showHelp) {
+    process.stdout.write(HELP_TEXT)
+    return
+  }
+
+  const startedAt = Date.now()
   try {
     logger.info('开始修复使用统计数据...')
     if (isDryRun) {
-      logger.info('DRY RUN 模式 - 不会实际修改数据')
+      logger.info('运行模式: DRY RUN（预览模式，不会实际修改 Redis 数据）')
     }
 
     // 连接到 Redis
@@ -42,9 +73,17 @@ async function fixUsageStats() {
     }
 
     // 1. 修复 API Key 级别的总统计
-    logger.info('\n修复 API Key 总统计数据...')
-    const apiKeyPattern = 'apikey:*'
-    const apiKeys = await client.keys(apiKeyPattern)
+    logger.info('\n[1/4] 检查 API Key 总统计数据...')
+    const rawApiKeys = await scanKeys(client, 'apikey:*')
+    const apiKeys = []
+    for (const key of rawApiKeys) {
+      if (key === 'apikey:hash_map' || key.split(':').length !== 2) {
+        continue
+      }
+      if ((await client.type(key)) === 'hash') {
+        apiKeys.push(key)
+      }
+    }
     stats.totalKeys = apiKeys.length
 
     for (const apiKeyKey of apiKeys) {
@@ -52,6 +91,9 @@ async function fixUsageStats() {
       const usageKey = `usage:${keyId}`
 
       try {
+        if ((await client.type(usageKey)) !== 'hash') {
+          continue
+        }
         const usageData = await client.hgetall(usageKey)
         if (usageData && Object.keys(usageData).length > 0) {
           const inputTokens = parseInt(usageData.totalInputTokens) || 0
@@ -73,18 +115,20 @@ async function fixUsageStats() {
           }
         }
       } catch (error) {
-        logger.error(`  错误处理 ${keyId}: ${error.message}`)
+        logger.error(`  处理 ${keyId} 失败: ${error.message}`)
         stats.errors++
       }
     }
 
     // 2. 修复每日统计数据
-    logger.info('\n修复每日统计数据...')
-    const dailyPattern = 'usage:daily:*'
-    const dailyKeys = await client.keys(dailyPattern)
+    logger.info('\n[2/4] 检查每日统计数据...')
+    const dailyKeys = await scanKeys(client, 'usage:daily:*')
 
     for (const dailyKey of dailyKeys) {
       try {
+        if ((await client.type(dailyKey)) !== 'hash') {
+          continue
+        }
         const data = await client.hgetall(dailyKey)
         if (data && Object.keys(data).length > 0) {
           const inputTokens = parseInt(data.inputTokens) || 0
@@ -103,18 +147,20 @@ async function fixUsageStats() {
           }
         }
       } catch (error) {
-        logger.error(`  错误处理 ${dailyKey}: ${error.message}`)
+        logger.error(`  处理 ${dailyKey} 失败: ${error.message}`)
         stats.errors++
       }
     }
 
     // 3. 修复每月统计数据
-    logger.info('\n修复每月统计数据...')
-    const monthlyPattern = 'usage:monthly:*'
-    const monthlyKeys = await client.keys(monthlyPattern)
+    logger.info('\n[3/4] 检查每月统计数据...')
+    const monthlyKeys = await scanKeys(client, 'usage:monthly:*')
 
     for (const monthlyKey of monthlyKeys) {
       try {
+        if ((await client.type(monthlyKey)) !== 'hash') {
+          continue
+        }
         const data = await client.hgetall(monthlyKey)
         if (data && Object.keys(data).length > 0) {
           const inputTokens = parseInt(data.inputTokens) || 0
@@ -133,13 +179,13 @@ async function fixUsageStats() {
           }
         }
       } catch (error) {
-        logger.error(`  错误处理 ${monthlyKey}: ${error.message}`)
+        logger.error(`  处理 ${monthlyKey} 失败: ${error.message}`)
         stats.errors++
       }
     }
 
     // 4. 修复模型级别的统计数据
-    logger.info('\n修复模型级别统计数据...')
+    logger.info('\n[4/4] 检查模型级别统计数据...')
     const modelPatterns = [
       'usage:model:daily:*',
       'usage:model:monthly:*',
@@ -148,10 +194,13 @@ async function fixUsageStats() {
     ]
 
     for (const pattern of modelPatterns) {
-      const modelKeys = await client.keys(pattern)
+      const modelKeys = await scanKeys(client, pattern)
 
       for (const modelKey of modelKeys) {
         try {
+          if ((await client.type(modelKey)) !== 'hash') {
+            continue
+          }
           const data = await client.hgetall(modelKey)
           if (data && Object.keys(data).length > 0) {
             const inputTokens = parseInt(data.inputTokens) || 0
@@ -170,48 +219,51 @@ async function fixUsageStats() {
             }
           }
         } catch (error) {
-          logger.error(`  错误处理 ${modelKey}: ${error.message}`)
+          logger.error(`  处理 ${modelKey} 失败: ${error.message}`)
           stats.errors++
         }
       }
     }
 
     // 5. 验证修复结果
-    if (!isDryRun) {
-      logger.info('\n验证修复结果...')
+    if (!isDryRun && apiKeys.length > 0) {
+      logger.info('\n抽样验证修复结果...')
 
-      // 随机抽样验证
       const sampleSize = Math.min(5, apiKeys.length)
       for (let i = 0; i < sampleSize; i++) {
         const randomIndex = Math.floor(Math.random() * apiKeys.length)
         const keyId = apiKeys[randomIndex].replace('apikey:', '')
         const usage = await redis.getUsageStats(keyId)
+        const consistent = usage.total.tokens === usage.total.allTokens
 
-        logger.info(`  样本 ${keyId}:`)
-        logger.info(`    Total tokens: ${usage.total.tokens}`)
-        logger.info(`    All tokens: ${usage.total.allTokens}`)
-        logger.info(`    一致性: ${usage.total.tokens === usage.total.allTokens ? '' : ''}`)
+        logger.info(
+          `  样本 ${keyId}: Total=${usage.total.tokens}, All=${usage.total.allTokens}, 一致性=${consistent ? '一致' : '不一致'}`,
+        )
       }
     }
 
     // 打印统计结果
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2)
     logger.info('\n修复统计：')
     logger.info(`  总 API Keys: ${stats.totalKeys}`)
-    logger.info(`  修复的总统计: ${stats.fixedTotalKeys}`)
-    logger.info(`  修复的日统计: ${stats.fixedDailyKeys}`)
-    logger.info(`  修复的月统计: ${stats.fixedMonthlyKeys}`)
-    logger.info(`  修复的模型统计: ${stats.fixedModelKeys}`)
+    logger.info(`  ${isDryRun ? '预计修复' : '已修复'}总统计: ${stats.fixedTotalKeys}`)
+    logger.info(`  ${isDryRun ? '预计修复' : '已修复'}日统计: ${stats.fixedDailyKeys}`)
+    logger.info(`  ${isDryRun ? '预计修复' : '已修复'}月统计: ${stats.fixedMonthlyKeys}`)
+    logger.info(`  ${isDryRun ? '预计修复' : '已修复'}模型统计: ${stats.fixedModelKeys}`)
     logger.info(`  错误数: ${stats.errors}`)
+    logger.info(`  耗时: ${elapsedSec} 秒`)
 
     if (isDryRun) {
-      logger.info('\n这是 DRY RUN - 没有实际修改数据')
-      logger.info('   运行不带 --dry-run 参数来实际执行修复')
+      logger.info('\n当前为预览模式（--dry-run），未修改 Redis 数据；去掉 --dry-run 后再次运行即可执行修复。')
+    } else if (stats.errors > 0) {
+      logger.warn('\n数据修复完成，但存在部分错误，请检查上方日志。')
+      process.exitCode = 1
     } else {
       logger.success('\n数据修复完成！')
     }
   } catch (error) {
     logger.error('修复过程出错:', error)
-    process.exit(1)
+    process.exitCode = 1
   } finally {
     await redis.disconnect()
   }
@@ -220,5 +272,5 @@ async function fixUsageStats() {
 // 执行修复
 fixUsageStats().catch((error) => {
   logger.error('未处理的错误:', error)
-  process.exit(1)
+  process.exitCode = 1
 })

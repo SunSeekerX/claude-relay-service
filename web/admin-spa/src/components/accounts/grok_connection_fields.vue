@@ -1,14 +1,15 @@
 <template>
   <div class="space-y-3 text-sm">
-    <label class="block space-y-1">
-      <span class="font-medium text-gray-700 dark:text-gray-200">Grok 上游地址</span>
-      <select class="form-input w-full" :value="mode" @change="selectMode($event.target.value)">
-        <option v-for="item in choices" :key="item.value" :value="item.value">
-          {{ item.label }}
-        </option>
-        <option value="custom">自定义中转</option>
-      </select>
-    </label>
+    <div class="space-y-1">
+      <label class="block font-medium text-gray-700 dark:text-gray-200">Grok 上游地址</label>
+      <CustomDropdown
+        :model-value="mode"
+        :options="dropdownOptions"
+        placeholder="选择 Grok 上游地址"
+        size="sm"
+        @update:model-value="selectMode"
+      />
+    </div>
     <p v-if="mode === 'us'" class="text-gray-500 dark:text-gray-400">
       美国端点提供文本模型，不提供图像、视频和语音服务。
     </p>
@@ -36,6 +37,7 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
+import CustomDropdown from '@/components/common/custom_dropdown.vue'
 import AccountApiKeyField from './account_api_key_field.vue'
 
 const props = defineProps({ oauth: Boolean, editing: Boolean })
@@ -50,6 +52,10 @@ const choices = computed(() =>
         { value: 'us', label: '官方美国区域（上游费用 +10%）', url: 'https://us.api.x.ai/v1' }
       ]
 )
+const dropdownOptions = computed(() => [
+  ...choices.value.map((item) => ({ value: item.value, label: item.label })),
+  { value: 'custom', label: '自定义中转' }
+])
 const deriveMode = () =>
   !baseUrl.value
     ? choices.value[0].value
@@ -63,6 +69,11 @@ watch(
     baseUrl.value = choices.value[0].url
   }
 )
+watch(baseUrl, (nextUrl) => {
+  if (!nextUrl && mode.value === 'custom') return
+  const nextMode = deriveMode()
+  if (nextMode !== mode.value) mode.value = nextMode
+})
 const selectMode = (value) => {
   mode.value = value
   baseUrl.value = value === 'custom' ? '' : choices.value.find((item) => item.value === value).url

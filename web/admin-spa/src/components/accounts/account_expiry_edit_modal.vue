@@ -116,8 +116,8 @@
             <AppDateRangePicker
               v-model="localForm.customExpireDate"
               class="w-full"
-              mode="single"
               :min="minDateTime"
+              mode="single"
               :presets="false"
               @change="updateCustomExpiryPreview"
             />
@@ -181,7 +181,11 @@
 import { ref, reactive, computed, watch } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
-import { toStoreDateTime, localDateTimeInputToISOString } from '@/libs/time'
+import {
+  formatLocalDateTime,
+  toStoreDateTime,
+  localDateTimeInputToISOString
+} from '@/libs/time'
 
 const props = defineProps({
   show: {
@@ -302,14 +306,7 @@ const updateCustomExpiryPreview = () => {
 // 格式化完整过期日期（包含时分）
 const formatFullExpireDate = (dateString) => {
   if (!dateString) return ''
-  const date = new Date(dateString)
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
+  return formatLocalDateTime(dateString, 'YYYY-MM-DD HH:mm') || ''
 }
 
 // 检查是否已过期

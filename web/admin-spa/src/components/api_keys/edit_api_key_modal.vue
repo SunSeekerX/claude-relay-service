@@ -476,7 +476,7 @@
                 class="ml-2 cursor-pointer text-sm font-semibold text-gray-700 dark:text-gray-300"
                 for="editIsActive"
               >
-                激活账号
+                启用 API Key
               </label>
             </div>
             <p class="mb-4 text-sm text-gray-500 dark:text-gray-400">

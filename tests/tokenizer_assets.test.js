@@ -58,6 +58,16 @@ const plan = {
       precision: 'official-text',
       files: [{ name: 'tokenizer.json', url: 'https://example.test/bad', sha256: 'f'.repeat(64) }],
     },
+    {
+      id: 'ref',
+      family: 'Fixture',
+      format: 'source-reference',
+      repository: 'fixture/reference',
+      revision: 'fixed-revision',
+      models: [],
+      precision: 'reference',
+      files: [{ name: 'README.md', url: 'https://example.test/ref' }],
+    },
   ],
 }
 beforeEach(async () => {
@@ -75,6 +85,7 @@ beforeEach(async () => {
   )
 })
 afterEach(async () => {
+  jest.restoreAllMocks()
   await fs.rm(fixtureRoot, { recursive: true, force: true })
 })
 const invoke = (ids, operation = 'download', extra = {}) =>
@@ -218,10 +229,10 @@ describe('tokenizer resource installation', () => {
     expect((await getAppliedTokenizerAssets()).bundles[0].revision).toBe('fixed-revision')
     await invoke(['good'], 'apply')
     expect((await getAppliedTokenizerAssets()).bundles[0].revision).toBe('new-fixed-revision')
-    const before = await fs.readFile(path.join(tokenConfig.dataRoot, 'applied.json'), 'utf8')
+    const before = await getAppliedTokenizerAssets()
     await fs.writeFile(path.join(tokenConfig.dataRoot, first.files[0].path), '{}')
     await expect(invoke(['good'], 'apply')).rejects.toThrow('请先下载')
-    expect(await fs.readFile(path.join(tokenConfig.dataRoot, 'applied.json'), 'utf8')).toBe(before)
+    expect(await getAppliedTokenizerAssets()).toEqual(before)
   })
   test('a successful HTTP status containing a block page is not installed as a resource', async () => {
     transport.get.mockResolvedValue({
@@ -269,7 +280,7 @@ describe('tokenizer resource installation', () => {
 
   test('read-only source checks never create an installed resource directory', async () => {
     const result = await invoke(['good'], 'check-updates')
-    expect(result.updates).toEqual([{ id: 'good', latestRevision: 'new-fixed-revision' }])
+    expect(result.updates).toEqual([{ id: 'good', currentRevision: '', latestRevision: 'new-fixed-revision' }])
     await expect(fs.stat(tokenConfig.dataRoot)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
@@ -277,6 +288,148 @@ describe('tokenizer resource installation', () => {
     await expect(invoke(['unknown'])).rejects.toThrow('来源清单')
     expect(() => containedAssetPath(tokenConfig.dataRoot, '../outside')).toThrow('越过')
     expect(transport.get).not.toHaveBeenCalled()
+  })
+
+  test('update-and-apply validates locally and publishes both snapshots in one manifest rename', async () => {
+    await invoke(['good'], 'download')
+    await invoke(['good'], 'apply')
+    expect((await getAppliedTokenizerAssets()).bundles[0].revision).toBe('fixed-revision')
+
+    const rename = jest.spyOn(fs, 'rename')
+    const result = await invoke(['good'], 'update-and-apply')
+    expect(result).toEqual({ installed: ['good'], applied: ['good'], skippedApply: [] })
+
+    const manifest = JSON.parse(await fs.readFile(path.join(tokenConfig.dataRoot, 'manifest.json'), 'utf8'))
+    const applied = await getAppliedTokenizerAssets()
+    expect(manifest.schemaVersion).toBe(2)
+    expect(manifest.applied).toEqual(applied)
+    expect(rename.mock.calls.filter(([, target]) => path.basename(target) === 'manifest.json')).toHaveLength(1)
+    await expect(fs.stat(path.join(tokenConfig.dataRoot, 'applied.json'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(manifest.bundles.find((entry) => entry.id === 'good').revision).toBe('new-fixed-revision')
+    expect(applied.bundles.find((entry) => entry.id === 'good').revision).toBe('new-fixed-revision')
+    expect(
+      await runLocalTokenizer({
+        texts: ['hello world'],
+        model: 'fixture-model',
+        tokenizer: 'good',
+        asset: applied.bundles[0],
+      }),
+    ).toMatchObject({ contentTokens: 2, revision: 'new-fixed-revision', vocabSha256: sha })
+  })
+
+  test('update-and-apply rejects reference-only batches upfront and skips reference items in mixed batches', async () => {
+    await expect(invoke(['ref'], 'update-and-apply')).rejects.toThrow('不支持本地计数')
+    expect(transport.get).not.toHaveBeenCalled()
+
+    const mixed = await invoke(['good', 'ref'], 'update-and-apply')
+    expect(mixed).toEqual({ installed: ['good', 'ref'], applied: ['good'], skippedApply: ['ref'] })
+    const manifest = JSON.parse(await fs.readFile(path.join(tokenConfig.dataRoot, 'manifest.json'), 'utf8'))
+    const applied = await getAppliedTokenizerAssets()
+    expect(manifest.bundles.map((entry) => entry.id).sort()).toEqual(['good', 'ref'])
+    expect(applied.bundles.map((entry) => entry.id)).toEqual(['good'])
+  })
+
+  test('update-and-apply keeps previous manifest and applied snapshot intact when worker validation fails', async () => {
+    await invoke(['good'], 'download')
+    await invoke(['good'], 'apply')
+    const manifestBefore = await fs.readFile(path.join(tokenConfig.dataRoot, 'manifest.json'), 'utf8')
+    const appliedBefore = await getAppliedTokenizerAssets()
+
+    const brokenTokenizer = Buffer.from(JSON.stringify({ model: { type: 'BrokenModel' } }))
+    const brokenSha = crypto.createHash('sha256').update(brokenTokenizer).digest('hex')
+    await fs.writeFile(
+      path.join(tokenConfig.resourceRoot, 'sources.json'),
+      JSON.stringify({
+        ...plan,
+        bundles: [
+          {
+            ...plan.bundles[0],
+            files: [{ name: 'tokenizer.json', url: 'https://example.test/broken', sha256: brokenSha }],
+          },
+        ],
+      }),
+    )
+    transport.get.mockImplementation(async (url) =>
+      url.includes('/commits?') ? { data: [{ sha: 'broken-revision' }] } : { data: Readable.from([brokenTokenizer]) },
+    )
+
+    await expect(invoke(['good'], 'update-and-apply')).rejects.toThrow()
+    expect(await fs.readFile(path.join(tokenConfig.dataRoot, 'manifest.json'), 'utf8')).toBe(manifestBefore)
+    expect(await getAppliedTokenizerAssets()).toEqual(appliedBefore)
+  })
+
+  test('a failed final rename preserves both snapshots and removes staged files', async () => {
+    await invoke(['good'], 'update-and-apply')
+    const filename = path.join(tokenConfig.dataRoot, 'manifest.json')
+    const before = await fs.readFile(filename, 'utf8')
+    const appliedBefore = await getAppliedTokenizerAssets()
+    const originalRename = fs.rename.bind(fs)
+    jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === filename) {
+        throw Object.assign(new Error('commit denied'), { code: 'EACCES' })
+      }
+      return originalRename(from, to)
+    })
+    await expect(invoke(['good'], 'update-and-apply')).rejects.toThrow('commit denied')
+    expect(await fs.readFile(filename, 'utf8')).toBe(before)
+    expect(await getAppliedTokenizerAssets()).toEqual(appliedBefore)
+    expect((await fs.readdir(tokenConfig.dataRoot)).filter((name) => /^\.[^.]+\.manifest\.json$/.test(name))).toEqual(
+      [],
+    )
+  })
+
+  test('legacy state upgrades without losing active assets and then ignores the legacy applied file', async () => {
+    await invoke(['good'])
+    await invoke(['good'], 'apply')
+    const filename = path.join(tokenConfig.dataRoot, 'manifest.json')
+    const current = JSON.parse(await fs.readFile(filename, 'utf8'))
+    const { applied, ...installed } = current
+    const legacy = JSON.stringify({ ...installed, schemaVersion: 1 })
+    const legacyApplied = path.join(tokenConfig.dataRoot, 'applied.json')
+    await fs.writeFile(filename, legacy)
+    await fs.writeFile(legacyApplied, JSON.stringify(applied))
+    expect(await getAppliedTokenizerAssets()).toEqual(applied)
+    expect(await fs.readFile(filename, 'utf8')).toBe(legacy)
+
+    await invoke(['good'], 'update')
+    const upgraded = JSON.parse(await fs.readFile(filename, 'utf8'))
+    expect(upgraded.schemaVersion).toBe(2)
+    expect(upgraded.applied).toEqual(applied)
+    expect(upgraded.bundles[0].revision).toBe('new-fixed-revision')
+    expect(upgraded.applied.bundles[0].revision).toBe('fixed-revision')
+    await fs.writeFile(legacyApplied, 'invalid legacy data')
+    expect(await getAppliedTokenizerAssets()).toEqual(applied)
+    await invoke(['good'], 'apply')
+    expect((await getAppliedTokenizerAssets()).bundles[0].revision).toBe('new-fixed-revision')
+  })
+
+  test('a failed legacy upgrade leaves both legacy files intact and usable', async () => {
+    await invoke(['good'])
+    await invoke(['good'], 'apply')
+    const filename = path.join(tokenConfig.dataRoot, 'manifest.json')
+    const { applied, ...installed } = JSON.parse(await fs.readFile(filename, 'utf8'))
+    const legacy = JSON.stringify({ ...installed, schemaVersion: 1 })
+    const legacyApplied = JSON.stringify(applied)
+    await fs.writeFile(filename, legacy)
+    await fs.writeFile(path.join(tokenConfig.dataRoot, 'applied.json'), legacyApplied)
+    const originalRename = fs.rename.bind(fs)
+    jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === filename) {
+        throw new Error('upgrade commit denied')
+      }
+      return originalRename(from, to)
+    })
+    await expect(invoke(['good'], 'update-and-apply')).rejects.toThrow('upgrade commit denied')
+    expect(await fs.readFile(filename, 'utf8')).toBe(legacy)
+    expect(await fs.readFile(path.join(tokenConfig.dataRoot, 'applied.json'), 'utf8')).toBe(legacyApplied)
+    expect(await getAppliedTokenizerAssets()).toEqual(applied)
+  })
+
+  test('update checks identify the installed revision that their result compares against', async () => {
+    await invoke(['good'])
+    expect((await invoke(['good'], 'check-updates')).updates).toEqual([
+      { id: 'good', currentRevision: 'fixed-revision', latestRevision: 'new-fixed-revision' },
+    ])
   })
 })
 
@@ -290,9 +443,16 @@ test('applied vocabularies survive root moves and legacy Windows absolute paths 
   tokenConfig.dataRoot = path.join(fixtureRoot, 'mounted-data')
   await fs.cp(previousRoot, tokenConfig.dataRoot, { recursive: true })
   await fs.rm(previousRoot, { recursive: true })
-  const count = (asset) => runLocalTokenizer({ texts: ['hello world'], model: 'fixture-model', tokenizer: 'good', asset })
+  const count = (asset) =>
+    runLocalTokenizer({ texts: ['hello world'], model: 'fixture-model', tokenizer: 'good', asset })
   expect(await count(first)).toMatchObject({ contentTokens: 2, vocabSha256: sha })
   await closeTokenizerWorkers()
-  const legacy = { ...first, files: first.files.map(({ path: relative, ...file }) => ({ ...file, filename: 'D:\\old-machine\\data\\tokenizers\\' + relative.replaceAll('/', '\\') })) }
+  const legacy = {
+    ...first,
+    files: first.files.map(({ path: relative, ...file }) => ({
+      ...file,
+      filename: `D:\\old-machine\\data\\tokenizers\\${relative.replaceAll('/', '\\')}`,
+    })),
+  }
   expect(await count(legacy)).toMatchObject({ contentTokens: 2, vocabSha256: sha })
 })

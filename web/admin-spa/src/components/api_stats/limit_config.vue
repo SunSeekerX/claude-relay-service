@@ -131,7 +131,7 @@
               :style="{ width: getDailyCostProgress() + '%' }"
             />
           </div>
-          <div v-else class="h-2 w-full rounded-full bg-gray-200">
+          <div v-else class="h-2 w-full rounded-full bg-gray-200 dark:bg-gray-700">
             <div class="h-2 rounded-full bg-green-500" style="width: 0%" />
           </div>
         </div>
@@ -164,7 +164,7 @@
               :style="{ width: getTotalCostProgress() + '%' }"
             />
           </div>
-          <div v-else class="h-2 w-full rounded-full bg-gray-200">
+          <div v-else class="h-2 w-full rounded-full bg-gray-200 dark:bg-gray-700">
             <div class="h-2 rounded-full bg-blue-500" style="width: 0%" />
           </div>
         </div>
@@ -242,7 +242,7 @@
         <div class="query-limit-extras">
           <div class="flex items-center justify-between">
             <span class="text-sm text-gray-600 dark:text-gray-400 md:text-base">并发限制</span>
-            <span class="text-sm font-medium text-gray-900 md:text-base">
+            <span class="text-sm font-medium text-gray-900 dark:text-gray-100 md:text-base">
               <span v-if="statsData.limits.concurrencyLimit > 0">
                 {{ statsData.limits.concurrencyLimit }}
               </span>
@@ -253,7 +253,7 @@
           </div>
           <div class="flex items-center justify-between">
             <span class="text-sm text-gray-600 dark:text-gray-400 md:text-base">模型限制</span>
-            <span class="text-sm font-medium text-gray-900 md:text-base">
+            <span class="text-sm font-medium text-gray-900 dark:text-gray-100 md:text-base">
               <span v-if="hasModelRestrictions" class="text-orange-600">
                 <i class="i-lucide-triangle-alert mr-1 text-sm md:text-sm" />
                 限制 {{ statsData.restrictions.restrictedModels.length }} 个模型
@@ -469,7 +469,7 @@ const getOpusWeeklyCostProgressColor = () => {
     0 10px 10px -5px rgba(0, 0, 0, 0.08);
 }
 
-:global(.dark) .card:hover {
+.dark .card:hover {
   box-shadow:
     0 20px 25px -5px rgba(0, 0, 0, 0.5),
     0 10px 10px -5px rgba(0, 0, 0, 0.35);

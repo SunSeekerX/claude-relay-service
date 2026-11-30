@@ -239,8 +239,7 @@ const {
   loadStatsWithApiId,
   loadOemSettings,
   loadServiceRates,
-  loadApiKeyFromStorage,
-  reset
+  loadApiKeyFromStorage
 } = apiStatsStore
 
 const showNotice = ref(false)
@@ -263,11 +262,12 @@ const checkNotice = () => {
 
 const handleKeyDown = (event) => {
   if (event.defaultPrevented || themeStore.settingsOpen) return
+  if (showNotice.value && event.key === 'Escape') {
+    event.preventDefault()
+    dismissNotice()
+    return
+  }
   if (transactionDialog.value) {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      closeTransactionDialog()
-    }
     if (event.key === 'Tab' && !event.target.closest('.cute-dropdown__panel')) {
       const controls = [
         ...transactionContent.value
@@ -294,10 +294,6 @@ const handleKeyDown = (event) => {
       queryStats()
     }
     event.preventDefault()
-  }
-
-  if (event.key === 'Escape') {
-    reset()
   }
 }
 
@@ -563,7 +559,7 @@ watch(apiKey, (newValue) => {
   z-index: 1;
 }
 
-:global(.dark) .glass-strong {
+.dark .glass-strong {
   box-shadow:
     0 25px 50px -12px rgba(0, 0, 0, 0.7),
     0 0 0 1px rgba(55, 65, 81, 0.3),
@@ -583,7 +579,7 @@ watch(apiKey, (newValue) => {
   font-weight: 600;
 }
 
-:global(.dark) .user-login-button {
+.dark .user-login-button {
   background: linear-gradient(135deg, #34d399 0%, #10b981 100%);
   border: 1px solid rgba(52, 211, 153, 0.4);
   color: white;
@@ -616,7 +612,7 @@ watch(apiKey, (newValue) => {
   opacity: 1;
 }
 
-:global(.dark) .user-login-button:hover {
+.dark .user-login-button:hover {
   box-shadow:
     0 8px 20px rgba(52, 211, 153, 0.4),
     inset 0 1px 1px rgba(255, 255, 255, 0.2);
@@ -647,7 +643,7 @@ watch(apiKey, (newValue) => {
   font-weight: 600;
 }
 
-:global(.dark) .admin-button-refined {
+.dark .admin-button-refined {
   background: rgba(55, 65, 81, 0.8);
   border: 1px solid rgba(107, 114, 128, 0.4);
   color: #f3f4f6;
@@ -682,7 +678,7 @@ watch(apiKey, (newValue) => {
   opacity: 1;
 }
 
-:global(.dark) .admin-button-refined:hover {
+.dark .admin-button-refined:hover {
   background: linear-gradient(135deg, var(--primary-color) 0%, var(--secondary-color) 100%);
   border-color: rgba(var(--secondary-rgb), 0.4);
   box-shadow:
@@ -705,7 +701,7 @@ watch(apiKey, (newValue) => {
   padding: 0.375rem 0.75rem;
   border-radius: 9999px;
   font-weight: 500;
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
   color: rgba(255, 255, 255, 0.8);
   background: transparent;
   border: none;
@@ -720,7 +716,7 @@ watch(apiKey, (newValue) => {
   text-decoration: none;
 }
 
-:global(html.dark) .tab-pill-button {
+html.dark .tab-pill-button {
   color: rgba(209, 213, 219, 0.8);
 }
 
@@ -736,7 +732,7 @@ watch(apiKey, (newValue) => {
   background: rgba(255, 255, 255, 0.1);
 }
 
-:global(html.dark) .tab-pill-button:hover {
+html.dark .tab-pill-button:hover {
   color: #f3f4f6;
   background: rgba(100, 116, 139, 0.2);
 }
@@ -749,7 +745,7 @@ watch(apiKey, (newValue) => {
     0 2px 4px -1px rgba(0, 0, 0, 0.06);
 }
 
-:global(html.dark) .tab-pill-button.active {
+html.dark .tab-pill-button.active {
   background: rgba(71, 85, 105, 0.9);
   color: #f3f4f6;
   box-shadow:
@@ -758,6 +754,6 @@ watch(apiKey, (newValue) => {
 }
 
 .tab-pill-button i {
-  font-size: 0.875rem;
+  font-size: var(--base-font-size, 14px);
 }
 </style>

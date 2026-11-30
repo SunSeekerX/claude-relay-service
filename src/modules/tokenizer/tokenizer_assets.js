@@ -14,14 +14,14 @@ const MAX_FILE_BYTES = 64 * 1024 * 1024
 const verifiedFiles = new Map()
 export const localTokenizerFormats = ['ctok', 'tiktoken', 'huggingface', 'sentencepiece']
 
-export const getAppliedTokenizerAssets = async () =>
-  readTokenizerJson(path.join(tokenizerConfig.dataRoot, 'applied.json'), { schemaVersion: 1, bundles: [] })
+export const getAppliedTokenizerAssets = async () => (await readTokenizerState()).applied
 
-const writeTokenizerManifest = async (name, document, assertOwnership) => {
+const writeTokenizerManifest = async (document, assertOwnership) => {
+  const name = 'manifest.json'
   const target = path.join(tokenizerConfig.dataRoot, name)
   const staged = path.join(tokenizerConfig.dataRoot, `.${crypto.randomUUID()}.${name}`)
-  await fs.writeFile(staged, `${JSON.stringify(document, null, 2)}\n`, { flag: 'wx' })
   try {
+    await fs.writeFile(staged, `${JSON.stringify(document, null, 2)}\n`, { flag: 'wx' })
     try {
       await fs.copyFile(target, path.join(tokenizerConfig.dataRoot, `.previous-${name}`))
     } catch (error) {
@@ -60,28 +60,49 @@ export const readTokenizerJson = async (filename, fallback = undefined) => {
   }
 }
 
-export const loadTokenizerAssets = async () => {
-  const plan = await readTokenizerJson(path.join(tokenizerConfig.resourceRoot, 'sources.json'))
-  const baseline = await readTokenizerJson(path.join(tokenizerConfig.resourceRoot, 'manifest.json'))
-  const installed = await readTokenizerJson(path.join(tokenizerConfig.dataRoot, 'manifest.json'), {
+const validateTokenizerDocument = (document, schemaVersion = 1) => {
+  if (document?.schemaVersion !== schemaVersion || !Array.isArray(document.bundles) || document.bundles.length > 64) {
+    throw new Error('词表清单版本或资源数量无效')
+  }
+  if (
+    document.bundles.some(
+      (bundle) =>
+        !bundle ||
+        typeof bundle.id !== 'string' ||
+        (bundle.files !== undefined && (!Array.isArray(bundle.files) || bundle.files.length > 128)),
+    )
+  ) {
+    throw new Error('词表资源条目或文件数量无效')
+  }
+}
+
+const readTokenizerState = async () => {
+  const state = await readTokenizerJson(path.join(tokenizerConfig.dataRoot, 'manifest.json'), {
     schemaVersion: 1,
     bundles: [],
   })
-  for (const document of [plan, baseline, installed]) {
-    if (document.schemaVersion !== 1 || !Array.isArray(document.bundles) || document.bundles.length > 64) {
-      throw new Error('词表清单版本或资源数量无效')
-    }
-    if (
-      document.bundles.some(
-        (bundle) =>
-          !bundle ||
-          typeof bundle.id !== 'string' ||
-          (bundle.files !== undefined && (!Array.isArray(bundle.files) || bundle.files.length > 128)),
-      )
-    ) {
-      throw new Error('词表资源条目或文件数量无效')
-    }
+  validateTokenizerDocument(state, state.schemaVersion === 2 ? 2 : 1)
+  if (state.schemaVersion === 2) {
+    validateTokenizerDocument(state.applied)
+    return state
   }
+  // 升级桥接：首次写入时将旧应用清单并入 v2，之后不再读取或写入旧 applied.json。
+  const applied = await readTokenizerJson(path.join(tokenizerConfig.dataRoot, 'applied.json'), {
+    schemaVersion: 1,
+    bundles: [],
+  })
+  validateTokenizerDocument(applied)
+  return { ...state, schemaVersion: 2, applied }
+}
+
+export const loadTokenizerAssets = async () => {
+  const [plan, baseline, installed] = await Promise.all([
+    readTokenizerJson(path.join(tokenizerConfig.resourceRoot, 'sources.json')),
+    readTokenizerJson(path.join(tokenizerConfig.resourceRoot, 'manifest.json')),
+    readTokenizerState(),
+  ])
+  validateTokenizerDocument(plan)
+  validateTokenizerDocument(baseline)
   return { plan, baseline, installed }
 }
 
@@ -362,6 +383,46 @@ const resolveTokenizerFiles = async (bundle, previous, plan, signal) => {
   }
 }
 
+const validateAppliedBundles = async ({ selected, installedBundles, signal, progress }) => {
+  const bundles = []
+  for (const bundle of selected) {
+    if (signal.aborted) {
+      throw new Error('词表任务已取消')
+    }
+    const downloaded = installedBundles.find((entry) => entry.id === bundle.id)
+    const asset = {
+      id: bundle.id,
+      format: bundle.format,
+      models: bundle.models,
+      precision: bundle.precision,
+      revision: downloaded.revision,
+      files: downloaded.files.map((file) => ({
+        name: file.name,
+        sha256: file.sha256,
+        path: file.path,
+      })),
+    }
+    for (const tokenizer of bundle.format === 'tiktoken' ? ['openai_o200k_base', 'openai_cl100k_base'] : [bundle.id]) {
+      await runLocalTokenizer({ asset, tokenizer, texts: [], validateOnly: true }, { timeoutMs: 30000 })
+    }
+    bundles.push(asset)
+    await progress(bundles.length, selected.length, `已验证可应用 ${bundle.id}`, { activeDownloads: 0 })
+  }
+  if (signal.aborted) {
+    throw new Error('词表任务已取消')
+  }
+  return bundles
+}
+
+const mergeAppliedBundles = (previous, bundles) => {
+  const appliedIds = bundles.map((bundle) => bundle.id)
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    bundles: [...previous.bundles.filter((bundle) => !appliedIds.includes(bundle.id)), ...bundles],
+  }
+}
+
 export const performTokenizerAssetTask = async ({ ids, operation, signal, progress, assertOwnership }) => {
   const { plan, baseline, installed } = await loadTokenizerAssets()
   const selected = plan.bundles.filter((bundle) => ids.includes(bundle.id))
@@ -371,7 +432,11 @@ export const performTokenizerAssetTask = async ({ ids, operation, signal, progre
   const updates = []
   if (operation === 'check-updates') {
     for (const bundle of selected) {
-      updates.push({ id: bundle.id, latestRevision: await latestTokenizerRevision(bundle, signal) })
+      updates.push({
+        id: bundle.id,
+        currentRevision: installed.bundles.find((entry) => entry.id === bundle.id)?.revision ?? '',
+        latestRevision: await latestTokenizerRevision(bundle, signal),
+      })
       await progress(updates.length, selected.length, `已检查 ${bundle.id}`)
     }
     return { updates }
@@ -386,8 +451,6 @@ export const performTokenizerAssetTask = async ({ ids, operation, signal, progre
   }
   if (operation === 'apply') {
     const catalog = await getTokenizerResourceCatalog()
-    const previous = await getAppliedTokenizerAssets()
-    const bundles = []
     for (const bundle of selected) {
       if (!localTokenizerFormats.includes(bundle.format)) {
         throw new Error(`${bundle.id} 当前不能用于本地计数`)
@@ -395,48 +458,31 @@ export const performTokenizerAssetTask = async ({ ids, operation, signal, progre
       if (catalog.find((row) => row.id === bundle.id)?.status !== 'available') {
         throw new Error(`${bundle.id} 请先下载并通过校验`)
       }
-      const downloaded = installed.bundles.find((entry) => entry.id === bundle.id)
-      const asset = {
-        id: bundle.id,
-        format: bundle.format,
-        models: bundle.models,
-        precision: bundle.precision,
-        revision: downloaded.revision,
-        files: downloaded.files.map((file) => ({
-          name: file.name,
-          sha256: file.sha256,
-          path: file.path,
-        })),
-      }
-      for (const tokenizer of bundle.format === 'tiktoken'
-        ? ['openai_o200k_base', 'openai_cl100k_base']
-        : [bundle.id]) {
-        await runLocalTokenizer({ asset, tokenizer, texts: [], validateOnly: true }, { timeoutMs: 30000 })
-      }
-      bundles.push(asset)
-      await progress(bundles.length, selected.length, `已验证可应用 ${bundle.id}`)
     }
-    if (signal.aborted) {
-      throw new Error('词表任务已取消')
-    }
+    const bundles = await validateAppliedBundles({
+      selected,
+      installedBundles: installed.bundles,
+      signal,
+      progress,
+    })
     await writeTokenizerManifest(
-      'applied.json',
-      {
-        schemaVersion: 1,
-        generatedAt: new Date().toISOString(),
-        bundles: [...previous.bundles.filter((bundle) => !ids.includes(bundle.id)), ...bundles],
-      },
+      { ...installed, applied: mergeAppliedBundles(installed.applied, bundles) },
       assertOwnership,
     )
     return { applied: ids }
+  }
+  const applicable = selected.filter((bundle) => localTokenizerFormats.includes(bundle.format))
+  if (operation === 'update-and-apply' && applicable.length === 0) {
+    throw new Error('所选资源均不支持本地计数，请改用「更新所选」')
   }
   await fs.mkdir(path.join(tokenizerConfig.dataRoot, 'blobs'), { recursive: true })
   const temporary = path.join(tokenizerConfig.dataRoot, '.downloads')
   await fs.mkdir(temporary, { recursive: true })
   const manifest = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAt: new Date().toISOString(),
     bundles: installed.bundles.filter((bundle) => !ids.includes(bundle.id)),
+    applied: installed.applied,
   }
   const downloads = []
   for (const original of selected) {
@@ -448,7 +494,9 @@ export const performTokenizerAssetTask = async ({ ids, operation, signal, progre
       installed.bundles.find((entry) => entry.id === bundle.id) ??
       baseline.bundles.find((entry) => entry.id === bundle.id)
     bundle.revision =
-      operation === 'update' ? await latestTokenizerRevision(bundle, signal) : (previous?.revision ?? bundle.revision)
+      operation === 'update' || operation === 'update-and-apply'
+        ? await latestTokenizerRevision(bundle, signal)
+        : (previous?.revision ?? bundle.revision)
     const resolved = await resolveTokenizerFiles(bundle, previous, plan, signal)
     const files = new Array(resolved.files.length)
     resolved.files.forEach((asset, index) => downloads.push({ asset, bundleId: bundle.id, index, files }))
@@ -530,7 +578,24 @@ export const performTokenizerAssetTask = async ({ ids, operation, signal, progre
   if (signal.aborted) {
     throw new Error('词表任务已取消')
   }
+  if (operation === 'update-and-apply') {
+    const appliedBundles = await validateAppliedBundles({
+      selected: applicable,
+      installedBundles: manifest.bundles,
+      signal,
+      progress,
+    })
+    manifest.applied = mergeAppliedBundles(installed.applied, appliedBundles)
+    await writeTokenizerManifest(manifest, assertOwnership)
+    return {
+      installed: selected.map((bundle) => bundle.id),
+      applied: applicable.map((bundle) => bundle.id),
+      skippedApply: selected
+        .filter((bundle) => !localTokenizerFormats.includes(bundle.format))
+        .map((bundle) => bundle.id),
+    }
+  }
   await assertOwnership()
-  await writeTokenizerManifest('manifest.json', manifest, assertOwnership)
+  await writeTokenizerManifest(manifest, assertOwnership)
   return { installed: selected.map((bundle) => bundle.id) }
 }

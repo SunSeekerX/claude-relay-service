@@ -3,95 +3,7 @@
     <!-- 去掉内层 .card：外层 MainLayout 已是卡片，避免卡片套卡片 -->
     <SegmentedTabs class="mb-3" :model-value="activeView" :tabs="[{key:'accounts',label:'账户列表',icon:'i-lucide-circle-user'},{key:'groups',label:'账户分组',icon:'i-lucide-layers'}]" variant="underline" @update:model-value="switchAccountView" />
 
-    <div
-      v-if="activeView === 'accounts' && !accountsLoading && sortedAccounts.length > 0"
-      class="my-1 flex flex-wrap items-center justify-start gap-3"
-    >
-      <div class="flex flex-wrap items-center gap-3">
-        <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">
-          共 {{ sortedAccounts.length }} 条记录
-        </span>
-        <div class="flex items-center gap-2">
-          <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">每页显示</span>
-          <div class="w-20">
-            <CustomDropdown
-              v-model="pageSize"
-              accent="blue"
-              :options="pageSizeOptions"
-              placeholder="条数"
-              size="sm"
-              @change="currentPage = 1"
-            />
-          </div>
-          <span class="text-sm text-gray-600 dark:text-gray-400 sm:text-sm">条</span>
-        </div>
-      </div>
-
-      <div class="flex items-center gap-2">
-        <button
-          class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:py-1 sm:text-sm"
-          :disabled="currentPage === 1"
-          @click="currentPage--"
-        >
-          <i class="i-lucide-chevron-left" />
-        </button>
-
-        <div class="flex items-center gap-1">
-          <button
-            v-if="shouldShowFirstPage"
-            class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
-            @click="currentPage = 1"
-          >
-            1
-          </button>
-
-          <span
-            v-if="showLeadingEllipsis"
-            class="hidden px-2 text-sm text-gray-500 dark:text-gray-400 sm:block"
-          >
-            ...
-          </span>
-
-          <button
-            v-for="page in pageNumbers"
-            :key="page"
-            :class="[
-              'rounded-md border px-3 py-1 text-sm font-medium transition-colors sm:text-sm',
-              page === currentPage
-                ? 'border-blue-500 bg-blue-50 text-blue-600 dark:border-blue-400 dark:bg-blue-500/10 dark:text-blue-300'
-                : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
-            ]"
-            @click="currentPage = page"
-          >
-            {{ page }}
-          </button>
-
-          <span
-            v-if="showTrailingEllipsis"
-            class="hidden px-2 text-sm text-gray-500 dark:text-gray-400 sm:block"
-          >
-            ...
-          </span>
-
-          <button
-            v-if="shouldShowLastPage"
-            class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
-            @click="currentPage = totalPages"
-          >
-            {{ totalPages }}
-          </button>
-        </div>
-
-        <button
-          class="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:py-1 sm:text-sm"
-          :disabled="currentPage === totalPages || totalPages === 0"
-          @click="currentPage++"
-        >
-          <i class="i-lucide-chevron-right" />
-        </button>
-      </div>
-    </div>
-<div v-show="activeView === 'accounts'" class="relative">
+    <div v-show="activeView === 'accounts'" class="relative">
       <div class="mb-3 flex flex-col gap-2 sm:gap-3">
         <!-- 页面标题与主 Tab「账户管理」重复，已移除 -->
         <div class="admin-toolbar">
@@ -243,10 +155,23 @@
               </AppTooltip>
             </div>
 
-            <!-- 批量删除按钮 -->
+            <!-- 重置筛选按钮 -->
             <button
-              v-if="selectedAccounts.length > 0"
-              class="group relative flex items-center justify-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm font-medium text-red-700 shadow-sm transition-all duration-200 hover:border-red-300 hover:bg-red-100 hover:shadow-md dark:border-red-700 dark:bg-red-900/30 dark:text-red-300 dark:hover:bg-red-900/50 sm:w-auto"
+              class="flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:bg-gray-50 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+              :disabled="!hasActiveAccountFilters"
+              title="重置筛选条件"
+              type="button"
+              @click="resetAccountFilters"
+            >
+              <i class="i-lucide-rotate-ccw text-gray-500 dark:text-gray-400" />
+              <span>重置筛选</span>
+            </button>
+
+            <!-- 批量删除按钮（常显，未选时禁用） -->
+            <button
+              class="group relative flex items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm font-medium text-red-700 shadow-sm transition-all duration-200 hover:border-red-300 hover:bg-red-100 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-700 dark:bg-red-900/30 dark:text-red-300 dark:hover:bg-red-900/50 sm:w-auto"
+              :disabled="selectedAccounts.length === 0"
+              type="button"
               @click="batchDeleteAccounts"
             >
               <div
@@ -256,9 +181,21 @@
               <span class="relative">删除选中 ({{ selectedAccounts.length }})</span>
             </button>
 
+            <!-- 清空选择按钮 -->
+            <button
+              class="flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+              :disabled="selectedAccounts.length === 0"
+              type="button"
+              @click="clearAccountSelection"
+            >
+              <i class="i-lucide-x text-gray-500 dark:text-gray-400" />
+              <span>清空选择</span>
+            </button>
+
             <!-- 导入/导出按钮 -->
             <button
               class="flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:bg-gray-50 hover:shadow-md dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+              type="button"
               @click="showMigrationModal = true"
             >
               <i class="i-lucide-arrow-left-right text-indigo-500"></i>
@@ -268,6 +205,7 @@
             <!-- 添加账户按钮 -->
             <button
               class="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-green-500 to-green-600 px-5 py-2.5 text-sm font-medium text-white shadow-md transition-all duration-200 hover:from-green-600 hover:to-green-700 hover:shadow-lg sm:w-auto"
+              type="button"
               @click.stop="openCreateAccountModal"
             >
               <i class="i-lucide-plus"></i>
@@ -275,6 +213,106 @@
             </button>
           </div>
         </div>
+      </div>
+
+      <!-- 分页栏：位于工具栏与表格之间，分页在前、统计在右，上下 4px 左右 0 -->
+      <div
+        v-if="!accountsLoading"
+        class="flex flex-wrap items-center justify-start gap-3 py-1"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            aria-label="上一页"
+            class="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+            :disabled="currentPage <= 1"
+            title="上一页"
+            type="button"
+            @click="currentPage--"
+          >
+            <i class="i-lucide-chevron-left" />
+            <span>上一页</span>
+          </button>
+
+          <div class="flex items-center gap-1">
+            <button
+              v-if="shouldShowFirstPage"
+              class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
+              type="button"
+              @click="currentPage = 1"
+            >
+              1
+            </button>
+
+            <span
+              v-if="showLeadingEllipsis"
+              class="hidden px-2 text-sm text-gray-500 dark:text-gray-400 sm:block"
+            >
+              ...
+            </span>
+
+            <button
+              v-for="page in pageNumbers"
+              :key="page"
+              :class="[
+                'rounded-md border px-3 py-1 text-sm font-medium transition-colors',
+                page === currentPage
+                  ? 'border-blue-500 bg-blue-50 text-blue-600 dark:border-blue-400 dark:bg-blue-500/10 dark:text-blue-300'
+                  : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
+              ]"
+              type="button"
+              @click="currentPage = page"
+            >
+              {{ page }}
+            </button>
+
+            <span
+              v-if="showTrailingEllipsis"
+              class="hidden px-2 text-sm text-gray-500 dark:text-gray-400 sm:block"
+            >
+              ...
+            </span>
+
+            <button
+              v-if="shouldShowLastPage"
+              class="hidden rounded-md border border-gray-300 bg-white px-3 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700 sm:block"
+              type="button"
+              @click="currentPage = totalPages"
+            >
+              {{ totalPages }}
+            </button>
+          </div>
+
+          <button
+            aria-label="下一页"
+            class="inline-flex items-center gap-1 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
+            :disabled="currentPage >= totalPages || totalPages === 0"
+            title="下一页"
+            type="button"
+            @click="currentPage++"
+          >
+            <span>下一页</span>
+            <i class="i-lucide-chevron-right" />
+          </button>
+
+          <div class="flex items-center gap-1.5">
+            <span class="text-sm text-gray-600 dark:text-gray-400">每页</span>
+            <div class="w-20">
+              <CustomDropdown
+                v-model="pageSize"
+                accent="blue"
+                :options="pageSizeOptions"
+                placeholder="条数"
+                size="sm"
+                @change="currentPage = 1"
+              />
+            </div>
+            <span class="text-sm text-gray-600 dark:text-gray-400">条</span>
+          </div>
+        </div>
+
+        <span class="text-sm text-gray-600 dark:text-gray-400">
+          共 {{ sortedAccounts.length }} 条记录
+        </span>
       </div>
 
       <div v-if="accountsLoading" class="py-12 text-center">
@@ -288,8 +326,24 @@
         >
           <i class="i-lucide-circle-user text-xl text-gray-400" />
         </div>
-        <p class="text-lg text-gray-500 dark:text-gray-400">暂无账户</p>
-        <p class="mt-2 text-sm text-gray-400 dark:text-gray-500">点击上方按钮添加您的第一个账户</p>
+        <p class="text-lg text-gray-600 dark:text-gray-300">
+          {{ hasActiveAccountFilters ? '没有符合筛选条件的账户' : '暂无账户' }}
+        </p>
+        <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
+          {{
+            hasActiveAccountFilters
+              ? '请调整筛选条件或重置筛选后查看'
+              : '点击上方“添加账户”按钮创建您的第一个账户'
+          }}
+        </p>
+        <button
+          v-if="hasActiveAccountFilters"
+          class="btn btn-secondary mt-3 text-sm"
+          type="button"
+          @click="resetAccountFilters"
+        >
+          <i class="i-lucide-rotate-ccw mr-1" />重置筛选
+        </button>
       </div>
 
       <!-- 桌面端表格视图 -->
@@ -340,7 +394,7 @@
                   <i v-else class="i-lucide-arrow-up-down ml-1 text-gray-400" />
                 </th>
                 <th
-                  class="w-[120px] min-w-[180px] max-w-[200px] cursor-pointer px-3 py-3 text-left text-sm font-bold uppercase tracking-wider text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-600"
+                  class="min-w-[170px] cursor-pointer px-3 py-3 text-left text-sm font-bold uppercase tracking-wider text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-600"
                   @click="sortAccounts('status')"
                 >
                   状态
@@ -368,24 +422,22 @@
                 >
                   <div class="flex items-center gap-2">
                     <span>会话窗口</span>
-                    <AppTooltip placement="top">
+                    <AppTooltip placement="bottom">
                       <template #content>
-                        <div
-                          class="w-[260px] space-y-3 text-sm leading-relaxed text-white dark:text-gray-800"
-                        >
+                        <div class="w-[260px] space-y-3 text-sm leading-relaxed text-gray-100">
                           <div class="space-y-2">
-                            <div class="text-sm font-semibold text-white dark:text-gray-900">
+                            <div class="text-sm font-semibold text-white">
                               Claude 系列
                             </div>
-                            <div class="text-gray-200 dark:text-gray-600">
+                            <div class="text-gray-200">
                               会话窗口进度表示 5 小时窗口的时间推移，颜色提示当前调度状态。
                             </div>
-                            <div class="space-y-1 pt-1 text-gray-200 dark:text-gray-600">
+                            <div class="space-y-1 pt-1 text-gray-200">
                               <div class="flex items-center gap-2">
                                 <div
                                   class="h-2 w-16 rounded bg-gradient-to-r from-blue-500 to-indigo-600"
                                 ></div>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <span class="font-medium text-white"
                                   >正常：请求正常处理</span
                                 >
                               </div>
@@ -393,7 +445,7 @@
                                 <div
                                   class="h-2 w-16 rounded bg-gradient-to-r from-yellow-500 to-orange-500"
                                 ></div>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <span class="font-medium text-white"
                                   >警告：接近限制</span
                                 >
                               </div>
@@ -401,73 +453,73 @@
                                 <div
                                   class="h-2 w-16 rounded bg-gradient-to-r from-red-500 to-red-600"
                                 ></div>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <span class="font-medium text-white"
                                   >拒绝：达到速率限制</span
                                 >
                               </div>
                             </div>
                           </div>
-                          <div class="h-px bg-gray-200 dark:bg-gray-600/50"></div>
+                          <div class="h-px bg-gray-600/70"></div>
                           <div class="space-y-2">
-                            <div class="text-sm font-semibold text-white dark:text-gray-900">
+                            <div class="text-sm font-semibold text-white">
                               OpenAI
                             </div>
-                            <div class="text-gray-200 dark:text-gray-600">
+                            <div class="text-gray-200">
                               进度条分别展示 5h 与周限窗口的额度使用比例，颜色含义与上方保持一致。
                             </div>
-                            <div class="space-y-1 text-gray-200 dark:text-gray-600">
+                            <div class="space-y-1 text-gray-200">
                               <div class="flex items-start gap-2">
-                                <i class="i-lucide-clock mt-[2px] text-sm text-blue-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <i class="i-lucide-clock mt-[2px] text-sm text-blue-400"></i>
+                                <span class="font-medium text-white"
                                   >5h 窗口：5小时使用量进度，到达重置时间后会自动归零。</span
                                 >
                               </div>
                               <div class="flex items-start gap-2">
-                                <i class="i-lucide-scroll-text mt-[2px] text-sm text-emerald-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <i class="i-lucide-scroll-text mt-[2px] text-sm text-emerald-400"></i>
+                                <span class="font-medium text-white"
                                   >周限窗口：7天使用量进度，重置时同样回到 0%。</span
                                 >
                               </div>
                               <div class="flex items-start gap-2">
-                                <i class="i-lucide-info mt-[2px] text-sm text-indigo-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
-                                  >当"重置剩余"为 0 时，进度条与百分比会同步清零。</span
+                                <i class="i-lucide-info mt-[2px] text-sm text-indigo-400"></i>
+                                <span class="font-medium text-white"
+                                  >当“重置剩余”为 0 时，进度条与百分比会同步清零。</span
                                 >
                               </div>
                             </div>
                           </div>
-                          <div class="h-px bg-gray-200 dark:bg-gray-600/50"></div>
+                          <div class="h-px bg-gray-600/70"></div>
                           <div class="space-y-2">
-                            <div class="text-sm font-semibold text-white dark:text-gray-900">
+                            <div class="text-sm font-semibold text-white">
                               Claude OAuth 账户
                             </div>
-                            <div class="text-gray-200 dark:text-gray-600">
-                              展示三个窗口的使用率（utilization百分比），颜色含义同上。
+                            <div class="text-gray-200">
+                              展示三个窗口的使用率（utilization 百分比），颜色含义同上。
                             </div>
-                            <div class="space-y-1 text-gray-200 dark:text-gray-600">
+                            <div class="space-y-1 text-gray-200">
                               <div class="flex items-start gap-2">
-                                <i class="i-lucide-clock mt-[2px] text-sm text-indigo-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <i class="i-lucide-clock mt-[2px] text-sm text-indigo-400"></i>
+                                <span class="font-medium text-white"
                                   >5h 窗口：5小时滑动窗口的使用率。</span
                                 >
                               </div>
                               <div class="flex items-start gap-2">
                                 <i
-                                  class="i-lucide-calendar-days mt-[2px] text-sm text-emerald-500"
+                                  class="i-lucide-calendar-days mt-[2px] text-sm text-emerald-400"
                                 ></i>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <span class="font-medium text-white"
                                   >7d 窗口：7天总限额的使用率。</span
                                 >
                               </div>
                               <div class="flex items-start gap-2">
-                                <i class="i-lucide-gem mt-[2px] text-sm text-purple-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
-                                  >Sonnet窗口：7天Sonnet模型专用限额。</span
+                                <i class="i-lucide-gem mt-[2px] text-sm text-purple-400"></i>
+                                <span class="font-medium text-white"
+                                  >Sonnet 窗口：7天 Sonnet 模型专用限额。</span
                                 >
                               </div>
                               <div class="flex items-start gap-2">
-                                <i class="i-lucide-refresh-cw mt-[2px] text-sm text-blue-500"></i>
-                                <span class="font-medium text-white dark:text-gray-900"
+                                <i class="i-lucide-refresh-cw mt-[2px] text-sm text-blue-400"></i>
+                                <span class="font-medium text-white"
                                   >到达重置时间后自动归零。</span
                                 >
                               </div>
@@ -556,19 +608,19 @@
                         </div>
                         <span
                           v-if="account.accountType === 'dedicated'"
-                          class="inline-flex items-center rounded-full bg-purple-100 px-2 py-0.5 text-sm font-medium text-purple-800"
+                          class="inline-flex items-center rounded-full bg-purple-100 px-2 py-0.5 text-sm font-medium text-purple-800 dark:bg-purple-900/40 dark:text-purple-300"
                         >
                           <i class="i-lucide-lock mr-1" />专属
                         </span>
                         <span
                           v-else-if="account.accountType === 'group'"
-                          class="inline-flex items-center rounded-full bg-blue-100 px-2 py-0.5 text-sm font-medium text-blue-800"
+                          class="inline-flex items-center rounded-full bg-blue-100 px-2 py-0.5 text-sm font-medium text-blue-800 dark:bg-blue-900/40 dark:text-blue-300"
                         >
                           <i class="i-lucide-layers mr-1" />分组调度
                         </span>
                         <span
                           v-else
-                          class="inline-flex items-center rounded-full bg-green-100 px-2 py-0.5 text-sm font-medium text-green-800"
+                          class="inline-flex items-center rounded-full bg-green-100 px-2 py-0.5 text-sm font-medium text-green-800 dark:bg-green-900/40 dark:text-green-300"
                         >
                           <i class="i-lucide-share-2 mr-1" />共享
                         </span>
@@ -609,12 +661,12 @@
                     </div>
                     <div
                       v-else-if="account.platform === 'claude-console'"
-                      class="flex items-center gap-1.5 rounded-lg border border-purple-200 bg-gradient-to-r from-purple-100 to-pink-100 px-2.5 py-1"
+                      class="flex items-center gap-1.5 rounded-lg border border-purple-200 bg-gradient-to-r from-purple-100 to-pink-100 px-2.5 py-1 dark:border-purple-700/60 dark:from-purple-900/30 dark:to-pink-900/20"
                     >
                       <i aria-hidden="true" class="text-base" :class="PLATFORM_ICONS.claude" />
-                      <span class="text-sm font-semibold text-purple-800">Console</span>
-                      <span class="mx-1 h-4 w-px bg-purple-300" />
-                      <span class="text-sm font-medium text-purple-700">API Key</span>
+                      <span class="text-sm font-semibold text-purple-800 dark:text-purple-300">Console</span>
+                      <span class="mx-1 h-4 w-px bg-purple-300 dark:bg-purple-600" />
+                      <span class="text-sm font-medium text-purple-700 dark:text-purple-300">API Key</span>
                     </div>
                     <div
                       v-else-if="account.platform === 'bedrock'"
@@ -670,14 +722,14 @@
                       v-else-if="
                         account.platform === 'claude' || account.platform === 'claude-oauth'
                       "
-                      class="flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-gradient-to-r from-indigo-100 to-blue-100 px-2.5 py-1"
+                      class="flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-gradient-to-r from-indigo-100 to-blue-100 px-2.5 py-1 dark:border-indigo-700/60 dark:from-indigo-900/30 dark:to-blue-900/20"
                     >
                       <i aria-hidden="true" class="text-base" :class="PLATFORM_ICONS.claude" />
-                      <span class="text-sm font-semibold text-indigo-800">{{
+                      <span class="text-sm font-semibold text-indigo-800 dark:text-indigo-300">{{
                         getClaudeAccountType(account)
                       }}</span>
-                      <span class="mx-1 h-4 w-px bg-indigo-300" />
-                      <span class="text-sm font-medium text-indigo-700">
+                      <span class="mx-1 h-4 w-px bg-indigo-300 dark:bg-indigo-600" />
+                      <span class="text-sm font-medium text-indigo-700 dark:text-indigo-300">
                         {{ getClaudeAuthType(account) }}
                       </span>
                     </div>
@@ -740,27 +792,27 @@
                     </div>
                     <div
                       v-else
-                      class="flex items-center gap-1.5 rounded-lg border border-gray-200 bg-gradient-to-r from-gray-100 to-gray-200 px-2.5 py-1"
+                      class="flex items-center gap-1.5 rounded-lg border border-gray-200 bg-gradient-to-r from-gray-100 to-gray-200 px-2.5 py-1 dark:border-gray-600 dark:from-gray-800 dark:to-gray-700"
                     >
-                      <i class="i-lucide-circle-question-mark text-sm text-gray-700" />
-                      <span class="text-sm font-semibold text-gray-800">未知</span>
+                      <i class="i-lucide-circle-question-mark text-sm text-gray-700 dark:text-gray-300" />
+                      <span class="text-sm font-semibold text-gray-800 dark:text-gray-200">未知</span>
                     </div>
                   </div>
                 </td>
-                <td class="w-[100px] min-w-[100px] max-w-[100px] whitespace-nowrap px-3 py-3">
+                <td class="whitespace-nowrap px-3 py-3">
                   <div class="flex flex-col gap-1">
                     <span
                       :class="[
                         'inline-flex items-center rounded-full px-3 py-1 text-sm font-semibold',
                         account.status === 'blocked'
-                          ? 'bg-orange-100 text-orange-800'
+                          ? 'bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-300'
                           : account.status === 'unauthorized'
-                            ? 'bg-red-100 text-red-800'
+                            ? 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300'
                             : account.status === 'temp_error'
-                              ? 'bg-orange-100 text-orange-800'
+                              ? 'bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-300'
                               : account.isActive
-                                ? 'bg-green-100 text-green-800'
-                                : 'bg-red-100 text-red-800'
+                                ? 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300'
+                                : 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300'
                       ]"
                     >
                       <div
@@ -837,7 +889,7 @@
                     </span>
                     <span
                       v-if="account.schedulable === false"
-                      class="inline-flex items-center rounded-full bg-gray-100 px-3 py-1 text-sm font-semibold text-gray-700"
+                      class="inline-flex items-center rounded-full bg-gray-100 px-3 py-1 text-sm font-semibold text-gray-700 dark:bg-gray-700 dark:text-gray-200"
                     >
                       <i class="i-lucide-circle-pause mr-1" />
                       不可调度
@@ -846,7 +898,7 @@
                         :content="getSchedulableReason(account)"
                         placement="top"
                       >
-                        <i class="i-lucide-circle-question-mark ml-1 cursor-help text-gray-500" />
+                        <i class="i-lucide-circle-question-mark ml-1 cursor-help text-gray-500 dark:text-gray-300" />
                       </AppTooltip>
                     </span>
                     <span
@@ -1339,7 +1391,7 @@
                     "
                     class="flex items-center gap-2"
                   >
-                    <div class="h-2 w-16 rounded-full bg-gray-200">
+                    <div class="h-2 w-16 rounded-full bg-gray-200 dark:bg-gray-700">
                       <div
                         class="h-2 rounded-full bg-gradient-to-r from-green-500 to-blue-600 transition-all duration-300"
                         :style="{ width: 101 - (account.priority || 50) + '%' }"
@@ -1349,19 +1401,22 @@
                       {{ account.priority || 50 }}
                     </span>
                   </div>
-                  <div v-else class="text-sm text-gray-400">
-                    <span class="text-sm">N/A</span>
+                  <div v-else class="text-sm text-gray-400 dark:text-gray-500">
+                    <span class="text-sm">-</span>
                   </div>
                 </td>
-                <td class="px-3 py-3 text-sm text-gray-600">
-                  <div
+                <td class="px-3 py-3 text-sm text-gray-600 dark:text-gray-300">
+                  <button
                     v-if="formatProxyDisplay(account.proxy)"
-                    class="break-all rounded bg-blue-50 px-2 py-1 font-mono text-sm"
-                    :title="formatProxyDisplay(account.proxy)"
+                    class="inline-flex items-center gap-1 break-all rounded bg-blue-50 px-2 py-1 text-left font-mono text-sm text-blue-700 transition hover:bg-blue-100 dark:bg-blue-900/30 dark:text-blue-300 dark:hover:bg-blue-900/50"
+                    :title="`点击复制代理：${formatProxyDisplay(account.proxy)}`"
+                    type="button"
+                    @click.stop="copyText(formatProxyDisplay(account.proxy), '已复制代理地址')"
                   >
-                    {{ formatProxyDisplay(account.proxy) }}
-                  </div>
-                  <div v-else class="text-gray-400">无代理</div>
+                    <span>{{ formatProxyDisplay(account.proxy) }}</span>
+                    <i class="i-lucide-copy shrink-0 text-sm opacity-60" />
+                  </button>
+                  <div v-else class="text-gray-400 dark:text-gray-500">无代理</div>
                 </td>
                 <td class="whitespace-nowrap px-3 py-3">
                   <div class="flex flex-col gap-1">
@@ -1369,8 +1424,7 @@
                     <span v-if="account.expiresAt">
                       <span
                         v-if="isExpired(account.expiresAt)"
-                        class="inline-flex cursor-pointer items-center text-red-600 hover:underline"
-                        style="font-size: 14px"
+                        class="inline-flex cursor-pointer items-center text-sm text-red-600 hover:underline dark:text-red-400"
                         @click.stop="startEditAccountExpiry(account)"
                       >
                         <i class="i-lucide-circle-alert mr-1 text-sm" />
@@ -1378,8 +1432,7 @@
                       </span>
                       <span
                         v-else-if="isExpiringSoon(account.expiresAt)"
-                        class="inline-flex cursor-pointer items-center text-orange-600 hover:underline"
-                        style="font-size: 14px"
+                        class="inline-flex cursor-pointer items-center text-sm text-orange-600 hover:underline dark:text-orange-400"
                         @click.stop="startEditAccountExpiry(account)"
                       >
                         <i class="i-lucide-clock mr-1 text-sm" />
@@ -1387,8 +1440,7 @@
                       </span>
                       <span
                         v-else
-                        class="cursor-pointer text-gray-600 hover:underline dark:text-gray-400"
-                        style="font-size: 14px"
+                        class="cursor-pointer text-sm text-gray-600 hover:underline dark:text-gray-400"
                         @click.stop="startEditAccountExpiry(account)"
                       >
                         {{ formatExpireDate(account.expiresAt) }}
@@ -1397,8 +1449,7 @@
                     <!-- 永不过期 -->
                     <span
                       v-else
-                      class="inline-flex cursor-pointer items-center text-gray-400 hover:underline dark:text-gray-500"
-                      style="font-size: 14px"
+                      class="inline-flex cursor-pointer items-center text-sm text-gray-400 hover:underline dark:text-gray-500"
                       @click.stop="startEditAccountExpiry(account)"
                     >
                       <i class="i-lucide-infinity mr-1 text-sm" />
@@ -1409,50 +1460,21 @@
                 <td
                   class="operations-column sticky right-0 z-10 whitespace-nowrap px-3 py-3 text-sm font-medium"
                 >
-                  <div class="flex max-w-[230px] flex-wrap items-center gap-1.5">
+                  <div class="flex max-w-[230px] flex-wrap items-center gap-1">
                     <button
-                      class="rounded bg-blue-100 px-2.5 py-1 text-sm font-medium text-blue-700 transition-colors hover:bg-blue-200"
+                      class="rounded bg-blue-100 px-2.5 py-1 text-sm font-medium text-blue-700 transition-colors hover:bg-blue-200 dark:bg-blue-900/40 dark:text-blue-300 dark:hover:bg-blue-800/50"
                       title="编辑账户"
+                      type="button"
                       @click="editAccount(account)"
                     >
                       <i class="i-lucide-pen-line" />
                       <span class="ml-1">编辑</span>
                     </button>
                     <button
-                      v-if="showResetButton(account)"
-                      :class="[
-                        'rounded px-2.5 py-1 text-sm font-medium transition-colors',
-                        account.isResetting
-                          ? 'cursor-not-allowed bg-gray-100 text-gray-400'
-                          : 'bg-yellow-100 text-yellow-700 hover:bg-yellow-200'
-                      ]"
-                      :disabled="account.isResetting"
-                      :title="account.isResetting ? '重置中...' : '重置所有异常状态'"
-                      @click="resetAccountStatus(account)"
-                    >
-                      <i :class="['i-lucide-redo-2', account.isResetting ? 'animate-spin' : '']" />
-                      <span class="ml-1">重置状态</span>
-                    </button>
-                    <button
-                      :class="[
-                        'rounded px-2.5 py-1 text-sm font-medium transition-colors',
-                        account.isTogglingSchedulable
-                          ? 'cursor-not-allowed bg-gray-100 text-gray-400'
-                          : account.schedulable
-                            ? 'bg-green-100 text-green-700 hover:bg-green-200'
-                            : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-                      ]"
-                      :disabled="account.isTogglingSchedulable"
-                      :title="account.schedulable ? '点击禁用调度' : '点击启用调度'"
-                      @click="toggleSchedulable(account)"
-                    >
-                      <i :class="[account.schedulable ? 'i-lucide-toggle-right' : 'i-lucide-toggle-left']" />
-                      <span class="ml-1">{{ account.schedulable ? '调度' : '停用' }}</span>
-                    </button>
-                    <button
                       v-if="canViewUsage(account)"
-                      class="rounded bg-indigo-100 px-2.5 py-1 text-sm font-medium text-indigo-700 transition-colors hover:bg-indigo-200"
+                      class="rounded bg-indigo-100 px-2.5 py-1 text-sm font-medium text-indigo-700 transition-colors hover:bg-indigo-200 dark:bg-indigo-900/40 dark:text-indigo-300 dark:hover:bg-indigo-800/50"
                       title="查看使用详情"
+                      type="button"
                       @click="openAccountUsageModal(account)"
                     >
                       <i class="i-lucide-chart-line" />
@@ -1461,15 +1483,17 @@
                     <button
                       v-if="canViewUsage(account)"
                       class="rounded bg-violet-100 px-2.5 py-1 text-sm font-medium text-violet-700 transition-colors hover:bg-violet-200 dark:bg-violet-900/40 dark:text-violet-300 dark:hover:bg-violet-800/50"
-                      title="查看请求时间线"
+                      title="查看请求日志"
+                      type="button"
                       @click="openAccountUsageTimeline(account)"
                     >
                       <i class="i-lucide-scroll-text" />
-                      <span class="ml-1">时间线</span>
+                      <span class="ml-1">日志</span>
                     </button>
                     <button
-                      class="rounded bg-red-100 px-2.5 py-1 text-sm font-medium text-red-700 transition-colors hover:bg-red-200 dark:bg-red-900/40 dark:text-red-300 dark:hover:bg-red-800/50"
+                      class="rounded bg-amber-100 px-2.5 py-1 text-sm font-medium text-amber-700 transition-colors hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-800/50"
                       title="查看错误历史"
+                      type="button"
                       @click="openErrorHistory(account)"
                     >
                       <i class="i-lucide-triangle-alert" />
@@ -1479,6 +1503,7 @@
                       v-if="canTestAccount(account)"
                       class="rounded bg-cyan-100 px-2.5 py-1 text-sm font-medium text-cyan-700 transition-colors hover:bg-cyan-200 dark:bg-cyan-900/40 dark:text-cyan-300 dark:hover:bg-cyan-800/50"
                       title="测试账户连通性"
+                      type="button"
                       @click="openAccountTestModal(account)"
                     >
                       <i class="i-lucide-flask-conical" />
@@ -1488,14 +1513,49 @@
                       v-if="canScheduleTest(account)"
                       class="rounded bg-amber-100 px-2.5 py-1 text-sm font-medium text-amber-700 transition-colors hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-800/50"
                       title="定时测试配置"
+                      type="button"
                       @click="openScheduledTestModal(account)"
                     >
                       <i class="i-lucide-clock" />
                       <span class="ml-1">定时</span>
                     </button>
                     <button
-                      class="rounded bg-red-100 px-2.5 py-1 text-sm font-medium text-red-700 transition-colors hover:bg-red-200"
+                      v-if="showResetButton(account)"
+                      :class="[
+                        'rounded px-2.5 py-1 text-sm font-medium transition-colors',
+                        account.isResetting
+                          ? 'cursor-not-allowed bg-gray-100 text-gray-400 dark:bg-gray-800 dark:text-gray-500'
+                          : 'bg-yellow-100 text-yellow-700 hover:bg-yellow-200 dark:bg-yellow-900/40 dark:text-yellow-300 dark:hover:bg-yellow-800/50'
+                      ]"
+                      :disabled="account.isResetting"
+                      :title="account.isResetting ? '重置中...' : '重置所有异常状态'"
+                      type="button"
+                      @click="resetAccountStatus(account)"
+                    >
+                      <i :class="['i-lucide-redo-2', account.isResetting ? 'animate-spin' : '']" />
+                      <span class="ml-1">重置状态</span>
+                    </button>
+                    <button
+                      :class="[
+                        'rounded px-2.5 py-1 text-sm font-medium transition-colors',
+                        account.isTogglingSchedulable
+                          ? 'cursor-not-allowed bg-gray-100 text-gray-400 dark:bg-gray-800 dark:text-gray-500'
+                          : account.schedulable
+                            ? 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/40 dark:text-orange-300 dark:hover:bg-orange-800/50'
+                            : 'bg-green-100 text-green-700 hover:bg-green-200 dark:bg-green-900/40 dark:text-green-300 dark:hover:bg-green-800/50'
+                      ]"
+                      :disabled="account.isTogglingSchedulable"
+                      :title="account.schedulable ? '点击暂停调度' : '点击启用调度'"
+                      type="button"
+                      @click="toggleSchedulable(account)"
+                    >
+                      <i :class="[account.schedulable ? 'i-lucide-pause' : 'i-lucide-play']" />
+                      <span class="ml-1">{{ account.schedulable ? '暂停调度' : '启用调度' }}</span>
+                    </button>
+                    <button
+                      class="rounded bg-red-100 px-2.5 py-1 text-sm font-medium text-red-700 transition-colors hover:bg-red-200 dark:bg-red-900/40 dark:text-red-300 dark:hover:bg-red-800/50"
                       title="删除账户"
+                      type="button"
                       @click="deleteAccount(account)"
                     >
                       <i class="i-lucide-trash-2" />
@@ -1536,18 +1596,18 @@
               </div>
               <div>
                 <h4
-                  class="cursor-pointer text-sm font-semibold text-gray-900 hover:text-blue-600 dark:hover:text-blue-400"
+                  class="cursor-pointer text-sm font-semibold text-gray-900 hover:text-blue-600 dark:text-gray-100 dark:hover:text-blue-400"
                   title="点击复制"
                   @click.stop="copyText(account.name || account.email)"
                 >
                   {{ account.name || account.email }}
                 </h4>
-                <div class="mt-0.5 flex items-center gap-2">
-                  <span class="text-sm text-gray-500 dark:text-gray-400">{{
-                    account.platform
-                  }}</span>
-                  <span class="text-sm text-gray-400">|</span>
-                  <span class="text-sm text-gray-500 dark:text-gray-400">{{ account.type }}</span>
+                <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-sm text-gray-500 dark:text-gray-400">
+                  <span>{{ getAccountPlatformDisplay(account) }}</span>
+                  <template v-if="getAccountModeDisplay(account)">
+                    <span class="text-gray-400 dark:text-gray-500">·</span>
+                    <span>{{ getAccountModeDisplay(account) }}</span>
+                  </template>
                 </div>
               </div>
             </div>
@@ -1954,36 +2014,22 @@
             <div class="mt-1 break-all">{{ getRoutingBlockReasonSummary(account) }}</div>
           </div>
 
-          <!-- 操作按钮 -->
+          <!-- 操作按钮（与桌面端同序：编辑 -> 非破坏 -> 重置/调度 -> 删除） -->
           <div
-            class="mt-3 flex flex-wrap items-center gap-2 whitespace-nowrap border-t border-gray-100 pt-3"
+            class="mt-3 flex flex-wrap items-center gap-1 whitespace-nowrap border-t border-gray-100 pt-3 dark:border-gray-700"
           >
             <button
-              v-if="showResetButton(account)"
-              class="flex items-center justify-center gap-1 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-800/50"
-              :disabled="account.isResetting"
-              @click="resetAccountStatus(account)"
+              class="flex items-center justify-center gap-1 rounded-lg bg-blue-50 px-3 py-1.5 text-sm text-blue-700 transition-colors hover:bg-blue-100 dark:bg-blue-900/40 dark:text-blue-300 dark:hover:bg-blue-800/50"
+              type="button"
+              @click="editAccount(account)"
             >
-              <i :class="['i-lucide-redo-2', account.isResetting ? 'animate-spin' : '']" />
-              重置
+              <i class="i-lucide-pen-line" />
+              编辑
             </button>
-            <button
-              class="flex items-center justify-center gap-1 rounded-lg px-3 py-2 text-sm transition-colors"
-              :class="
-                account.schedulable
-                  ? 'bg-gray-50 text-gray-600 hover:bg-gray-100'
-                  : 'bg-green-50 text-green-600 hover:bg-green-100'
-              "
-              :disabled="account.isTogglingSchedulable"
-              @click="toggleSchedulable(account)"
-            >
-              <i :class="[account.schedulable ? 'i-lucide-pause' : 'i-lucide-play']" />
-              {{ account.schedulable ? '暂停' : '启用' }}
-            </button>
-
             <button
               v-if="canViewUsage(account)"
-              class="flex items-center justify-center gap-1 rounded-lg bg-indigo-50 px-3 py-2 text-sm text-indigo-600 transition-colors hover:bg-indigo-100"
+              class="flex items-center justify-center gap-1 rounded-lg bg-indigo-50 px-3 py-1.5 text-sm text-indigo-700 transition-colors hover:bg-indigo-100 dark:bg-indigo-900/40 dark:text-indigo-300 dark:hover:bg-indigo-800/50"
+              type="button"
               @click="openAccountUsageModal(account)"
             >
               <i class="i-lucide-chart-line" />
@@ -1991,14 +2037,16 @@
             </button>
             <button
               v-if="canViewUsage(account)"
-              class="flex items-center justify-center gap-1 rounded-lg bg-violet-50 px-3 py-2 text-sm text-violet-600 transition-colors hover:bg-violet-100 dark:bg-violet-900/40 dark:text-violet-300 dark:hover:bg-violet-800/50"
+              class="flex items-center justify-center gap-1 rounded-lg bg-violet-50 px-3 py-1.5 text-sm text-violet-700 transition-colors hover:bg-violet-100 dark:bg-violet-900/40 dark:text-violet-300 dark:hover:bg-violet-800/50"
+              type="button"
               @click="openAccountUsageTimeline(account)"
             >
               <i class="i-lucide-scroll-text" />
-              时间线
+              日志
             </button>
             <button
-              class="flex items-center justify-center gap-1 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 transition-colors hover:bg-red-100 dark:bg-red-900/40 dark:text-red-300 dark:hover:bg-red-800/50"
+              class="flex items-center justify-center gap-1 rounded-lg bg-amber-50 px-3 py-1.5 text-sm text-amber-700 transition-colors hover:bg-amber-100 dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-800/50"
+              type="button"
               @click="openErrorHistory(account)"
             >
               <i class="i-lucide-triangle-alert" />
@@ -2006,32 +2054,49 @@
             </button>
             <button
               v-if="canTestAccount(account)"
-              class="flex items-center justify-center gap-1 rounded-lg bg-cyan-50 px-3 py-2 text-sm text-cyan-600 transition-colors hover:bg-cyan-100 dark:bg-cyan-900/40 dark:text-cyan-300 dark:hover:bg-cyan-800/50"
+              class="flex items-center justify-center gap-1 rounded-lg bg-cyan-50 px-3 py-1.5 text-sm text-cyan-700 transition-colors hover:bg-cyan-100 dark:bg-cyan-900/40 dark:text-cyan-300 dark:hover:bg-cyan-800/50"
+              type="button"
               @click="openAccountTestModal(account)"
             >
               <i class="i-lucide-flask-conical" />
               测试
             </button>
-
             <button
               v-if="canScheduleTest(account)"
-              class="flex items-center justify-center gap-1 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-600 transition-colors hover:bg-amber-100 dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-800/50"
+              class="flex items-center justify-center gap-1 rounded-lg bg-amber-50 px-3 py-1.5 text-sm text-amber-700 transition-colors hover:bg-amber-100 dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-800/50"
+              type="button"
               @click="openScheduledTestModal(account)"
             >
               <i class="i-lucide-clock" />
               定时
             </button>
-
             <button
-              class="rounded-lg bg-gray-50 px-3 py-2 text-sm text-gray-600 transition-colors hover:bg-gray-100"
-              @click="editAccount(account)"
+              v-if="showResetButton(account)"
+              class="flex items-center justify-center gap-1 rounded-lg bg-yellow-50 px-3 py-1.5 text-sm text-yellow-700 transition-colors hover:bg-yellow-100 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-yellow-900/40 dark:text-yellow-300 dark:hover:bg-yellow-800/50"
+              :disabled="account.isResetting"
+              type="button"
+              @click="resetAccountStatus(account)"
             >
-              <i class="i-lucide-pen-line mr-1" />
-              编辑
+              <i :class="['i-lucide-redo-2', account.isResetting ? 'animate-spin' : '']" />
+              重置状态
             </button>
-
             <button
-              class="flex items-center justify-center gap-1 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 transition-colors hover:bg-red-100 dark:bg-red-900/40 dark:text-red-300 dark:hover:bg-red-800/50"
+              class="flex items-center justify-center gap-1 rounded-lg px-3 py-1.5 text-sm transition-colors"
+              :class="
+                account.schedulable
+                  ? 'bg-orange-50 text-orange-700 hover:bg-orange-100 dark:bg-orange-900/40 dark:text-orange-300 dark:hover:bg-orange-800/50'
+                  : 'bg-green-50 text-green-700 hover:bg-green-100 dark:bg-green-900/40 dark:text-green-300 dark:hover:bg-green-800/50'
+              "
+              :disabled="account.isTogglingSchedulable"
+              type="button"
+              @click="toggleSchedulable(account)"
+            >
+              <i :class="[account.schedulable ? 'i-lucide-pause' : 'i-lucide-play']" />
+              {{ account.schedulable ? '暂停调度' : '启用调度' }}
+            </button>
+            <button
+              class="flex items-center justify-center gap-1 rounded-lg bg-red-50 px-3 py-1.5 text-sm text-red-700 transition-colors hover:bg-red-100 dark:bg-red-900/40 dark:text-red-300 dark:hover:bg-red-800/50"
+              type="button"
               @click="deleteAccount(account)"
             >
               <i class="i-lucide-trash-2" />
@@ -2085,6 +2150,7 @@
       :message="confirmOptions.message"
       :show="showConfirmModal"
       :title="confirmOptions.title"
+      :type="confirmOptions.type || 'primary'"
       @cancel="handleCancel"
       @confirm="handleConfirm"
     />
@@ -2160,22 +2226,15 @@
     />
 
     <!-- 账户统计弹窗 -->
-    <ModalTransition>
-    <div
-      v-if="showAccountStatsModal"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-      @click.self="showAccountStatsModal = false"
+    <AppDialog
+      v-model="showAccountStatsModal"
+      icon="i-lucide-bar-chart-3"
+      size="full"
+      title="账户统计汇总"
     >
-      <div class="modal-content max-h-[90vh] w-full max-w-[1200px] overflow-auto rounded-2xl bg-white p-3 sm:p-4 shadow-xl dark:bg-gray-900">
-        <div class="mb-4 flex items-center justify-between">
-          <h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">账户统计汇总</h3>
-          <button class="rounded-full p-2 text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800" type="button" @click="showAccountStatsModal = false">
-            <i class="i-lucide-x" />
-          </button>
-        </div>
       <div class="space-y-4">
         <VirtualTable class="overflow-x-auto" :row-key="stat => stat.platform" :rows="accountStats">
-<table class="w-full border-collapse text-sm" style="min-width: 1000px">
+          <table class="w-full border-collapse text-sm" style="min-width: 1000px">
             <thead class="bg-gray-100 dark:bg-gray-700">
               <tr>
                 <th class="border border-gray-300 px-4 py-2 text-left dark:border-gray-600">
@@ -2200,7 +2259,7 @@
                   限流12-24h
                 </th>
                 <th class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  限流>24h
+                  限流&gt;24h
                 </th>
                 <th class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
                   其他
@@ -2211,7 +2270,49 @@
                   合计
                 </th>
               </tr>
-            <tr class="bg-blue-50 font-bold dark:bg-blue-900/30">
+            </thead>
+            <VirtualTableRows v-slot="{ row: stat }"><tr  :key="stat.platform">
+                <td class="border border-gray-300 px-4 py-2 font-medium dark:border-gray-600">
+                  {{ stat.platformLabel }}
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-green-600 dark:text-green-400">{{ stat.normal }}</span>
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-yellow-600 dark:text-yellow-400">{{ stat.unschedulable }}</span>
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-orange-600 dark:text-orange-400">{{ stat.rateLimit0_1h }}</span>
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-orange-600 dark:text-orange-400">{{ stat.rateLimit1_5h }}</span>
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-orange-600 dark:text-orange-400">{{
+                    stat.rateLimit5_12h
+                  }}</span>
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-orange-600 dark:text-orange-400">{{
+                    stat.rateLimit12_24h
+                  }}</span>
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-orange-600 dark:text-orange-400">{{
+                    stat.rateLimitOver24h
+                  }}</span>
+                </td>
+                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
+                  <span class="text-red-600 dark:text-red-400">{{ stat.other }}</span>
+                </td>
+                <td
+                  class="border border-gray-300 bg-blue-50 px-4 py-2 text-center font-bold dark:border-gray-600 dark:bg-blue-900/30"
+                >
+                  {{ stat.total }}
+                </td>
+              </tr></VirtualTableRows>
+            <tfoot>
+              <tr class="bg-blue-50 font-bold dark:bg-blue-900/30">
                 <td class="border border-gray-300 px-4 py-2 dark:border-gray-600">合计</td>
                 <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
                   <span class="text-green-600 dark:text-green-400">{{
@@ -2254,61 +2355,25 @@
                 <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
                   {{ accountStatsTotal.total }}
                 </td>
-              </tr></thead>
-            <VirtualTableRows v-slot="{ row: stat }"><tr  :key="stat.platform">
-                <td class="border border-gray-300 px-4 py-2 font-medium dark:border-gray-600">
-                  {{ stat.platformLabel }}
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-green-600 dark:text-green-400">{{ stat.normal }}</span>
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-yellow-600 dark:text-yellow-400">{{ stat.unschedulable }}</span>
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-orange-600 dark:text-orange-400">{{ stat.rateLimit0_1h }}</span>
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-orange-600 dark:text-orange-400">{{ stat.rateLimit1_5h }}</span>
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-orange-600 dark:text-orange-400">{{
-                    stat.rateLimit5_12h
-                  }}</span>
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-orange-600 dark:text-orange-400">{{
-                    stat.rateLimit12_24h
-                  }}</span>
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-orange-600 dark:text-orange-400">{{
-                    stat.rateLimitOver24h
-                  }}</span>
-                </td>
-                <td class="border border-gray-300 px-4 py-2 text-center dark:border-gray-600">
-                  <span class="text-red-600 dark:text-red-400">{{ stat.other }}</span>
-                </td>
-                <td
-                  class="border border-gray-300 bg-blue-50 px-4 py-2 text-center font-bold dark:border-gray-600 dark:bg-blue-900/30"
-                >
-                  {{ stat.total }}
-                </td>
-              </tr></VirtualTableRows>
+              </tr>
+            </tfoot>
           </table>
-</VirtualTable>
+        </VirtualTable>
         <p class="text-sm text-gray-500 dark:text-gray-400">
           注：限流时间列表示剩余限流时间在指定范围内的账户数量
         </p>
       </div>
-      </div>
-    </div>
-    </ModalTransition>
+      <template #footer>
+        <button class="btn btn-secondary ml-auto" type="button" @click="showAccountStatsModal = false">
+          关闭
+        </button>
+      </template>
+    </AppDialog>
   </div>
 </template>
 
 <script setup>
-import ModalTransition from '@/components/common/modal_transition.vue'
+import AppDialog from '@/components/common/app_dialog.vue'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import VirtualTable from '@/components/common/virtual_table.vue'
@@ -2338,14 +2403,74 @@ import AppTooltip from '@/components/common/app_tooltip.vue'
 
 // 确认弹窗状态
 const showConfirmModal = ref(false)
-const confirmOptions = ref({ title: '', message: '', confirmText: '继续', cancelText: '取消' })
+const confirmOptions = ref({
+  title: '',
+  message: '',
+  confirmText: '继续',
+  cancelText: '取消',
+  type: 'primary'
+})
 let confirmResolve = null
-const showConfirm = (title, message, confirmText = '继续', cancelText = '取消') => {
+const showConfirm = (
+  title,
+  message,
+  confirmText = '继续',
+  cancelText = '取消',
+  type = 'primary'
+) => {
   return new Promise((resolve) => {
-    confirmOptions.value = { title, message, confirmText, cancelText }
+    confirmOptions.value = { title, message, confirmText, cancelText, type }
     confirmResolve = resolve
     showConfirmModal.value = true
   })
+}
+
+const ACCOUNT_PLATFORM_LABELS = {
+  claude: 'Claude OAuth',
+  'claude-oauth': 'Claude OAuth',
+  'claude-console': 'Claude Console',
+  gemini: 'Gemini OAuth',
+  'gemini-api': 'Gemini API',
+  openai: 'OpenAI OAuth',
+  'openai-responses': 'OpenAI Responses',
+  azure_openai: 'Azure OpenAI',
+  bedrock: 'AWS Bedrock',
+  ccr: 'CCR Relay',
+  droid: 'Droid',
+  grok: 'Grok'
+}
+
+const getAccountPlatformDisplay = (account) => {
+  if (account?.platform === 'gemini' && account?.oauthProvider === 'antigravity') {
+    return 'Antigravity OAuth'
+  }
+  return ACCOUNT_PLATFORM_LABELS[account?.platform] || account?.platform || '未知平台'
+}
+
+const getAccountModeDisplay = (account) => {
+  const modeMap = { dedicated: '专属', group: '分组调度', shared: '共享' }
+  return modeMap[account?.accountType] || ''
+}
+
+const hasActiveAccountFilters = computed(
+  () =>
+    Boolean(searchKeyword.value.trim()) ||
+    statusFilter.value !== 'all' ||
+    groupFilter.value !== 'all' ||
+    groupTypeFilter.value !== 'all'
+)
+
+const resetAccountFilters = () => {
+  searchKeyword.value = ''
+  statusFilter.value = 'all'
+  groupFilter.value = 'all'
+  groupTypeFilter.value = 'all'
+  currentPage.value = 1
+}
+
+const clearAccountSelection = () => {
+  selectedAccounts.value = []
+  updateSelectAllState()
 }
 const handleConfirm = () => {
   showConfirmModal.value = false
@@ -2830,13 +2955,13 @@ const closeAccountUsageModal = () => {
   selectedAccountForUsage.value = null
 }
 
-// 账户请求时间线 dialog
+// 账户请求日志 dialog
 const showAccountUsageTimelineDialog = ref(false)
 const timelineAccount = ref(null)
 
 const openAccountUsageTimeline = (account) => {
   if (!canViewUsage(account)) {
-    showToast('该账户类型暂不支持查看时间线', 'warning')
+    showToast('该账户类型暂不支持查看请求日志', 'warning')
     return
   }
   if (!account?.id) {
@@ -4176,7 +4301,7 @@ const deleteAccount = async (account) => {
   }
   confirmMessage += '\n\n此操作不可恢复。'
 
-  const confirmed = await showConfirm('删除账户', confirmMessage, '删除', '取消')
+  const confirmed = await showConfirm('删除账户', confirmMessage, '删除', '取消', 'danger')
 
   if (!confirmed) return
 
@@ -4239,7 +4364,7 @@ const batchDeleteAccounts = async () => {
 
   confirmMessage += '\n\n请再次确认是否继续。'
 
-  const confirmed = await showConfirm('批量删除账户', confirmMessage, '删除', '取消')
+  const confirmed = await showConfirm('批量删除账户', confirmMessage, '删除', '取消', 'danger')
   if (!confirmed) return
 
   let successCount = 0
@@ -4327,9 +4452,10 @@ const resolveEndpointByPlatform = (mapping, platform, id) => {
 const resetAccountStatus = async (account) => {
   if (account.isResetting) return
 
+  const accountLabel = account.name || account.email || account.id
   const confirmed = await showConfirm(
     '重置账户状态',
-    '确定要重置此账户的所有异常状态吗？这将清除限流状态、401错误计数等所有异常标记。',
+    `确定要重置账户“${accountLabel}”的所有异常状态吗？这将清除限流状态、401错误计数等所有异常标记。`,
     '确定重置',
     '取消',
     'warning'
@@ -5496,7 +5622,7 @@ onUnmounted(() => {
 .account-name-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .account-name-line > div { flex: 1 1 150px; min-width: 0; }
 .account-name-line > span { flex-shrink: 0; white-space: nowrap; }
-.account-id-copy { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); text-align: left; font-size: 14px; }
+.account-id-copy { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); text-align: left; font-size: var(--base-font-size, 14px); }
 .accounts-container .table-container .name-column { min-width: 240px; }
 .accounts-container .table-container .name-column .min-w-0 { width: 100%; }
 
@@ -5547,10 +5673,11 @@ onUnmounted(() => {
   min-height: 0;
 }
 
-/* 防止表格内容溢出，保证横向滚动 */
+/* 防止表格内容溢出，保证横向滚动；separate 避免 sticky 固定列边框错位 */
 .table-container table {
   min-width: 1400px;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   table-layout: auto;
 }
 
@@ -5594,20 +5721,24 @@ onUnmounted(() => {
   background-color: rgba(var(--primary-rgb), 0.16) !important;
 }
 
-/* 所有 td 的斑马纹背景 */
-.table-container tbody tr:nth-child(odd) > td {
+/* 所有 td 的斑马纹背景（同时兼容虚拟表独立 tbody） */
+.table-container tbody tr:nth-child(odd) > td,
+.table-container tbody[data-row-parity='0'] > tr > td {
   background-color: #ffffff;
 }
 
-.table-container tbody tr:nth-child(even) > td {
+.table-container tbody tr:nth-child(even) > td,
+.table-container tbody[data-row-parity='1'] > tr > td {
   background-color: #f9fafb;
 }
 
-.dark .table-container tbody tr:nth-child(odd) > td {
+.dark .table-container tbody tr:nth-child(odd) > td,
+.dark .table-container tbody[data-row-parity='0'] > tr > td {
   background-color: var(--bg-gradient-start);
 }
 
-.dark .table-container tbody tr:nth-child(even) > td {
+.dark .table-container tbody tr:nth-child(even) > td,
+.dark .table-container tbody[data-row-parity='1'] > tr > td {
   background-color: var(--bg-gradient-mid);
 }
 
@@ -5678,7 +5809,7 @@ table td.operations-column,
   flex-wrap: wrap;
   justify-content: flex-start;
   align-items: center;
-  gap: 0.375rem;
+  gap: 4px;
 }
 .table-container td > .flex:not(.flex-col),
 table td > .flex:not(.flex-col) {

@@ -1,10 +1,14 @@
 <template>
   <ModalTransition @after-leave="onClosed">
-    <div v-if="visible" class="modal fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div
+      v-if="visible"
+      class="modal fixed inset-0 z-50 flex items-center justify-center p-4"
+      @click.self="requestClose"
+    >
       <div
-        class="modal-content mx-auto flex max-h-[90vh] w-full max-w-2xl flex-col p-3 dark:bg-gray-800 sm:p-4"
+        class="modal-content mx-auto flex h-[min(84dvh,760px)] w-full max-w-2xl flex-col p-3 dark:bg-gray-800 sm:p-4"
       >
-        <div class="mb-5 flex items-center justify-between">
+        <div class="mb-4 flex shrink-0 items-center justify-between">
           <div class="min-w-0">
             <div class="flex items-center gap-3">
               <div
@@ -21,14 +25,16 @@
             </div>
           </div>
           <button
+            aria-label="关闭"
             class="text-gray-400 transition-colors hover:text-gray-600 dark:hover:text-gray-200"
+            type="button"
             @click="requestClose"
           >
             <i class="i-lucide-x text-xl" />
           </button>
         </div>
 
-        <div class="modal-scroll-content custom-scrollbar flex-1">
+        <div class="modal-scroll-content custom-scrollbar min-h-0 flex-1">
           <div v-if="loading" class="py-12 text-center">
             <div class="loading-spinner mx-auto" />
             <p class="mt-3 text-sm text-gray-500 dark:text-gray-400">加载变更记录...</p>
@@ -61,7 +67,7 @@
                   <i :class="[actionIcon(item.action), 'mr-1.5']" />
                   {{ actionLabel(item.action) }}
                 </span>
-                <span class="text-sm text-gray-500 dark:text-gray-400">
+                <span class="whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
                   {{ formatDateTime(item.time) }}
                 </span>
               </div>
@@ -75,8 +81,7 @@
               >
                 <span>
                   <i class="i-lucide-user mr-1" />
-                  {{ item.operator || 'system' }}
-                  <span v-if="item.operatorType === 'system'" class="text-gray-400">（系统）</span>
+                  {{ formatOperator(item) }}
                 </span>
               </div>
             </div>
@@ -85,35 +90,24 @@
 
         <div
           v-if="pagination.total > 0"
-          class="mt-4 flex flex-col items-center justify-between gap-3 border-t border-gray-100 pt-4 dark:border-gray-700 sm:flex-row"
+          class="mt-3 shrink-0 border-t border-gray-100 pt-2 dark:border-gray-700"
         >
-          <span class="text-sm text-gray-500 dark:text-gray-400">
-            共 {{ pagination.total }} 条 · 第 {{ pagination.page }} /
-            {{ pagination.totalPages || 1 }} 页
-          </span>
-          <div class="flex items-center gap-2">
-            <button
-              class="rounded-lg border border-gray-200 px-3 py-1.5 text-sm text-gray-600 transition-colors hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
-              :disabled="loading || pagination.page <= 1"
-              type="button"
-              @click="goPage(pagination.page - 1)"
-            >
-              上一页
-            </button>
-            <button
-              class="rounded-lg border border-gray-200 px-3 py-1.5 text-sm text-gray-600 transition-colors hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
-              :disabled="loading || pagination.page >= pagination.totalPages"
-              type="button"
-              @click="goPage(pagination.page + 1)"
-            >
-              下一页
-            </button>
-          </div>
+          <AppPagination
+            v-model:current-page="pagination.page"
+            v-model:page-size="pagination.pageSize"
+            :class="{ 'pointer-events-none opacity-50': loading }"
+            :page-sizes="[20, 50, 100]"
+            :total="pagination.total"
+            @current-change="goPage"
+            @size-change="handleSizeChange"
+          />
         </div>
 
-        <div class="flex shrink-0 items-center gap-2 border-t border-gray-200 pt-3 dark:border-gray-700 mt-4">
+        <div
+          class="mt-3 flex shrink-0 items-center justify-end gap-2 border-t border-gray-200 pt-3 dark:border-gray-700"
+        >
           <button
-            class="inline-flex h-10 flex-1 items-center justify-center rounded-lg bg-gray-100 px-4 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+            class="btn btn-secondary px-5 py-2 text-sm"
             type="button"
             @click="requestClose"
           >
@@ -126,9 +120,11 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, onUnmounted } from 'vue'
 
+import AppPagination from '@/components/common/app_pagination.vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { formatDateTime, showToast } from '@/libs/tools'
 import * as httpApis from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
@@ -155,19 +151,29 @@ const pagination = reactive({
   total: 0,
   totalPages: 0
 })
-
-onMounted(() => {
-  visible.value = true
-  loadHistory(1)
-})
+let loadSeq = 0
+let releaseEsc = null
 
 const requestClose = () => {
   visible.value = false
 }
 const onClosed = () => emit('close')
 
+onMounted(() => {
+  visible.value = true
+  releaseEsc = registerModalEscape(requestClose)
+  loadHistory(1)
+})
+
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
+
 const actionLabel = (action) => {
-  if (action === 'add_cost_limit') return '增加额度'
+  if (action === 'add_cost_limit') return '调整额度'
   if (action === 'extend_expiry') return '延长有效期'
   if (action === 'enable') return '激活'
   if (action === 'disable') return '禁用'
@@ -198,12 +204,26 @@ const actionBadgeClass = (action) => {
   return 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'
 }
 
+const formatOperator = (item) => {
+  const name = item?.operator
+  if (item?.operatorType === 'system') {
+    if (!name || name === 'system') return '系统'
+    return `${name}（系统）`
+  }
+  return name || '系统'
+}
+
 const formatMoney = (value) => {
-  // totalCostLimit <= 0 / 空 = 无限制（与快捷调整弹窗、业务判定一致）
   if (value === null || value === undefined || value === '') return '无限制'
   const number = Number(value)
   if (!Number.isFinite(number) || number <= 0) return '无限制'
   return `$${number}`
+}
+
+const formatDeltaMoney = (value) => {
+  const number = Number(value)
+  if (!Number.isFinite(number) || number === 0) return ''
+  return number > 0 ? `（+$${number}）` : `（-$${Math.abs(number)}）`
 }
 
 const formatExpiry = (value) => {
@@ -217,32 +237,65 @@ const unitLabel = (unit) => {
   return '天'
 }
 
+const FIELD_LABELS = {
+  name: '名称',
+  totalCostLimit: '总额度',
+  dailyCostLimit: '日额度',
+  weeklyCostLimit: '周额度',
+  expiresAt: '过期时间',
+  isActive: '启用状态',
+  concurrencyLimit: '并发限制',
+  rateLimitRequests: '速率限制',
+  description: '备注'
+}
+
+const formatFieldValue = (key, value) => {
+  if (value === null || value === undefined || value === '') return '-'
+  if (key === 'expiresAt') return formatExpiry(value)
+  if (key.endsWith('CostLimit')) return formatMoney(value)
+  if (typeof value === 'boolean') return value ? '是' : '否'
+  return String(value)
+}
+
 const formatChangeSummary = (item) => {
   if (item.action === 'add_cost_limit') {
     const before = item.before?.totalCostLimit
     const after = item.after?.totalCostLimit
-    const amount = item.delta?.amount
-    return `总额度 ${formatMoney(before)} → ${formatMoney(after)}（+${formatMoney(amount)}）`
+    return `总额度 ${formatMoney(before)} → ${formatMoney(after)}${formatDeltaMoney(item.delta?.amount)}`
   }
   if (item.action === 'extend_expiry') {
     const before = formatExpiry(item.before?.expiresAt)
     const after = formatExpiry(item.after?.expiresAt)
     const amount = item.delta?.amount
     const unit = unitLabel(item.delta?.unit)
-    return `过期时间 ${before} → ${after}（+${amount}${unit}）`
+    const suffix = amount ? `（+${amount}${unit}）` : ''
+    return `过期时间 ${before} → ${after}${suffix}`
   }
   if (item.action === 'enable') return '状态：禁用 → 激活'
   if (item.action === 'disable') return '状态：激活 → 禁用'
+  const keys = Array.from(
+    new Set([...Object.keys(item.before || {}), ...Object.keys(item.after || {})])
+  )
+  if (keys.length > 0) {
+    return keys
+      .map(
+        (key) =>
+          `${FIELD_LABELS[key] || key}：${formatFieldValue(key, item.before?.[key])} → ${formatFieldValue(key, item.after?.[key])}`
+      )
+      .join('；')
+  }
   return '配置已更新'
 }
 
 const loadHistory = async (page) => {
+  const seq = ++loadSeq
   loading.value = true
   try {
     const result = await httpApis.getApiKeyChangeHistoryApi(props.keyId, {
       page,
       pageSize: pagination.pageSize
     })
+    if (seq !== loadSeq) return
     if (isOk(result)) {
       items.value = result.data?.items || []
       const pageInfo = result.data?.pagination || {}
@@ -254,14 +307,20 @@ const loadHistory = async (page) => {
       showToast(msgOf(result, '加载变更记录失败'), 'error')
     }
   } catch (error) {
+    if (seq !== loadSeq) return
     showToast('加载变更记录失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
 const goPage = (page) => {
   if (page < 1 || (pagination.totalPages > 0 && page > pagination.totalPages)) return
   loadHistory(page)
+}
+
+const handleSizeChange = () => {
+  pagination.page = 1
+  loadHistory(1)
 }
 </script>

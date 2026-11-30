@@ -8,7 +8,9 @@
       <div
         class="modal-content my-auto flex w-full flex-col overflow-hidden bg-white shadow-xl dark:bg-gray-900"
         :class="
-          isMobileViewport ? 'min-h-[100dvh] max-w-none' : 'max-h-[92vh] max-w-3xl rounded-xl'
+          isMobileViewport
+            ? 'min-h-[100dvh] max-w-none'
+            : 'h-[min(88dvh,860px)] max-w-3xl rounded-xl'
         "
       >
         <!-- 顶栏 -->
@@ -68,7 +70,15 @@
         <!-- 内容 -->
         <div class="min-h-0 flex-1 overflow-y-auto px-3 py-2" :class="{ 'opacity-60': loading }">
           <div
-            v-if="!loading && !detail"
+            v-if="loading && !detail"
+            class="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 text-sm text-gray-500 dark:text-gray-400"
+          >
+            <div class="loading-spinner" />
+            <span>正在加载请求详情...</span>
+          </div>
+
+          <div
+            v-else-if="!loading && !detail"
             class="py-8 text-center text-sm text-gray-500 dark:text-gray-400"
           >
             未找到该请求详情
@@ -183,7 +193,8 @@
                   <span
                     v-if="detail.reasoningSource"
                     class="ml-1 text-gray-500 dark:text-gray-400"
-                    >{{ detail.reasoningSource }}</span
+                    :title="detail.reasoningSource"
+                    >· {{ formatReasoningSource(detail.reasoningSource) }}</span
                   >
                 </dd>
               </div>
@@ -199,9 +210,11 @@
                   >
                     {{ formatServiceTier(detail.serviceTier) }}
                   </span>
-                  <span v-if="detail.serviceTier" class="ml-1 text-gray-500 dark:text-gray-400">{{
-                    detail.serviceTier
-                  }}</span>
+                  <span
+                    v-if="showRawServiceTier"
+                    class="ml-1 text-gray-500 dark:text-gray-400"
+                    >{{ detail.serviceTier }}</span
+                  >
                 </dd>
               </div>
               <div
@@ -234,7 +247,7 @@
                   <button
                     class="font-mono text-sm text-blue-600 hover:underline dark:text-blue-400"
                     type="button"
-                    @click="router.push('/grok-video-tasks')"
+                    @click="goVideoTasks"
                   >
                     {{ detail.videoTaskId }} · 查看任务
                   </button>
@@ -325,7 +338,7 @@
                       合计
                       <span class="ml-1 font-normal text-gray-500 dark:text-gray-400">
                         {{ detail.costRecomputed ? '估算' : '真实' }}
-                        <template v-if="detail.usedFallbackPricing"> · fallback</template>
+                        <template v-if="detail.usedFallbackPricing"> · 回退价表</template>
                       </span>
                     </td>
                     <td
@@ -362,10 +375,34 @@
               <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
                 保存上游用量与本次单价，不包含请求或响应正文。
               </p>
-              <pre
-                v-if="detail.billingAudit"
-                class="mt-2 max-h-[35vh] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-2.5 text-sm text-slate-200"
-                >{{ JSON.stringify(detail.billingAudit, null, 2) }}</pre>
+              <template v-if="detail.billingAudit">
+                <div
+                  v-if="billingAuditSummary.length > 0"
+                  class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 rounded-lg bg-gray-50 px-3 py-2 text-sm dark:bg-gray-800/60 sm:grid-cols-2"
+                >
+                  <div
+                    v-for="item in billingAuditSummary"
+                    :key="item.label"
+                    class="flex items-center justify-between gap-2"
+                  >
+                    <span class="text-gray-500 dark:text-gray-400">{{ item.label }}</span>
+                    <span class="truncate font-mono text-gray-900 dark:text-gray-100">{{
+                      item.value
+                    }}</span>
+                  </div>
+                </div>
+                <details class="mt-2">
+                  <summary
+                    class="cursor-pointer select-none text-sm text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    展开原始计费 JSON
+                  </summary>
+                  <pre
+                    class="mt-2 max-h-[35vh] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-900 p-2.5 text-sm text-slate-200"
+                    >{{ JSON.stringify(detail.billingAudit, null, 2) }}</pre
+                  >
+                </details>
+              </template>
               <p v-else class="mt-2 text-sm text-gray-500 dark:text-gray-400">
                 此记录未保存计费依据。
               </p>
@@ -376,7 +413,9 @@
               <div class="mb-1 flex items-center justify-between gap-2">
                 <p class="text-sm font-medium text-gray-700 dark:text-gray-200">
                   完整 Request Body
-                  <span class="ml-1 text-xs font-normal text-gray-500">敏感字段脱敏</span>
+                  <span class="ml-1 text-sm font-normal text-gray-500 dark:text-gray-400"
+                    >敏感字段已脱敏</span
+                  >
                 </p>
                 <button
                   v-if="hasRequestBodySnapshot"
@@ -412,7 +451,9 @@
               <div class="mb-1 flex items-center justify-between gap-2">
                 <p class="text-sm font-medium text-gray-700 dark:text-gray-200">
                   完整 Response Body
-                  <span class="ml-1 text-xs font-normal text-gray-500">敏感字段脱敏</span>
+                  <span class="ml-1 text-sm font-normal text-gray-500 dark:text-gray-400"
+                    >敏感字段已脱敏</span
+                  >
                 </p>
                 <button
                   v-if="detail.responseBodySnapshot"
@@ -447,6 +488,7 @@ import { useRouter } from 'vue-router'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import { getRequestDetailApi } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
+import { registerModalEscape } from '@/libs/modal_escape'
 import { showToast, formatNumber, copyText } from '@/libs/tools'
 import { formatLocalDateTime } from '@/libs/time'
 
@@ -682,6 +724,63 @@ const formattedResponseSnapshot = computed(() => {
 
 const emitClose = () => emit('close')
 
+const goVideoTasks = () => {
+  emitClose()
+  router.push('/grok-video-tasks')
+}
+
+const billingAuditSummary = computed(() => {
+  const audit = detail.value?.billingAudit
+  if (!audit || typeof audit !== 'object') return []
+  const rows = []
+  if (audit.model || audit.pricingModel) {
+    rows.push({ label: '计费模型', value: audit.pricingModel || audit.model })
+  }
+  if (audit.pricingSource || audit.source) {
+    rows.push({ label: '价表来源', value: audit.pricingSource || audit.source })
+  }
+  if (audit.multiplier != null) {
+    rows.push({ label: '计费倍率', value: `${audit.multiplier}x` })
+  }
+  if (audit.serviceTier) {
+    rows.push({ label: '服务档位', value: formatServiceTier(audit.serviceTier) || audit.serviceTier })
+  }
+  if (audit.baseCost != null) {
+    rows.push({ label: '基础价表费用', value: formatCost(audit.baseCost) })
+  }
+  if (audit.billedCost != null || audit.cost != null) {
+    rows.push({ label: '客户扣费', value: formatCost(audit.billedCost ?? audit.cost) })
+  }
+  if (audit.realCost != null) {
+    rows.push({ label: '上游实付/成本', value: formatCost(audit.realCost) })
+  }
+  if (audit.currency) {
+    rows.push({ label: '币种', value: audit.currency })
+  }
+  return rows
+})
+
+const showRawServiceTier = computed(() => {
+  const raw = detail.value?.serviceTier
+  if (typeof raw !== 'string' || !raw.trim()) return false
+  const formatted = formatServiceTier(raw)
+  return formatted && formatted.toLowerCase() !== raw.trim().toLowerCase()
+})
+
+const REASONING_SOURCE_LABELS = {
+  request: '请求参数',
+  body: '请求体',
+  header: '请求头',
+  model: '模型默认',
+  response: '上游响应',
+  usage: '用量字段',
+  inferred: '自动推断',
+  default: '默认配置'
+}
+
+const formatReasoningSource = (source) =>
+  REASONING_SOURCE_LABELS[String(source || '').trim().toLowerCase()] || source
+
 const fetchDetail = async () => {
   if (!props.show || !props.requestId) {
     return
@@ -717,13 +816,7 @@ const copySnapshot = async () => {
     showToast('没有可复制的快照', 'info')
     return
   }
-
-  try {
-    await navigator.clipboard.writeText(formattedSnapshot.value)
-    showToast('已复制请求快照', 'success')
-  } catch (_error) {
-    showToast('复制失败，请手动复制', 'error')
-  }
+  await copyText(formattedSnapshot.value, '已复制请求快照')
 }
 
 const copyResponseSnapshot = async () => {
@@ -731,12 +824,7 @@ const copyResponseSnapshot = async () => {
     showToast('没有可复制的响应快照', 'info')
     return
   }
-  try {
-    await navigator.clipboard.writeText(formattedResponseSnapshot.value)
-    showToast('已复制响应快照', 'success')
-  } catch (_error) {
-    showToast('复制失败，请手动复制', 'error')
-  }
+  await copyText(formattedResponseSnapshot.value, '已复制响应快照')
 }
 
 const formatDate = (value) => formatLocalDateTime(value) || '-'
@@ -797,14 +885,22 @@ watch(
   { immediate: true }
 )
 
+let releaseEsc = null
 watch(
   () => props.show,
   (visible) => {
-    if (!visible) {
+    if (visible) {
+      if (!releaseEsc) releaseEsc = registerModalEscape(emitClose)
+    } else {
+      if (releaseEsc) {
+        releaseEsc()
+        releaseEsc = null
+      }
       detail.value = null
       bodyPreviewEnabled.value = false
     }
-  }
+  },
+  { immediate: true }
 )
 
 onMounted(() => {
@@ -813,6 +909,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
   window.removeEventListener('resize', syncViewportState)
 })
 </script>

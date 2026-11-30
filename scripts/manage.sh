@@ -73,6 +73,46 @@ detect_os() {
     fi
 }
 
+# 安全加载 .env（支持引号、空格、CRLF，避免 xargs 拆分注入）
+load_dotenv_file() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            ''|\#*) continue ;;
+        esac
+        if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            local key="${BASH_REMATCH[1]}"
+            local val="${BASH_REMATCH[2]}"
+            if [[ "$val" =~ ^\"(.*)\"$ ]]; then val="${BASH_REMATCH[1]}"; fi
+            if [[ "$val" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
+            if [ -z "${!key+x}" ] || [ -z "${!key}" ]; then
+                export "${key}=${val}"
+            fi
+        fi
+    done < "$file"
+}
+
+# Redis 探测助手（通过 REDISCLI_AUTH 传递密码，避免命令行单引号转义错误与泄露）
+redis_ping() {
+    local host="${1:-$REDIS_HOST}"
+    local port="${2:-${REDIS_PORT:-6379}}"
+    local password="${3:-$REDIS_PASSWORD}"
+    local args=()
+    if [ -n "$host" ]; then
+        args+=(-h "$host")
+    fi
+    if [ -n "$port" ]; then
+        args+=(-p "$port")
+    fi
+    if [ -n "$password" ]; then
+        REDISCLI_AUTH="$password" redis-cli "${args[@]}" --no-auth-warning ping 2>/dev/null | grep -q "PONG"
+    else
+        redis-cli "${args[@]}" --no-auth-warning ping 2>/dev/null | grep -q "PONG"
+    fi
+}
+
 # 检查命令是否存在
 command_exists() {
     command -v "$1" >/dev/null 2>&1
@@ -340,12 +380,18 @@ install_dependencies() {
         print_success "Node.js 版本检查通过: $(node -v)"
     fi
     
-    # 检查 npm
-    if ! command_exists npm; then
-        print_error "npm 未安装"
+    # 检查 pnpm
+    if ! command_exists pnpm; then
+        if command_exists corepack; then
+            print_info "启用 corepack 以提供 pnpm..."
+            corepack enable >/dev/null 2>&1 || true
+        fi
+    fi
+    if ! command_exists pnpm; then
+        print_error "pnpm 未安装，请先运行: corepack enable 或安装 pnpm"
         return 1
     else
-        print_success "npm 版本: $(npm -v)"
+        print_success "pnpm 版本: $(pnpm -v)"
     fi
     
     return 0
@@ -373,12 +419,7 @@ check_redis() {
     # 测试Redis连接
     print_info "测试 Redis 连接..."
     if command_exists redis-cli; then
-        local redis_args=(-h "$REDIS_HOST" -p "$REDIS_PORT")
-        if [ -n "$REDIS_PASSWORD" ]; then
-            redis_args+=(-a "$REDIS_PASSWORD")
-        fi
-
-        if redis-cli "${redis_args[@]}" ping 2>/dev/null | grep -q "PONG"; then
+        if redis_ping "$REDIS_HOST" "$REDIS_PORT" "$REDIS_PASSWORD"; then
             print_success "Redis 连接成功"
             return 0
         else
@@ -515,9 +556,9 @@ install_service() {
     # 进入项目目录
     cd "$APP_DIR"
     
-    # 安装npm依赖
+    # 安装项目依赖
     print_info "安装项目依赖..."
-    npm install
+    pnpm install
     
     # 确保脚本有执行权限（仅在权限不正确时设置）
     if [ -f "$APP_DIR/scripts/manage.sh" ] && [ ! -x "$APP_DIR/scripts/manage.sh" ]; then
@@ -554,9 +595,9 @@ REDIS_PASSWORD=$REDIS_PASSWORD
 LOG_LEVEL=info
 EOF
     
-    # 运行setup命令
+    # 运行 setup 命令
     print_info "运行初始化设置..."
-    npm run setup
+    pnpm run setup
     
     # 获取预构建的前端文件
     print_info "获取预构建的前端文件..."
@@ -595,22 +636,20 @@ EOF
     else
         print_warning "web-dist 分支不存在，尝试本地构建..."
         
-        # 检查是否有 Node.js 和 npm
-        if command_exists npm; then
+        # 检查是否有 Node.js 和 pnpm
+        if command_exists pnpm; then
             # 回退到原始构建方式
             if [ -f "web/admin-spa/package.json" ]; then
                 print_info "开始本地构建前端..."
-                cd web/admin-spa
-                npm install
-                npm run build
-                cd ../..
+                pnpm --dir web/admin-spa install
+                pnpm --dir web/admin-spa run build
                 print_success "前端本地构建完成"
             else
                 print_error "无法找到前端项目文件"
             fi
         else
-            print_error "无法获取前端文件，且本地环境不支持构建"
-            print_info "请确保仓库已正确配置 web-dist 分支"
+            print_error "无法获取前端文件，且本地环境未安装 pnpm"
+            print_info "请安装 pnpm 或确保仓库已正确配置 web-dist 分支"
         fi
     fi
     
@@ -634,10 +673,10 @@ EOF
     
     echo -e "\n${GREEN}服务已成功安装并启动！${NC}"
     echo -e "\n${YELLOW}访问地址：${NC}"
-    echo -e "  本地 Web: ${GREEN}http://localhost:$APP_PORT/web${NC}"
+    echo -e "  本地 Web: ${GREEN}http://localhost:$APP_PORT/admin-next/${NC}"
     echo -e "  本地 API: ${GREEN}http://localhost:$APP_PORT/api/v1${NC}"
     if [ "$public_ip" != "localhost" ]; then
-        echo -e "  公网 Web: ${GREEN}http://$public_ip:$APP_PORT/web${NC}"
+        echo -e "  公网 Web: ${GREEN}http://$public_ip:$APP_PORT/admin-next/${NC}"
         echo -e "  公网 API: ${GREEN}http://$public_ip:$APP_PORT/api/v1${NC}"
     fi
     echo -e "\n${YELLOW}管理命令：${NC}"
@@ -735,7 +774,7 @@ update_service() {
     
     # 更新依赖
     print_info "更新依赖..."
-    npm install
+    pnpm install
     
     # 确保脚本有执行权限（仅在权限不正确时设置）
     if [ -f "$APP_DIR/scripts/manage.sh" ] && [ ! -x "$APP_DIR/scripts/manage.sh" ]; then
@@ -816,22 +855,20 @@ update_service() {
     else
         print_warning "web-dist 分支不存在，尝试本地构建..."
         
-        # 检查是否有 Node.js 和 npm
-        if command_exists npm; then
+        # 检查是否有 Node.js 和 pnpm
+        if command_exists pnpm; then
             # 回退到原始构建方式
             if [ -f "web/admin-spa/package.json" ]; then
                 print_info "开始本地构建前端..."
-                cd web/admin-spa
-                npm install
-                npm run build
-                cd ../..
+                pnpm --dir web/admin-spa install
+                pnpm --dir web/admin-spa run build
                 print_success "前端本地构建完成"
             else
                 print_error "无法找到前端项目文件"
             fi
         else
-            print_error "无法获取前端文件，且本地环境不支持构建"
-            print_info "请确保仓库已正确配置 web-dist 分支"
+            print_error "无法获取前端文件，且本地环境未安装 pnpm"
+            print_info "请安装 pnpm 或确保仓库已正确配置 web-dist 分支"
         fi
     fi
     
@@ -1119,12 +1156,18 @@ update_model_pricing() {
     cd "$APP_DIR"
     
     # 运行更新脚本
-    if npm run update:pricing; then
+    if pnpm run update:pricing; then
         print_success "模型价格数据更新完成"
         
         # 显示更新后的信息
         if [ -f "data/model_pricing.json" ]; then
-            local model_count=$(grep -o '"[^"]*"\s*:' data/model_pricing.json | wc -l)
+            local model_count
+            if command_exists node; then
+                model_count=$(node -e "const d = JSON.parse(require('fs').readFileSync('data/model_pricing.json','utf8')); console.log(Object.keys(d).length)" 2>/dev/null)
+            fi
+            if [ -z "$model_count" ]; then
+                model_count=$(grep -oE '^  "[^"]+":\s*\{' data/model_pricing.json | wc -l | tr -d ' ')
+            fi
             local file_size=$(du -h data/model_pricing.json | cut -f1)
             echo -e "\n更新信息:"
             echo -e "  模型数量: ${GREEN}$model_count${NC}"
@@ -1292,7 +1335,7 @@ switch_branch() {
     # 更新依赖（如果package.json有变化）
     if git diff "$current_branch..$target_branch" --name-only | grep -q "package.json"; then
         print_info "检测到 package.json 变化，更新依赖..."
-        npm install
+        pnpm install
     fi
     
     # 更新前端文件（如果切换到不同版本）
@@ -1415,10 +1458,10 @@ show_status() {
         
         # 显示访问地址
         echo -e "\n访问地址:"
-        echo -e "  本地 Web: ${GREEN}http://localhost:$actual_port/web${NC}"
+        echo -e "  本地 Web: ${GREEN}http://localhost:$actual_port/admin-next/${NC}"
         echo -e "  本地 API: ${GREEN}http://localhost:$actual_port/api/v1${NC}"
         if [ "$public_ip" != "localhost" ]; then
-            echo -e "  公网 Web: ${GREEN}http://$public_ip:$actual_port/web${NC}"
+            echo -e "  公网 Web: ${GREEN}http://$public_ip:$actual_port/admin-next/${NC}"
             echo -e "  公网 API: ${GREEN}http://$public_ip:$actual_port/api/v1${NC}"
         fi
     else
@@ -1435,18 +1478,7 @@ show_status() {
     # Redis状态
     if command_exists redis-cli; then
         echo -e "\nRedis 状态:"
-        local redis_cmd="redis-cli"
-        if [ -n "$REDIS_HOST" ]; then
-            redis_cmd="$redis_cmd -h $REDIS_HOST"
-        fi
-        if [ -n "$REDIS_PORT" ]; then
-            redis_cmd="$redis_cmd -p $REDIS_PORT"
-        fi
-        if [ -n "$REDIS_PASSWORD" ]; then
-            redis_cmd="$redis_cmd -a '$REDIS_PASSWORD'"
-        fi
-        
-        if $redis_cmd ping 2>/dev/null | grep -q "PONG"; then
+        if redis_ping "$REDIS_HOST" "$REDIS_PORT" "$REDIS_PASSWORD"; then
             echo -e "  连接状态: ${GREEN}正常${NC}"
         else
             echo -e "  连接状态: ${RED}异常${NC}"
@@ -1507,9 +1539,9 @@ show_menu() {
             # 获取公网IP
             local public_ip=$(get_public_ip)
             if [ "$public_ip" != "localhost" ]; then
-                echo -e "  公网地址: ${GREEN}http://$public_ip:$actual_port/web${NC}"
+                echo -e "  公网地址: ${GREEN}http://$public_ip:$actual_port/admin-next/${NC}"
             else
-                echo -e "  Web 界面: ${GREEN}http://localhost:$actual_port/web${NC}"
+                echo -e "  Web 界面: ${GREEN}http://localhost:$actual_port/admin-next/${NC}"
             fi
         else
             echo -e "  运行状态: ${RED}未运行${NC}"
@@ -1520,12 +1552,7 @@ show_menu() {
     
     # Redis状态
     if command_exists redis-cli && [ -n "$REDIS_HOST" ]; then
-        local redis_cmd="redis-cli -h $REDIS_HOST -p ${REDIS_PORT:-6379}"
-        if [ -n "$REDIS_PASSWORD" ]; then
-            redis_cmd="$redis_cmd -a '$REDIS_PASSWORD'"
-        fi
-        
-        if $redis_cmd ping 2>/dev/null | grep -q "PONG"; then
+        if redis_ping "$REDIS_HOST" "${REDIS_PORT:-6379}" "$REDIS_PASSWORD"; then
             echo -e "  Redis 状态: ${GREEN}连接正常${NC}"
         else
             echo -e "  Redis 状态: ${RED}连接异常${NC}"
@@ -1589,11 +1616,8 @@ handle_menu_choice() {
                     fi
                 fi
                 
-                # 安装服务
+                # 安装服务（内部已创建软链接）
                 install_service
-                
-                # 创建软链接
-                create_symlink
                 
                 echo -n "按回车键继续..."
                 read
@@ -1823,13 +1847,20 @@ load_config() {
 
     # 6) 加载 .env 配置（如存在）
     if [ -n "$APP_DIR" ] && [ -f "$APP_DIR/.env" ]; then
-        export $(cat "$APP_DIR/.env" | grep -v '^#' | xargs)
-        APP_PORT=$(grep "^PORT=" "$APP_DIR/.env" 2>/dev/null | cut -d'=' -f2)
+        load_dotenv_file "$APP_DIR/.env"
+        APP_PORT="${PORT:-$APP_PORT}"
     fi
 }
 
 # 主函数
 main() {
+    case "$1" in
+        help|-h|--help)
+            show_help
+            exit 0
+            ;;
+    esac
+
     # 检测操作系统
     detect_os
     
@@ -1864,11 +1895,8 @@ main() {
                 fi
             fi
             
-            # 安装服务
+            # 安装服务（内部已创建软链接）
             install_service
-            
-            # 创建软链接
-            create_symlink
             ;;
         update)
             update_service
@@ -1919,6 +1947,7 @@ main() {
             print_error "未知命令: $1"
             echo ""
             show_help
+            exit 1
             ;;
     esac
 }

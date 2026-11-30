@@ -17,10 +17,10 @@
           <span class="ml-2 text-lg font-bold text-gray-900 dark:text-white">Claude Relay</span>
         </div>
         <h2 class="mt-3 text-center text-xl font-extrabold text-gray-900 dark:text-white">
-          User Sign In
+          用户登录
         </h2>
         <p class="mt-1 text-center text-sm text-gray-600 dark:text-gray-400">
-          Sign in to your account to manage your API keys
+          登录您的账号以管理 API Key 与用量统计
         </p>
       </div>
 
@@ -31,7 +31,7 @@
               class="block text-sm font-medium text-gray-700 dark:text-gray-300"
               for="username"
             >
-              Username
+              用户名
             </label>
             <div class="mt-1">
               <input
@@ -41,7 +41,7 @@
                 class="form-input w-full"
                 :disabled="loading"
                 name="username"
-                placeholder="Enter your username"
+                placeholder="请输入用户名"
                 required
                 type="text"
               />
@@ -53,20 +53,29 @@
               class="block text-sm font-medium text-gray-700 dark:text-gray-300"
               for="password"
             >
-              Password
+              密码
             </label>
-            <div class="mt-1">
+            <div class="relative mt-1">
               <input
                 id="password"
                 v-model="form.password"
                 autocomplete="current-password"
-                class="form-input w-full"
+                class="form-input w-full pr-10"
                 :disabled="loading"
                 name="password"
-                placeholder="Enter your password"
+                placeholder="请输入密码"
                 required
-                type="password"
+                :type="showPassword ? 'text' : 'password'"
               />
+              <button
+                :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+                class="absolute inset-y-0 right-0 flex items-center px-3 text-gray-400 transition-colors hover:text-gray-600 dark:text-gray-500 dark:hover:text-gray-300"
+                :disabled="loading"
+                type="button"
+                @click="showPassword = !showPassword"
+              >
+                <i :class="showPassword ? 'i-lucide-eye-off' : 'i-lucide-eye'" />
+              </button>
             </div>
           </div>
 
@@ -96,7 +105,7 @@
                   class="i-lucide-loader-circle h-5 w-5 animate-spin text-white"
                 />
               </span>
-              {{ loading ? 'Signing In...' : 'Sign In' }}
+              {{ loading ? '登录中...' : '登录' }}
             </button>
           </div>
 
@@ -105,7 +114,7 @@
               class="text-sm text-blue-600 hover:text-blue-500 dark:text-blue-400 dark:hover:text-blue-300"
               to="/admin-login"
             >
-              Admin Login
+              管理员登录
             </router-link>
           </div>
         </form>
@@ -127,6 +136,7 @@ const userStore = useUserStore()
 const themeStore = useThemeStore()
 
 const loading = ref(false)
+const showPassword = ref(false)
 const error = ref('')
 
 const form = reactive({
@@ -136,7 +146,7 @@ const form = reactive({
 
 const handleLogin = async () => {
   if (!form.username || !form.password) {
-    error.value = 'Please enter both username and password'
+    error.value = '请输入用户名和密码'
     return
   }
 
@@ -149,11 +159,12 @@ const handleLogin = async () => {
       password: form.password
     })
 
-    showToast('Login successful!', 'success')
+    showToast('登录成功', 'success')
     router.push('/user-dashboard')
   } catch (err) {
     console.error('Login error:', err)
-    error.value = err.response?.data?.message || err.message || 'Login failed'
+    error.value =
+      err.response?.data?.msg || err.response?.data?.message || err.message || '登录失败，请重试'
   } finally {
     loading.value = false
   }

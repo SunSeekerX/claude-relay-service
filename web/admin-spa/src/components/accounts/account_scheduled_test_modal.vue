@@ -189,6 +189,7 @@
 import { ref, watch, onMounted } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import { showToast } from '@/libs/tools'
+import { formatLocalDateTime } from '@/libs/time'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import {
   getModelsApi,
@@ -255,13 +256,7 @@ onMounted(loadModels)
 // 格式化时间戳
 function formatTimestamp(timestamp) {
   if (!timestamp) return '未知'
-  const date = new Date(timestamp)
-  return date.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  })
+  return formatLocalDateTime(timestamp, 'MM-DD HH:mm') || '未知'
 }
 
 // 加载配置（仅 claude 平台支持）

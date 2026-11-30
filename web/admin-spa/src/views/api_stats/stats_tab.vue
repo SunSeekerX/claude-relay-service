@@ -2,7 +2,7 @@
   <div class="stats-query-page tab-content">
     <ApiKeyInput />
     <div class="flex flex-wrap items-center gap-2">
-      <button v-if="apiStatsStore.testApiKey" type="button" class="btn btn-secondary rounded-lg border border-solid px-3 py-2 text-sm" @click="credentialHistory.open()">换 Key 记录</button>
+      <button v-if="apiStatsStore.testApiKey" class="btn btn-secondary rounded-lg border border-solid px-3 py-2 text-sm" type="button" @click="credentialHistory.open()">换 Key 记录</button>
       <RotateKeyModal :api-key="apiStatsStore.testApiKey" mode="key" @rotated="onKeyRotated" />
     </div>
     <CustomerCredentialHistoryModal ref="credentialHistory" :api-key="apiStatsStore.testApiKey" />
@@ -17,7 +17,7 @@
             class="cursor-pointer font-semibold hover:underline"
             title="点击复制"
             @click="copyText(errorKeyMatch.name)"
-            >{{ errorKeyMatch.name }}<i class="i-lucide-copy ml-1 text-xs opacity-70" /></span
+            >{{ errorKeyMatch.name }}<i class="i-lucide-copy ml-1 text-sm opacity-70" /></span
           >" {{ errorKeyMatch.suffix }}
         </template>
         <template v-else>{{ error }}</template>
@@ -60,7 +60,7 @@
                 <i class="i-lucide-infinity text-sm md:text-sm" />
                 全部
               </button>
-              <div v-if="!multiKeyMode" class="relative">
+              <div v-if="!multiKeyMode" ref="testMenuRef" class="relative">
                 <button
                   :class="[
                     'test-btn flex items-center justify-center gap-1 whitespace-nowrap px-3 py-1.5 text-sm font-medium',
@@ -170,7 +170,7 @@
       :show="showUsageTimelineDialog"
       :show-account-column="false"
       :show-account-filter="false"
-      title="API Key 请求详情时间线"
+      title="API Key 请求日志"
       @close="showUsageTimelineDialog = false"
     />
   </div>
@@ -224,6 +224,7 @@ const errorKeyMatch = computed(() => {
 
 const showTestModal = ref(false)
 const showTestMenu = ref(false)
+const testMenuRef = ref(null)
 const testServiceType = ref('claude')
 const testRouteFormat = computed(() => ({ claude: 'claude-messages', gemini: 'gemini-generate', openai: 'openai-responses' })[testServiceType.value])
 const defaultTestRoute = computed(() => {
@@ -306,17 +307,27 @@ const openUsageTimeline = () => {
 }
 
 const handleClickOutside = (event) => {
-  if (showTestMenu.value && !event.target.closest('.relative')) {
+  if (showTestMenu.value && !testMenuRef.value?.contains(event.target)) {
+    showTestMenu.value = false
+  }
+}
+
+const handleEscapeKey = (event) => {
+  if (event.key === 'Escape' && showTestMenu.value) {
+    event.preventDefault()
+    event.stopPropagation()
     showTestMenu.value = false
   }
 }
 
 onMounted(() => {
   document.addEventListener('click', handleClickOutside)
+  document.addEventListener('keydown', handleEscapeKey)
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('keydown', handleEscapeKey)
 })
 </script>
 
@@ -334,7 +345,7 @@ onUnmounted(() => {
   grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
-:global(html.dark) .stats-query-page {
+html.dark .stats-query-page {
   --usage-input: #86d3a7;
   --usage-output: #93c5fd;
   --usage-thinking: #b8b0fb;
@@ -428,7 +439,7 @@ onUnmounted(() => {
   border: 1px solid var(--border-color);
 }
 
-:global(html.dark) .period-btn:not(.active) {
+html.dark .period-btn:not(.active) {
   color: #e5e7eb;
   background: rgba(55, 65, 81, 0.4);
   border: 1px solid rgba(75, 85, 99, 0.5);
@@ -440,7 +451,7 @@ onUnmounted(() => {
   border-color: rgba(209, 213, 219, 0.8);
 }
 
-:global(html.dark) .period-btn:not(.active):hover {
+html.dark .period-btn:not(.active):hover {
   background: rgba(75, 85, 99, 0.6);
   color: #ffffff;
   border-color: rgba(107, 114, 128, 0.8);
@@ -516,7 +527,7 @@ onUnmounted(() => {
   z-index: 1;
 }
 
-:global(.dark) .glass-strong {
+.dark .glass-strong {
   box-shadow:
     0 25px 50px -12px rgba(0, 0, 0, 0.7),
     0 0 0 1px rgba(55, 65, 81, 0.3),

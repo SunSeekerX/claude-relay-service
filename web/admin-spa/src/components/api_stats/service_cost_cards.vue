@@ -85,6 +85,7 @@ const serviceLabels = {
   claude: 'Claude',
   codex: 'Codex',
   gemini: 'Gemini',
+  grok: 'Grok',
   droid: 'Droid',
   bedrock: 'Bedrock',
   azure: 'Azure',
@@ -99,6 +100,7 @@ const getServiceFromModel = (model) => {
     return 'claude'
   if (m.includes('gpt') || m.includes('o1') || m.includes('o3') || m.includes('o4')) return 'codex'
   if (m.includes('gemini')) return 'gemini'
+  if (m.includes('grok')) return 'grok'
   if (m.includes('droid') || m.includes('factory')) return 'droid'
   if (m.includes('bedrock') || m.includes('amazon')) return 'bedrock'
   if (m.includes('azure')) return 'azure'
@@ -222,7 +224,7 @@ const formatCost = (cost) => {
 }
 .service-cost-heading > span,
 .service-cost-empty {
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
   color: var(--text-secondary);
 }
 .service-cost-row {
@@ -232,7 +234,7 @@ const formatCost = (cost) => {
   gap: 12px;
   padding: 9px 0;
   border-top: 1px solid var(--divider-color);
-  font-size: 14px;
+  font-size: var(--base-font-size, 14px);
 }
 .service-name {
   display: flex;

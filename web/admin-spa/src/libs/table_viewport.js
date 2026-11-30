@@ -10,6 +10,8 @@ const hasFixedHeight = element => {
   if (!element) return false
   const height = element.computedStyleMap?.().get('height')?.toString()
   if (height != null && height !== 'auto') return !height.includes('%') || element === document.documentElement || hasFixedHeight(element.parentElement)
+  const inlineHeight = element.style?.height
+  if (inlineHeight && inlineHeight !== 'auto') return !inlineHeight.includes('%') || hasFixedHeight(element.parentElement)
   const parent = element.parentElement
   const style = getComputedStyle(element)
   const parentStyle = parent && getComputedStyle(parent)
@@ -25,18 +27,48 @@ const contentBottom = (element, style) => {
   return Infinity
 }
 
+const followingSiblingsHeight = (parent, child) => {
+  const style = getComputedStyle(parent)
+  if (!style.display.includes('flex') || !style.flexDirection.startsWith('column')) return 0
+  const gap = Number.parseFloat(style.rowGap) || 0
+  let height = 0
+  for (let sibling = child.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+    const siblingStyle = getComputedStyle(sibling)
+    if (siblingStyle.display === 'none' || siblingStyle.position === 'absolute' || siblingStyle.position === 'fixed') continue
+    height += sibling.getBoundingClientRect().height
+      + (Number.parseFloat(siblingStyle.marginTop) || 0)
+      + (Number.parseFloat(siblingStyle.marginBottom) || 0)
+      + gap
+  }
+  return height
+}
+
 export const measureTableAvailableHeight = (element, bottomReserve = 24) => {
   const top = element.getBoundingClientRect().top
-  let available = Infinity
+  const selfMarginBottom = Number.parseFloat(getComputedStyle(element).marginBottom) || 0
+  let containerAvailable = Infinity
   let scrollOffset = 0
+  let afterReserve = selfMarginBottom
+  let child = element
   for (const parent of tableViewportAncestors(element)) {
-    if (parent === document.body) continue
+    if (parent === document.body) {
+      child = parent
+      continue
+    }
+    afterReserve += followingSiblingsHeight(parent, child)
     scrollOffset += parent.scrollTop
     const style = getComputedStyle(parent)
-    if (!/^(auto|scroll|overlay|hidden|clip)$/.test(style.overflowY)) continue
-    const bottom = contentBottom(parent, style)
-    available = Math.min(available, bottom - top - scrollOffset)
+    if (/^(auto|scroll|overlay|hidden|clip)$/.test(style.overflowY)) {
+      const bottom = contentBottom(parent, style)
+      if (Number.isFinite(bottom)) {
+        containerAvailable = Math.min(containerAvailable, bottom - top - scrollOffset - afterReserve)
+      }
+    }
+    child = parent
   }
-  available = Math.min(available, window.innerHeight - top - scrollOffset - window.scrollY)
-  return Math.max(0, Math.floor(available - bottomReserve))
+  const viewportAvailable = window.innerHeight - top - scrollOffset - window.scrollY
+  const available = Number.isFinite(containerAvailable)
+    ? Math.min(containerAvailable, viewportAvailable)
+    : viewportAvailable - bottomReserve
+  return Math.max(0, Math.floor(available))
 }

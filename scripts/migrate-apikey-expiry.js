@@ -1,60 +1,78 @@
 #!/usr/bin/env node
-import { redis } from '../src/infra/redis.js'
-import { apiKeyService } from '../src/modules/apikey/apikey_service.js'
-import { logger } from '../src/common/logger.js'
+import { parseArgs } from 'node:util'
 import readline from 'node:readline'
+import { getCliArgs } from '../src/common/cli_args.js'
 
-/**
- * 数据迁移脚本：为现有 API Key 设置默认有效期
- *
- * 使用方法：
- * node scripts/migrate-apikey-expiry.js [--days=30] [--dry-run]
- *
- * 参数：
- * --days: 设置默认有效期天数（默认30天）
- * --dry-run: 仅模拟运行，不实际修改数据
- */
+const HELP_TEXT = `为未设置过期时间的存量 API Key 批量补齐默认有效期
 
-// 解析命令行参数
-const args = process.argv.slice(2)
-const params = {}
-args.forEach((arg) => {
-  const [key, value] = arg.split('=')
-  params[key.replace('--', '')] = value || true
-})
+用法:
+  pnpm run migrate:apikey-expiry [--days <天数>] [--dry-run]
 
-const DEFAULT_DAYS = params.days ? parseInt(params.days) : 30
-const DRY_RUN = params['dry-run'] === true
+选项:
+  --days <正整数>   默认有效期天数（默认: 30）
+  --dry-run         预览将受影响的 API Key 数量，不写入 Redis
+  -h, --help        显示帮助信息
 
-// 创建 readline 接口用于用户确认
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-})
+示例:
+  pnpm run migrate:apikey-expiry:dry
+  pnpm run migrate:apikey-expiry --days=90
+`
 
-async function askConfirmation(question) {
-  return new Promise((resolve) => {
+const askConfirmation = (question) =>
+  new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
     rl.question(`${question} (yes/no): `, (answer) => {
-      resolve(answer.toLowerCase() === 'yes' || answer.toLowerCase() === 'y')
+      rl.close()
+      resolve(answer.trim().toLowerCase() === 'yes' || answer.trim().toLowerCase() === 'y')
     })
   })
-}
 
 async function migrateApiKeys() {
+  const { values } = parseArgs({
+    args: getCliArgs(),
+    options: {
+      days: { type: 'string', default: '30' },
+      'dry-run': { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  })
+
+  if (values.help) {
+    process.stdout.write(HELP_TEXT)
+    return
+  }
+
+  if (!/^\d+$/.test(values.days.trim())) {
+    console.error(`[参数错误] --days 必须为正整数，当前值: "${values.days}"`)
+    process.exitCode = 2
+    return
+  }
+  const defaultDays = Number.parseInt(values.days, 10)
+  if (defaultDays < 1 || defaultDays > 3650) {
+    console.error(`[参数错误] --days 必须在 1 到 3650 之间，当前值: ${defaultDays}`)
+    process.exitCode = 2
+    return
+  }
+  const dryRun = Boolean(values['dry-run'])
+  const startedAt = Date.now()
+
+  const [{ redis }, { apiKeyService }, { logger }] = await Promise.all([
+    import('../src/infra/redis.js'),
+    import('../src/modules/apikey/apikey_service.js'),
+    import('../src/common/logger.js'),
+  ])
+
   try {
-    logger.info('Starting API Key expiry migration...')
-    logger.info(`Default expiry period: ${DEFAULT_DAYS} days`)
-    logger.info(`Mode: ${DRY_RUN ? 'DRY RUN (no changes will be made)' : 'LIVE RUN'}`)
+    logger.info('开始执行 API Key 有效期迁移...')
+    logger.info(`默认有效期: ${defaultDays} 天`)
+    logger.info(`运行模式: ${dryRun ? '预览 (--dry-run，不写入 Redis)' : '实际写入'}`)
 
-    // 连接 Redis
     await redis.connect()
-    logger.success('Connected to Redis')
+    logger.success('已连接 Redis')
 
-    // 获取所有 API Keys
     const apiKeys = await apiKeyService.getAllApiKeysFast()
-    logger.info(`Found ${apiKeys.length} API Keys in total`)
+    logger.info(`共读取 ${apiKeys.length} 个 API Keys`)
 
-    // 统计信息
     const stats = {
       total: apiKeys.length,
       needsMigration: 0,
@@ -63,128 +81,90 @@ async function migrateApiKeys() {
       errors: 0,
     }
 
-    // 需要迁移的 Keys
     const keysToMigrate = []
 
-    // 分析每个 API Key
     for (const key of apiKeys) {
       if (!key.expiresAt || key.expiresAt === 'null' || key.expiresAt === '') {
         keysToMigrate.push(key)
         stats.needsMigration++
-        logger.info(`API Key "${key.name}" (${key.id}) needs migration`)
       } else {
         stats.alreadyHasExpiry++
-        const expiryDate = new Date(key.expiresAt)
-        logger.info(`API Key "${key.name}" (${key.id}) already has expiry: ${expiryDate.toLocaleString()}`)
       }
     }
 
     if (keysToMigrate.length === 0) {
-      logger.success('No API Keys need migration!')
+      logger.success('所有 API Key 均已有有效期，无需迁移。')
       return
     }
 
-    // 显示迁移摘要
     console.log(`\n${'='.repeat(60)}`)
-    console.log('Migration Summary:')
+    console.log('迁移影响范围摘要')
     console.log('='.repeat(60))
-    console.log(`Total API Keys: ${stats.total}`)
-    console.log(`Already have expiry: ${stats.alreadyHasExpiry}`)
-    console.log(`Need migration: ${stats.needsMigration}`)
-    console.log(`Default expiry: ${DEFAULT_DAYS} days from now`)
+    console.log(`API Key 总数:     ${stats.total}`)
+    console.log(`已有有效期:       ${stats.alreadyHasExpiry}`)
+    console.log(`待补齐有效期:     ${stats.needsMigration}`)
+    console.log(`目标默认有效期:   自当前起 ${defaultDays} 天`)
     console.log(`${'='.repeat(60)}\n`)
 
-    // 如果不是 dry run，请求确认
-    if (!DRY_RUN) {
+    if (!dryRun) {
       const confirmed = await askConfirmation(
-        `This will set expiry dates for ${keysToMigrate.length} API Keys. Continue?`,
+        `确认给 ${keysToMigrate.length} 个 API Key 设置 ${defaultDays} 天有效期吗？`,
       )
 
       if (!confirmed) {
-        logger.warn('Migration cancelled by user')
+        logger.warn('已取消迁移，未修改 Redis 数据')
         return
       }
     }
 
-    // 计算新的过期时间
     const newExpiryDate = new Date()
-    newExpiryDate.setDate(newExpiryDate.getDate() + DEFAULT_DAYS)
+    newExpiryDate.setDate(newExpiryDate.getDate() + defaultDays)
     const newExpiryISO = newExpiryDate.toISOString()
 
-    logger.info(`\nStarting migration... New expiry date: ${newExpiryDate.toLocaleString()}`)
+    logger.info(`目标过期时间: ${newExpiryDate.toLocaleString()}`)
 
-    // 执行迁移
     for (const key of keysToMigrate) {
       try {
-        if (!DRY_RUN) {
-          // 直接更新 Redis 中的数据
-          // 使用 hset 更新单个字段
+        if (!dryRun) {
           await redis.client.hset(`apikey:${key.id}`, 'expiresAt', newExpiryISO)
-          logger.success(`Migrated: "${key.name}" (${key.id})`)
+          logger.success(`已迁移: "${key.name}" (${key.id})`)
         } else {
-          logger.info(`[DRY RUN] Would migrate: "${key.name}" (${key.id})`)
+          logger.info(`[预览] 将迁移: "${key.name}" (${key.id})`)
         }
         stats.migrated++
       } catch (error) {
-        logger.error(`Error migrating "${key.name}" (${key.id}):`, error.message)
+        logger.error(`迁移 "${key.name}" (${key.id}) 失败:`, error.message)
         stats.errors++
       }
     }
 
-    // 显示最终结果
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2)
     console.log(`\n${'='.repeat(60)}`)
-    console.log('Migration Complete!')
+    console.log('迁移完成')
     console.log('='.repeat(60))
-    console.log(`Successfully migrated: ${stats.migrated}`)
-    console.log(`Errors: ${stats.errors}`)
-    console.log(`New expiry date: ${newExpiryDate.toLocaleString()}`)
+    console.log(`${dryRun ? '预计迁移' : '成功迁移'}: ${stats.migrated}`)
+    console.log(`失败数量: ${stats.errors}`)
+    console.log(`目标过期时间: ${newExpiryDate.toLocaleString()}`)
+    console.log(`耗时: ${elapsedSec} 秒`)
     console.log(`${'='.repeat(60)}\n`)
 
-    if (DRY_RUN) {
-      logger.warn('This was a DRY RUN. No actual changes were made.')
-      logger.info('Run without --dry-run flag to apply changes.')
+    if (dryRun) {
+      logger.warn('当前为预览模式（--dry-run），未实际修改任何数据。')
+      logger.info('确认无误后去掉 --dry-run 再次运行即可写入。')
+    } else if (stats.errors > 0) {
+      process.exitCode = 1
     }
   } catch (error) {
-    logger.error('Migration failed:', error)
-    process.exit(1)
+    logger.error('迁移失败:', error)
+    process.exitCode = 1
   } finally {
-    // 清理
-    rl.close()
     await redis.disconnect()
-    logger.info('Disconnected from Redis')
   }
+  // apiKeyService 内部清理定时器会保活事件循环，完成后显式退出
+  process.exit(process.exitCode || 0)
 }
 
-// 显示帮助信息
-if (params.help) {
-  console.log(`
-API Key Expiry Migration Script
-
-This script adds expiry dates to existing API Keys that don't have one.
-
-Usage:
-  node scripts/migrate-apikey-expiry.js [options]
-
-Options:
-  --days=NUMBER    Set default expiry days (default: 30)
-  --dry-run        Simulate the migration without making changes
-  --help           Show this help message
-
-Examples:
-  # Set 30-day expiry for all API Keys without expiry
-  node scripts/migrate-apikey-expiry.js
-
-  # Set 90-day expiry
-  node scripts/migrate-apikey-expiry.js --days=90
-
-  # Test run without making changes
-  node scripts/migrate-apikey-expiry.js --dry-run
-`)
-  process.exit(0)
-}
-
-// 运行迁移
 migrateApiKeys().catch((error) => {
-  logger.error('Unexpected error:', error)
+  console.error('执行异常:', error?.message || error)
   process.exit(1)
 })
