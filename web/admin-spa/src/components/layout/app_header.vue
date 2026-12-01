@@ -18,20 +18,25 @@
           <template #after-title>
             <!-- 版本信息 -->
             <div class="hidden items-center gap-2 md:flex">
-              <span class="font-mono text-sm text-gray-400 dark:text-gray-500 sm:text-sm"
-                >v{{ versionInfo.current || '...' }}</span
+              <button
+                class="font-mono text-sm text-gray-400 transition-colors hover:text-blue-500 dark:text-gray-500 dark:hover:text-blue-400 sm:text-sm"
+                title="前往系统更新中心"
+                type="button"
+                @click="openSystemUpdatePage"
               >
+                v{{ versionInfo.current || '...' }}
+              </button>
               <!-- 更新提示 -->
-              <a
+              <button
                 v-if="versionInfo.hasUpdate"
-                class="inline-flex animate-pulse items-center gap-1 rounded-full border border-green-600 bg-green-500 px-2 py-0.5 text-sm text-white transition-colors hover:bg-green-600"
-                :href="versionInfo.releaseInfo?.htmlUrl || '#'"
-                target="_blank"
-                title="有新版本可用"
+                class="inline-flex items-center gap-1 rounded-full border border-green-600 bg-green-500 px-2 py-0.5 text-sm text-white transition-colors hover:bg-green-600"
+                title="点击前往系统更新中心"
+                type="button"
+                @click="openSystemUpdatePage"
               >
                 <i class="i-lucide-arrow-up text-sm" />
                 <span>新版本</span>
-              </a>
+              </button>
             </div>
           </template>
         </LogoTitle>
@@ -102,13 +107,25 @@
                     >v{{ versionInfo.latest }}</span
                   >
                 </div>
-                <a
-                  class="block w-full rounded-lg bg-green-500 px-3 py-1.5 text-center text-sm text-white transition-colors hover:bg-green-600"
-                  :href="versionInfo.releaseInfo?.htmlUrl || '#'"
-                  target="_blank"
-                >
-                  <i class="i-lucide-external-link mr-1" />查看更新
-                </a>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    class="flex-1 rounded-lg bg-green-500 px-3 py-1.5 text-center text-sm text-white transition-colors hover:bg-green-600"
+                    type="button"
+                    @click="openSystemUpdatePage"
+                  >
+                    <i class="i-lucide-download mr-1" />在线更新
+                  </button>
+                  <a
+                    v-if="versionInfo.releaseInfo?.htmlUrl"
+                    class="rounded-lg border border-gray-300 px-2 py-1.5 text-sm text-gray-600 transition-colors hover:bg-gray-100 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
+                    :href="versionInfo.releaseInfo.htmlUrl"
+                    rel="noreferrer"
+                    target="_blank"
+                    title="在 GitHub 查看 Release"
+                  >
+                    <i class="i-lucide-external-link" />
+                  </a>
+                </div>
               </div>
               <div
                 v-else-if="versionInfo.checkingUpdate"
@@ -446,6 +463,12 @@ const checkForUpdates = async () => {
   } finally {
     versionInfo.value.checkingUpdate = false
   }
+}
+
+// 前往系统更新中心
+const openSystemUpdatePage = () => {
+  userMenuOpen.value = false
+  router.push({ name: 'Settings', params: { section: 'systemUpdate' } })
 }
 
 // 打开修改密码弹窗

@@ -599,12 +599,18 @@ export class ProviderResponsesState {
       }
       raw = this.geminiUsage
       const usage = normalizeGeminiTokenUsage(raw)
+      const thinkingTokens = extractThinkingTokens(raw)
+      const componentTotal = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + thinkingTokens
+      const explicitTotal = Number(raw.totalTokenCount)
       this.usage = {
         input_tokens: usage.inputTokens + usage.cacheReadTokens,
-        output_tokens: usage.outputTokens + extractThinkingTokens(raw),
-        total_tokens: usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + extractThinkingTokens(raw),
+        output_tokens: usage.outputTokens + thinkingTokens,
+        total_tokens:
+          raw.totalTokenCount !== undefined && Number.isFinite(explicitTotal) && explicitTotal >= 0
+            ? Math.trunc(explicitTotal)
+            : componentTotal,
         input_tokens_details: { cached_tokens: usage.cacheReadTokens },
-        output_tokens_details: { reasoning_tokens: extractThinkingTokens(raw) },
+        output_tokens_details: { reasoning_tokens: thinkingTokens },
       }
     } else {
       const previous = this.usage ?? { input_tokens: 0, output_tokens: 0, input_tokens_details: {} }

@@ -534,6 +534,32 @@ export const resetGrokMediaPricingApi = (data = {}, config) =>
 
 // 系统
 export const checkUpdatesApi = () => request({ url: '/admin/check-updates', method: 'GET' })
+export const getSystemUpdateStatusApi = (force = false) =>
+  request({
+    url: '/admin/system-update/status',
+    method: 'GET',
+    ...(force ? { params: { force: '1' } } : {})
+  })
+export const getSystemUpdateReleasesApi = (page = 1, perPage = 30) =>
+  request({
+    url: '/admin/system-update/releases',
+    method: 'GET',
+    params: { page, perPage }
+  })
+export const lookupSystemUpdateReleaseApi = (version) =>
+  request({
+    url: '/admin/system-update/release',
+    method: 'GET',
+    params: { version }
+  })
+export const getSystemUpdateTaskApi = () =>
+  request({ url: '/admin/system-update/task', method: 'GET' })
+export const applySystemUpdateApi = (version) =>
+  request({ url: '/admin/system-update/apply', method: 'POST', data: { version } })
+export const rollbackSystemUpdateApi = (data) =>
+  request({ url: '/admin/system-update/rollback', method: 'POST', data })
+export const dismissSystemRollbackNoticeApi = () =>
+  request({ url: '/admin/system-update/dismiss-rollback', method: 'POST' })
 export const getClaudeCodeVersionApi = () =>
   request({ url: '/admin/claude-code-version', method: 'GET' })
 export const clearClaudeCodeVersionApi = () =>

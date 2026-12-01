@@ -46,14 +46,94 @@ describe('Gemini cumulative usage snapshots', () => {
     state.updateUsage(placeholder)
     expect(state.usage).toMatchObject({ input_tokens: 13, output_tokens: 5, total_tokens: 18 })
   })
-  test('merges partial snapshots, retaining cache and accepting explicit zero', () => {
+  test('merges partial snapshots, retaining cache, accepting explicit zero and recalculating stale totals', () => {
     const next = mergeGeminiUsage(measured, { candidatesTokenCount: 0, thoughtsTokenCount: 0, promptTokenCount: null })
-    expect(next).toEqual({ ...measured, candidatesTokenCount: 0, thoughtsTokenCount: 0 })
+    expect(next).toEqual({ ...measured, candidatesTokenCount: 0, thoughtsTokenCount: 0, totalTokenCount: 13 })
     expect(measured.candidatesTokenCount).toBe(4)
     const state = new ProviderResponsesState('gemini', 'gemini-test', adapter)
     state.updateUsage(measured)
     state.updateUsage({ candidatesTokenCount: 0, thoughtsTokenCount: 0 })
     expect(state.usage).toMatchObject({ input_tokens: 13, output_tokens: 0, total_tokens: 13 })
+
+    // 显式上报 totalTokenCount 时仍尊重上游值
+    const explicitTotal = mergeGeminiUsage(measured, { candidatesTokenCount: 5, totalTokenCount: 25 })
+    expect(explicitTotal.totalTokenCount).toBe(25)
+  })
+
+  test('recalculates total_tokens consistently across Chat, Interactions and Responses after partial candidate update', () => {
+    const partial = { candidatesTokenCount: 5 }
+    expect(mergeGeminiUsage(measured, partial)).toMatchObject({
+      promptTokenCount: 13,
+      cachedContentTokenCount: 3,
+      candidatesTokenCount: 5,
+      thoughtsTokenCount: 1,
+      totalTokenCount: 19,
+    })
+
+    const converter = new GeminiToOpenAIConverter()
+    const chatState = converter.createStreamState()
+    converter.convertStreamEvent({ usageMetadata: measured }, 'gemini-test', chatState)
+    const terminal = converter.convertStreamEvent(
+      { candidates: [{ finishReason: 'STOP' }], usageMetadata: partial },
+      'gemini-test',
+      chatState,
+    )
+    expect(JSON.parse(terminal.slice(6)).usage).toMatchObject({
+      prompt_tokens: 13,
+      completion_tokens: 6,
+      total_tokens: 19,
+    })
+
+    const interaction = createInteractionStreamState({ model: 'gemini-test' })
+    generateContentToInteractionEvents({ usageMetadata: measured }, interaction)
+    const events = generateContentToInteractionEvents(
+      { candidates: [{ finishReason: 'STOP', content: { parts: [] } }], usageMetadata: partial },
+      interaction,
+    )
+    const completed = events.find((event) => event.event_type === 'interaction.completed')
+    expect(completed.interaction.usage).toMatchObject({
+      total_input_tokens: 13,
+      total_output_tokens: 5,
+      total_thought_tokens: 1,
+      total_cached_tokens: 3,
+      total_tokens: 19,
+    })
+
+    const responsesState = new ProviderResponsesState('gemini', 'gemini-test', adapter)
+    responsesState.updateUsage(measured)
+    responsesState.updateUsage(partial)
+    expect(responsesState.usage).toMatchObject({ input_tokens: 13, output_tokens: 6, total_tokens: 19 })
+  })
+
+  test('respects explicit upstream totalTokenCount consistently across Chat, Interactions and Responses', () => {
+    const totalOnly = { totalTokenCount: 23 }
+    expect(mergeGeminiUsage(null, totalOnly)).toEqual({ totalTokenCount: 23 })
+
+    const converter = new GeminiToOpenAIConverter()
+    const chatState = converter.createStreamState()
+    const chatTerminal = converter.convertStreamEvent(
+      { candidates: [{ finishReason: 'STOP' }], usageMetadata: totalOnly },
+      'gemini-test',
+      chatState,
+    )
+    expect(JSON.parse(chatTerminal.slice(6)).usage.total_tokens).toBe(23)
+
+    const interaction = createInteractionStreamState({ model: 'gemini-test' })
+    const interactionEvents = generateContentToInteractionEvents(
+      { candidates: [{ finishReason: 'STOP', content: { parts: [] } }], usageMetadata: totalOnly },
+      interaction,
+    )
+    const completed = interactionEvents.find((event) => event.event_type === 'interaction.completed')
+    expect(completed.interaction.usage.total_tokens).toBe(23)
+
+    const responsesTotalOnly = new ProviderResponsesState('gemini', 'gemini-test', adapter)
+    responsesTotalOnly.updateUsage(totalOnly)
+    expect(responsesTotalOnly.usage).toMatchObject({ input_tokens: 0, output_tokens: 0, total_tokens: 23 })
+
+    const responsesExplicitOverride = new ProviderResponsesState('gemini', 'gemini-test', adapter)
+    responsesExplicitOverride.updateUsage(measured)
+    responsesExplicitOverride.updateUsage({ candidatesTokenCount: 5, totalTokenCount: 25 })
+    expect(responsesExplicitOverride.usage).toMatchObject({ input_tokens: 13, output_tokens: 6, total_tokens: 25 })
   })
   test('Chat and Interactions keep measured usage after an empty trailer', () => {
     const converter = new GeminiToOpenAIConverter()

@@ -34,6 +34,7 @@ import { router as paymentAdminRoutes } from '../payment/payment_admin_routes.js
 import { router as grokVideoRoutes } from './admin_grok_video_routes.js'
 import { router as securityRoutes } from './admin_security_routes.js'
 import { router as settingsRoutes } from './admin_settings_routes.js'
+import { router as systemUpdateRoutes } from '../system_update/system_update_routes.js'
 /**
  * Admin Routes - 主入口文件
  * 导入并挂载所有子路由模块
@@ -74,6 +75,7 @@ router.use('/', paymentAdminRoutes)
 router.use('/', grokVideoRoutes)
 router.use('/', securityRoutes)
 router.use('/', settingsRoutes)
+router.use('/', systemUpdateRoutes)
 
 // 使用相对路径的模块（需要指定基础路径前缀）
 router.use('/account-groups', accountGroupsRoutes)

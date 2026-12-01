@@ -5,6 +5,12 @@ import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 const HTML_SNIFF_RE = /^\s*<(!doctype\s+html|html[\s>])/i
 const XML_SNIFF_RE = /^\s*<\?xml[\s>]|^\s*<[a-zA-Z][\w:.-]*[\s>]/
 const JSONISH_RE = /^\s*[{[]/
+const SSE_HEAD_RE = /^\s*(?:event:|data:|id:|retry:|:)/
+const SSE_JSON_DATA_RE = /(?:^|\r\n|\n|\r)data:\s*[{[]/
+const MAX_SSE_SNIFF_BYTES = 64 * 1024
+
+// DEC_20261201_172327 缺头、text/plain 或误标 application/json 下携带有效 JSON 负载的 SSE 错误帧视为正常协议体
+const looksLikeSseJsonBody = (text) => SSE_HEAD_RE.test(text) && SSE_JSON_DATA_RE.test(text)
 
 // 是否把上游响应视为「非协议体」（不是 JSON/SSE API）
 export const isNonProtocolUpstreamBody = ({ statusCode, contentType, bodyText } = {}) => {
@@ -17,6 +23,7 @@ export const isNonProtocolUpstreamBody = ({ statusCode, contentType, bodyText } 
   const ct = String(contentType || '').toLowerCase()
   const text = typeof bodyText === 'string' ? bodyText : bodyText === null ? '' : String(bodyText)
   const head = text.slice(0, 800)
+  const sseScan = text.length > MAX_SSE_SNIFF_BYTES ? text.slice(0, MAX_SSE_SNIFF_BYTES) : text
 
   const looksLikeApiCt =
     ct.includes('application/json') || ct.includes('text/event-stream') || ct.includes('application/x-ndjson')
@@ -35,20 +42,18 @@ export const isNonProtocolUpstreamBody = ({ statusCode, contentType, bodyText } 
     return true
   }
 
-  // text/plain 或缺 content-type：4xx/5xx 下只要不是 JSON 结构，一律当非协议体
+  // text/plain 或缺 content-type：4xx/5xx 下既不是 JSON 也不是有效 SSE JSON 帧时，一律当非协议体
   // （覆盖任意自定义纯文本错页，不依赖短语白名单）
   if (ct.includes('text/plain') || !ct) {
     if (!head) {
       // 无 body 的 5xx 也视为不可用网关响应
       return status >= 500
     }
-    if (!JSONISH_RE.test(head)) {
-      return true
-    }
+    return !JSONISH_RE.test(head) && !looksLikeSseJsonBody(sseScan)
   }
 
-  // 标成 json 但正文不是 JSON
-  if (ct.includes('application/json') && head && !JSONISH_RE.test(head)) {
+  // 标成 json 但正文既不是 JSON 也不是有效 SSE JSON 帧
+  if (ct.includes('application/json') && head && !JSONISH_RE.test(head) && !looksLikeSseJsonBody(sseScan)) {
     return true
   }
 

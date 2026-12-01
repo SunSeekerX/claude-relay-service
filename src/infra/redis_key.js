@@ -62,6 +62,11 @@ export const RedisKeys = {
     tasks: 'tokenizer:tasks',
     taskLock: 'tokenizer:task_lock',
   },
+  systemUpdate: {
+    releasesCache: 'system_update:releases_cache',
+    taskLock: 'system_update:task_lock',
+    taskState: 'system_update:task_state',
+  },
   // === API Key ===
   apiKey: {
     quickAdjustSettings: 'apikey:settings:quick_adjust', // String(JSON): 快捷调整按钮配置
@@ -593,6 +598,9 @@ export const TTL = {
   emptyMarker: 3600, // 索引空标记 1 小时
   upstreamRateLimit: 300, // 429: 5 分钟(不可配,硬编码)
   requestDetailQuerySnapshot: 30,
+  systemUpdateReleasesCache: 600, // GitHub Releases 列表缓存 10 分钟
+  systemUpdateTaskLock: 300, // 在线更新任务租约 5 分钟
+  systemUpdateTaskState: 3600, // 最近更新任务状态保留 1 小时
 
   // —— 派生(延迟读 config / 参数,逐字保留 fallback) ——
   // 粘性会话: config.session.stickyTtlHours,默认 1 小时

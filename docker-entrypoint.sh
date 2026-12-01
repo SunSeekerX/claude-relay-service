@@ -60,6 +60,14 @@ else
   fi
 fi
 
+# 注入基础镜像信息，供容器内启动守护与在线自更新模块核对底座版本
+export CRS_IMAGE_ROOT="${CRS_IMAGE_ROOT:-/app}"
+if [ -z "$CRS_IMAGE_VERSION" ] && [ -f "$CRS_IMAGE_ROOT/VERSION" ]; then
+  CRS_IMAGE_VERSION="$(tr -d '\r\n' < "$CRS_IMAGE_ROOT/VERSION")"
+  export CRS_IMAGE_VERSION
+fi
+export CRS_RUNTIME_ROOT="${CRS_RUNTIME_ROOT:-$CRS_IMAGE_ROOT/data/runtime}"
+
 # 启动应用
 echo "启动 Claude Relay Service..."
 exec "$@"

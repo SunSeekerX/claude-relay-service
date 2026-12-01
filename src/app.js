@@ -81,8 +81,10 @@ import * as codexResponsesWsBridge from './modules/relay/relay_codex_responses_w
 import { assertModelAccess, createWsModelAccessGuard } from './modules/relay/relay_model_access.js'
 import { responsesWsSessionPool } from './modules/relay/relay_codex_responses_ws_pool.js'
 import { env } from '../config/env.js'
+import { selfUpdateConfig } from '../config/self_update.js'
 import { initTranslatorRegistry } from './modules/relay/translator/relay_translator_index.js'
 import { extractMultipartFormField } from './modules/relay/relay_multipart_form_field.js'
+import { registerGracefulRestartHandler } from './modules/system_update/system_update_lifecycle.js'
 
 const pkgVersion = packageJson.version
 
@@ -529,6 +531,12 @@ export class Application {
             status: 'healthy',
             service: 'claude-relay-service',
             version,
+            runtime: {
+              source: selfUpdateConfig.activeSource,
+              version,
+              imageVersion: selfUpdateConfig.imageVersion,
+              managed: selfUpdateConfig.supervisorManaged,
+            },
             timestamp: new Date().toISOString(),
             uptime: process.uptime(),
             requestResources: this.requestResources.status(),
@@ -1536,7 +1544,12 @@ export class Application {
   }
 
   setupGracefulShutdown() {
-    const shutdown = async (signal) => {
+    let shuttingDown = false
+    const shutdown = async (signal, exitCode = 0) => {
+      if (shuttingDown) {
+        return
+      }
+      shuttingDown = true
       logger.info(`Received ${signal}, starting graceful shutdown...`)
       geminiInteractionsService.stop()
 
@@ -1642,21 +1655,23 @@ export class Application {
           }
 
           logger.success('Graceful shutdown completed')
-          process.exit(0)
+          process.exit(exitCode)
         })
+        this.server.closeIdleConnections?.()
 
         // 强制关闭超时
         setTimeout(() => {
           logger.warn('Forced shutdown due to timeout')
-          process.exit(1)
+          process.exit(exitCode === 0 ? 1 : exitCode)
         }, 10000)
       } else {
-        process.exit(0)
+        process.exit(exitCode)
       }
     }
 
-    process.on('SIGTERM', () => shutdown('SIGTERM'))
-    process.on('SIGINT', () => shutdown('SIGINT'))
+    registerGracefulRestartHandler(() => shutdown('SELF_UPDATE_RESTART', selfUpdateConfig.restartExitCode))
+    process.on('SIGTERM', () => shutdown('SIGTERM', 0))
+    process.on('SIGINT', () => shutdown('SIGINT', 0))
 
     // 处理未捕获异常
     process.on('uncaughtException', (error) => {
@@ -1671,8 +1686,17 @@ export class Application {
   }
 }
 
-// 启动应用（ESM: 直接执行入口时跑 bootstrap）
-const isDirectRun = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
+// 启动应用（ESM: 直接执行入口时跑 bootstrap，兼容软链启动）
+const isDirectRun = (() => {
+  if (!process.argv[1]) {
+    return false
+  }
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href
+  }
+})()
 if (isDirectRun) {
   const app = new Application()
   app.start().catch((error) => {

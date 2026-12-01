@@ -225,7 +225,9 @@ jobs:
         # 2026-08 官方 Active LTS = 24（Krypton）；勿写 lts/*，避免无声跳大版本
         node-version: '24'
         cache: 'pnpm'
-        cache-dependency-path: web/admin-spa/pnpm-lock.yaml
+        cache-dependency-path: |
+          pnpm-lock.yaml
+          web/admin-spa/pnpm-lock.yaml
 
     - name: Build Frontend
       if: steps.check.outputs.needs_bump == 'true'
@@ -511,6 +513,69 @@ jobs:
           org.opencontainers.image.source=https://github.com/${{ github.repository }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
+
+    # DEC_20261201_165758 产出 linux-amd64 在线热更运行包、SHA256SUMS 与 runtime-manifest.json
+    # 严格在 RUNNER_TEMP 内构建与输出，不污染仓库工作树（避免影响后续 checkout web-dist）。
+    # 排在 Point latest 之前：上传失败会触发清理步骤撤掉本次不完整发布。
+    - name: Package and Upload Linux amd64 Runtime Bundle
+      if: steps.check.outputs.needs_bump == 'true'
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        NEW_TAG: ${{ steps.next_version.outputs.new_tag }}
+        NEW_VERSION: ${{ steps.next_version.outputs.new_version }}
+        RELEASE_SHA: ${{ steps.push_tag.outputs.release_sha }}
+      run: |
+        set -euo pipefail
+        DIST_STASH="${RUNNER_TEMP}/web-dist-stash"
+        STAGE_DIR="${RUNNER_TEMP}/runtime-bundle-stage"
+        OUT_DIR="${RUNNER_TEMP}/runtime-bundle-out"
+        rm -rf "$STAGE_DIR" "$OUT_DIR"
+        mkdir -p "$STAGE_DIR/web/admin-spa/dist" "$OUT_DIR"
+
+        cp VERSION package.json pnpm-lock.yaml "$STAGE_DIR/"
+        if [ -f pnpm-workspace.yaml ]; then
+          cp pnpm-workspace.yaml "$STAGE_DIR/"
+        fi
+        cp -r src config resources scripts "$STAGE_DIR/"
+        rm -f "$STAGE_DIR/config/config.js"
+        cp -r "$DIST_STASH"/* "$STAGE_DIR/web/admin-spa/dist/"
+
+        (
+          cd "$STAGE_DIR"
+          CI=true pnpm install --frozen-lockfile --prod
+          node scripts/install_droid_cli.js
+        )
+
+        node scripts/package_runtime_bundle.js \
+          --version "${NEW_VERSION}" \
+          --source-dir "$STAGE_DIR" \
+          --output-dir "$OUT_DIR" \
+          --platform linux \
+          --arch amd64 \
+          --commit "${RELEASE_SHA}" \
+          --node-major 24
+
+        BUNDLE_FILE="${OUT_DIR}/claude-relay-service-v${NEW_VERSION}-linux-amd64.tar.gz"
+        UPLOADED=0
+        for attempt in 1 2 3; do
+          if gh release upload "${NEW_TAG}" \
+            "${BUNDLE_FILE}" \
+            "${OUT_DIR}/SHA256SUMS" \
+            "${OUT_DIR}/runtime-manifest.json" \
+            --clobber; then
+            UPLOADED=1
+            break
+          fi
+          echo "::warning::运行包上传失败（第 ${attempt} 次），5 秒后重试..."
+          sleep 5
+        done
+
+        rm -rf "$STAGE_DIR" "$OUT_DIR"
+
+        if [ "$UPLOADED" -ne 1 ]; then
+          echo "::error::在线运行包上传三次均失败，中止发布并交由清理步骤回滚。"
+          exit 1
+        fi
 
     # 【不能 continue-on-error】。web-dist 不是次要路径：scripts/manage.sh 的安装、更新、
     # 切分支三条流程都从这个分支取预构建前端（见 manage.sh 中 --branch web-dist 的 clone）。

@@ -1587,21 +1587,61 @@ describe('Responses HTTP error cleanup', () => {
       'text/event-stream',
       'event: error\ndata:{"error":{"message":"tool arguments are invalid","code":"invalid_tool_arguments"}}\n\n',
     ],
-  ])('preserves actionable %s errors', async (contentType, body) => {
+    [
+      'text/event-stream',
+      '{"error":{"message":"input exceeds context window","type":"invalid_request_error","code":"context_length_exceeded","param":"input"}}',
+    ],
+    [
+      undefined,
+      'event: error\ndata: {"error":{"message":"input exceeds context window","type":"invalid_request_error","code":"context_length_exceeded","param":"input"}}\n\n',
+    ],
+  ])('preserves actionable %s errors even when content-type mismatches body', async (contentType, body) => {
     openaiResponsesAccountService.getAccount.mockResolvedValueOnce({
       ...account,
       baseApi: 'https://fixture.invalid/v1',
       apiKey: 'fixture-secret',
     })
     const source = Readable.from([Buffer.from(body)])
-    axios.mockResolvedValueOnce({ status: 400, headers: { 'content-type': contentType }, data: source })
+    const headers = contentType ? { 'content-type': contentType } : {}
+    axios.mockResolvedValueOnce({ status: 400, headers, data: source })
     const res = makeResponse()
     const req = makeRequest(res)
     await openaiResponsesRelayService.handleRequest(req, res, account, req.apiKey)
     expect(res.statusCode).toBe(400)
-    expect(res.body.error.message).toContain('tool arguments are invalid')
+    if (body.includes('context_length_exceeded')) {
+      expect(res.body.error.code).toBe('context_length_exceeded')
+      expect(res.body.error.param).toBe('input')
+    } else {
+      expect(res.body.error.message).toContain('tool arguments are invalid')
+    }
     expect(source.destroyed).toBe(true)
     expect(logger.error).toHaveBeenCalledTimes(1)
     expect(markTempUnavailable).not.toHaveBeenCalled()
+  })
+
+  it('parses 429 stream errors for both JSON under text/event-stream and compact SSE frames', async () => {
+    for (const [headers, payload, expectedReset] of [
+      [{ 'content-type': 'text/event-stream' }, '{"error":{"message":"rate limit","resets_in_seconds":42}}', 42],
+      [{}, 'event: error\ndata:{"error":{"message":"rate limit","resets_in_seconds":95}}\n\n', 95],
+    ]) {
+      openaiResponsesAccountService.getAccount.mockResolvedValueOnce({
+        ...account,
+        baseApi: 'https://fixture.invalid/v1',
+        apiKey: 'fixture-secret',
+      })
+      const source = Readable.from([Buffer.from(payload)])
+      axios.mockResolvedValueOnce({ status: 429, headers, data: source })
+      const res = makeResponse()
+      const req = makeRequest(res)
+      req.body.stream = true
+      await openaiResponsesRelayService.handleRequest(req, res, account, req.apiKey)
+      expect(res.statusCode).toBe(429)
+      expect(unifiedOpenAIScheduler.markAccountRateLimited).toHaveBeenLastCalledWith(
+        account.id,
+        'openai-responses',
+        null,
+        expectedReset,
+      )
+    }
   })
 })

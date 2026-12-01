@@ -8,6 +8,13 @@
 // ===
 
 export const RedisLua = {
+  systemUpdate: {
+    compareTaskAndSet: `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+`,
+  },
   apiKeyHistorySnapshot: `
 local event = cjson.decode(ARGV[1])
 local current = redis.call('HGET', KEYS[1], 'apiKey')
@@ -138,7 +145,7 @@ return active and 1 or 0
     unlock: `
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
-`
+`,
   },
   upstreamAuthAlert: `
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]) - tonumber(ARGV[2]))
@@ -167,7 +174,7 @@ for _, key in ipairs(all) do
   count = count - 1
 end
 return 1
-`
+`,
   },
   accountModels: {
     record: `
@@ -209,13 +216,13 @@ elseif exists == 0 then
 end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 return 'ok'
-`
+`,
   },
   tokenizer: {
     renewLock: `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 return redis.call('EXPIRE', KEYS[1], ARGV[2])
-`
+`,
   },
   accountTest: {
     refreshIndex: `

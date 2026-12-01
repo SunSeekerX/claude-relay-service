@@ -108,6 +108,11 @@
             v-if="visitedSections.securityEvents"
             v-show="activeSection === 'securityEvents'"
           />
+          <SystemUpdateSection
+            v-if="visitedSections.systemUpdate"
+            v-show="activeSection === 'systemUpdate'"
+            :active="activeSection === 'systemUpdate'"
+          />
         </div>
       </div>
     </div>
@@ -132,6 +137,7 @@ import TestPromptSettingsSection from '@/components/settings/test_prompt_setting
 import ModelPricingSection from '@/components/settings/model_pricing_section.vue'
 import TranslatorRegistrySection from '@/components/settings/translator_registry_section.vue'
 import TokenizerManagementSection from '@/components/settings/tokenizer_management_section.vue'
+import SystemUpdateSection from '@/components/settings/system_update_section.vue'
 import SecurityEventsView from '@/views/security_events_view.vue'
 
 defineOptions({
@@ -177,7 +183,8 @@ const sectionGroups = [
     tabs: [
       { key: 'testModels', label: '测试模型', icon: 'i-lucide-flask-conical', hint: '连通性测试默认模型' },
       { key: 'testPrompts', label: '访问测试题库', icon: 'i-lucide-list-checks', hint: '测试题目与选题方式' },
-      { key: 'securityEvents', label: '安全事件', icon: 'i-lucide-shield-alert', hint: '管理员登录尝试和限速结果' }
+      { key: 'securityEvents', label: '安全事件', icon: 'i-lucide-shield-alert', hint: '管理员登录尝试和限速结果' },
+      { key: 'systemUpdate', label: '系统更新', icon: 'i-lucide-download', hint: '在线版本更新、历史版本切换与一键回滚' }
     ]
   }
 ]

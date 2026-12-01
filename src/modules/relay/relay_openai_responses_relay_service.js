@@ -1,4 +1,4 @@
-import { readHttpErrorBody } from './relay_http_error_body.js'
+import { readHttpErrorBody, parseHttpErrorBody } from './relay_http_error_body.js'
 import {
   startUpstreamTiming,
   finishUpstreamTiming,
@@ -349,23 +349,10 @@ class OpenAIResponsesRelayService {
         let errorData = rawError
         let parseError = null
         if (typeof rawError === 'string' && !nonProtocol) {
-          try {
-            if (
-              response.headers?.['content-type']?.includes('text/event-stream') ||
-              /^\s*(?:event:|data:)/.test(rawError)
-            ) {
-              const parser = new IncrementalSSEParser()
-              const events = [...parser.feed(rawError), ...parser.finish()]
-              const payload = events.find((event) => event.type === 'data')
-              if (!payload) {
-                throw new Error('Upstream error stream contains no JSON event')
-              }
-              errorData = payload.data
-            } else {
-              errorData = JSON.parse(rawError)
-            }
-          } catch (error) {
-            parseError = summarizeErrorForLog(error)
+          const parsed = parseHttpErrorBody(rawError, response.headers?.['content-type'])
+          errorData = parsed.data
+          if (parsed.parseError) {
+            parseError = summarizeErrorForLog(parsed.parseError)
           }
         }
         const errorContext = upstreamErrorHelper.buildErrorContext({
@@ -984,43 +971,20 @@ class OpenAIResponsesRelayService {
       // 对于429错误，响应可能是JSON或SSE格式
       if (isStream && response.data && typeof response.data.pipe === 'function') {
         await readHttpErrorBody(response, { signal, timeoutMs: this.defaultTimeout })
-        const fullResponse = response.data
-
-        // 尝试解析SSE格式的错误响应
-        if (fullResponse.includes('data: ')) {
-          const lines = fullResponse.split('\n')
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              try {
-                const jsonStr = line.slice(6).trim()
-                if (jsonStr && jsonStr !== '[DONE]') {
-                  errorData = JSON.parse(jsonStr)
-                  break
-                }
-              } catch (e) {
-                // 继续尝试下一行
-              }
-            }
+      }
+      if (typeof response.data === 'string') {
+        const parsed = parseHttpErrorBody(response.data, response.headers?.['content-type'])
+        if (!parsed.parseError && parsed.data && typeof parsed.data === 'object') {
+          errorData = parsed.data
+        } else {
+          if (parsed.parseError) {
+            logger.error('Failed to parse 429 error response:', parsed.parseError)
           }
-        }
-
-        // 如果SSE解析失败，尝试直接解析为JSON
-        if (!errorData) {
-          try {
-            errorData = JSON.parse(fullResponse)
-          } catch (e) {
-            logger.error('Failed to parse 429 error response:', e)
-            // DEC_20260905_162636 禁止日志打上游原文
-            logger.debug('Raw 429 response preview:', extractSafeMessage(fullResponse) || '(empty)')
+          // DEC_20260905_162636 禁止日志打上游原文
+          logger.debug('Raw 429 response preview:', extractSafeMessage(response.data) || '(empty)')
+          if (!isStream) {
+            errorData = { error: { message: extractSafeMessage(response.data) || 'rate limited' } }
           }
-        }
-      } else if (response.data && typeof response.data !== 'object') {
-        // 如果response.data是字符串，尝试解析为JSON
-        try {
-          errorData = JSON.parse(response.data)
-        } catch (e) {
-          logger.error('Failed to parse 429 error response as JSON:', e)
-          errorData = { error: { message: extractSafeMessage(response.data) || 'rate limited' } }
         }
       } else if (response.data && typeof response.data === 'object' && !response.data.pipe) {
         // 非流式响应，且是对象，直接使用

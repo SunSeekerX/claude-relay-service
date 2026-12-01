@@ -17,6 +17,8 @@ import { asyncRoute } from '../../common/route_handler.js'
 import { HttpError, ok, badRequest, notFound } from '../../common/http_result.js'
 import { parseObjectBody } from '../../common/parse_body.js'
 import { requestDetailService } from '../relay/relay_request_detail_service.js'
+import { selfUpdateConfig } from '../../../config/self_update.js'
+import { evaluateSelfUpdateCapability } from '../system_update/system_update_service.js'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
@@ -118,6 +120,7 @@ router.get(
       logger.warn('Could not read VERSION file:', err.message)
     }
 
+    const capability = evaluateSelfUpdateCapability()
     try {
       // 从缓存获取
       const cacheKey = 'version_check_cache'
@@ -138,13 +141,15 @@ router.get(
             hasUpdate, // 实时计算，不用缓存
             releaseInfo: cachedData.releaseInfo,
             cached: true,
+            canSelfUpdate: capability.canSelfUpdate,
+            activeSource: selfUpdateConfig.activeSource,
           }
         }
       }
 
       // 请求 GitHub API
       // 自维护 fork:更新检查指向本仓库 release,避免升级到本版本后被上游版本号误报"有更新"
-      const githubRepo = 'SunSeekerX/claude-relay-service'
+      const { githubRepo } = selfUpdateConfig
       const response = await axios.get(`https://api.github.com/repos/${githubRepo}/releases/latest`, {
         headers: {
           Accept: 'application/vnd.github.v3+json',
@@ -184,6 +189,8 @@ router.get(
         hasUpdate,
         releaseInfo,
         cached: false,
+        canSelfUpdate: capability.canSelfUpdate,
+        activeSource: selfUpdateConfig.activeSource,
       }
     } catch (error) {
       // 改进错误日志记录

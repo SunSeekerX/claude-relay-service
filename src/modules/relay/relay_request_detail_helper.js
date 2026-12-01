@@ -1055,16 +1055,18 @@ export const normalizeOpenAITokenUsage = (usage = {}) => {
   }
 }
 
-const GEMINI_TOKEN_FIELDS = new Set([
+const GEMINI_COMPONENT_TOKEN_FIELDS = new Set([
   'promptTokenCount',
   'cachedContentTokenCount',
   'candidatesTokenCount',
   'thoughtsTokenCount',
-  'totalTokenCount',
   'toolUsePromptTokenCount',
 ])
 
+const GEMINI_TOKEN_FIELDS = new Set([...GEMINI_COMPONENT_TOKEN_FIELDS, 'totalTokenCount'])
+
 // 流中的用量是累计快照；缺失或空尾帧保留上次值，显式 0 仍然有效。
+// DEC_20261201_172327 本帧更新分项但未显式上报 totalTokenCount 时，按合并后的最新分项重算总数。
 export const mergeGeminiUsage = (previous, reported) => {
   if (!reported || typeof reported !== 'object' || Array.isArray(reported)) {
     return previous
@@ -1082,7 +1084,18 @@ export const mergeGeminiUsage = (previous, reported) => {
   if (!fields.some(([key]) => GEMINI_TOKEN_FIELDS.has(key))) {
     return previous
   }
-  return { ...previous, ...Object.fromEntries(fields) }
+  const merged = { ...previous, ...Object.fromEntries(fields) }
+  const hasExplicitTotal = fields.some(([key]) => key === 'totalTokenCount')
+  const hasComponentUpdate = fields.some(([key]) => GEMINI_COMPONENT_TOKEN_FIELDS.has(key))
+  if (!hasExplicitTotal && hasComponentUpdate) {
+    const tokenCount = (value) => Math.max(0, Math.trunc(toFiniteNumber(value) ?? 0))
+    const totalInputTokens =
+      Math.max(tokenCount(merged.promptTokenCount), tokenCount(merged.cachedContentTokenCount)) +
+      tokenCount(merged.toolUsePromptTokenCount)
+    const totalOutputTokens = tokenCount(merged.candidatesTokenCount) + tokenCount(merged.thoughtsTokenCount)
+    merged.totalTokenCount = totalInputTokens + totalOutputTokens
+  }
+  return merged
 }
 
 // Gemini 普通输入包含缓存命中，工具输入另计，candidate 与 thoughts 分开报告。
