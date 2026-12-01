@@ -150,6 +150,26 @@ describe('Gemini OAuth forwarding through the production Code Assist client', ()
     },
   )
 
+  it.each([{}, { promptTokenCount: null }, null])('does not erase real settlement with trailer %j', async (trailer) => {
+    const payload = {
+      candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+      usageMetadata: wireUsage,
+    }
+    axios.mockResolvedValue({ data: Readable.from([Buffer.from(frame(payload) + frame({ usageMetadata: trailer }))]) })
+    const response = await request(app)
+      .post('/chat')
+      .send({ ...body, stream: true })
+    expect(response.status).toBe(200)
+    expect(recordUsage).toHaveBeenCalledTimes(1)
+    expect(recordUsage.mock.calls[0][1]).toMatchObject({
+      input_tokens: 30,
+      cache_read_input_tokens: 20,
+      output_tokens: 7,
+      reasoning_tokens: 3,
+    })
+    expect(response.text).not.toContain('"total_tokens":0')
+  })
+
   it.each([false, true])('retains the selected Antigravity transport and cancellation, stream=%s', async (stream) => {
     account.oauthProvider = 'antigravity'
     const payload = {

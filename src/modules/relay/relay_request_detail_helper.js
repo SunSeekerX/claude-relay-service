@@ -1055,6 +1055,36 @@ export const normalizeOpenAITokenUsage = (usage = {}) => {
   }
 }
 
+const GEMINI_TOKEN_FIELDS = new Set([
+  'promptTokenCount',
+  'cachedContentTokenCount',
+  'candidatesTokenCount',
+  'thoughtsTokenCount',
+  'totalTokenCount',
+  'toolUsePromptTokenCount',
+])
+
+// 流中的用量是累计快照；缺失或空尾帧保留上次值，显式 0 仍然有效。
+export const mergeGeminiUsage = (previous, reported) => {
+  if (!reported || typeof reported !== 'object' || Array.isArray(reported)) {
+    return previous
+  }
+  const fields = Object.entries(reported).filter(([key, value]) => {
+    if (value === undefined || value === null) {
+      return false
+    }
+    if (!GEMINI_TOKEN_FIELDS.has(key)) {
+      return true
+    }
+    const count = toFiniteNumber(value)
+    return count !== null && count >= 0
+  })
+  if (!fields.some(([key]) => GEMINI_TOKEN_FIELDS.has(key))) {
+    return previous
+  }
+  return { ...previous, ...Object.fromEntries(fields) }
+}
+
 // Gemini 普通输入包含缓存命中，工具输入另计，candidate 与 thoughts 分开报告。
 export const normalizeGeminiTokenUsage = (usage = {}) => {
   const tokenCount = (value) => Math.max(0, Math.trunc(toFiniteNumber(value) ?? 0))
@@ -1077,6 +1107,7 @@ export const extractThinkingTokens = (usage = {}) => {
   }
 
   const candidates = [
+    usage.output_tokens_details?.thinking_tokens,
     usage.thinking_tokens,
     usage.thinkingTokens,
     usage.reasoning_tokens,
@@ -1119,6 +1150,12 @@ export const isThinkingAlreadyInOutput = (usage = {}) => {
   }
 
   // OpenAI / Codex / Azure / Grok Responses&Chat：details.reasoning_tokens 是 output 子集
+  if (
+    usage.output_tokens_details?.thinking_tokens !== undefined &&
+    usage.output_tokens_details?.thinking_tokens !== null
+  ) {
+    return true
+  }
   if (
     usage.output_tokens_details?.reasoning_tokens !== undefined &&
     usage.output_tokens_details?.reasoning_tokens !== null

@@ -22,6 +22,7 @@ import { proxyResolver } from '../proxy/proxy_resolver.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import {
   buildGeminiTokenUsagePayload,
+  mergeGeminiUsage,
   normalizeGeminiTokenUsage,
   createRequestDetailMeta,
 } from './relay_request_detail_helper.js'
@@ -597,7 +598,7 @@ export const handleMessages = async (req, res) => {
       const captureUsage = (events) => {
         for (const event of events) {
           if (event.type === 'data' && event.data && typeof event.data === 'object') {
-            totalUsage = event.data.usageMetadata ?? event.data.response?.usageMetadata ?? totalUsage
+            totalUsage = mergeGeminiUsage(totalUsage, event.data.usageMetadata ?? event.data.response?.usageMetadata)
           }
         }
       }
@@ -1937,7 +1938,7 @@ export const handleStreamGenerateContent = async (req, res) => {
               }
 
               if (extractedUsage) {
-                totalUsage = extractedUsage
+                totalUsage = mergeGeminiUsage(totalUsage, extractedUsage)
                 logger.debug('Captured Gemini usage data:', totalUsage)
               }
             } catch (parseError) {
@@ -2593,9 +2594,9 @@ export const handleStandardStreamGenerateContent = async (req, res) => {
           parsed = JSON.parse(dataPayload)
 
           if (parsed.usageMetadata) {
-            totalUsage = parsed.usageMetadata
+            totalUsage = mergeGeminiUsage(totalUsage, parsed.usageMetadata)
           } else if (parsed.response?.usageMetadata) {
-            totalUsage = parsed.response.usageMetadata
+            totalUsage = mergeGeminiUsage(totalUsage, parsed.response.usageMetadata)
           }
 
           processedPayload = JSON.stringify(parsed.response || parsed)
@@ -2621,7 +2622,7 @@ export const handleStandardStreamGenerateContent = async (req, res) => {
         const usage = usageObj.usageMetadata || usageObj.response?.usageMetadata || usageObj.usage
 
         if (usage && typeof usage === 'object') {
-          totalUsage = usage
+          totalUsage = mergeGeminiUsage(totalUsage, usage)
           logger.debug('Captured Gemini usage data (async):', totalUsage)
         }
       } catch (error) {

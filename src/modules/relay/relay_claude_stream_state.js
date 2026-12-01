@@ -51,6 +51,10 @@ const mergeUsage = (previous, reported, includeOutput) => {
   if (typeof reported.speed === 'string' && reported.speed.trim()) {
     next.speed = reported.speed.trim().toLowerCase()
   }
+  const thinking = reported.output_tokens_details?.thinking_tokens
+  if (isTokenCount(thinking)) {
+    next.output_tokens_details = { ...previous.output_tokens_details, thinking_tokens: thinking }
+  }
   return next
 }
 
@@ -93,6 +97,7 @@ export class ClaudeStreamState {
     return {
       ...this.usage,
       ...(this.usage.cache_creation ? { cache_creation: { ...this.usage.cache_creation } } : {}),
+      ...(this.usage.output_tokens_details ? { output_tokens_details: { ...this.usage.output_tokens_details } } : {}),
     }
   }
 

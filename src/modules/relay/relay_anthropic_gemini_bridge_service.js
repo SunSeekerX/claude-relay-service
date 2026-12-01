@@ -9,6 +9,7 @@ import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { getProjectRoot } from '../../common/project_paths.js'
 import {
   buildGeminiTokenUsagePayload,
+  mergeGeminiUsage,
   normalizeGeminiTokenUsage,
   createRequestDetailMeta,
 } from './relay_request_detail_helper.js'
@@ -2536,7 +2537,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
 
         const { usageMetadata: currentUsageMetadata, candidates } = payload || {}
         if (currentUsageMetadata) {
-          usageMetadata = currentUsageMetadata
+          usageMetadata = mergeGeminiUsage(usageMetadata, currentUsageMetadata)
         }
 
         const [candidate] = Array.isArray(candidates) ? candidates : []

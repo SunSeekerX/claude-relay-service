@@ -1,3 +1,4 @@
+import { mergeGeminiUsage } from './relay_request_detail_helper.js'
 /**
  * Gemini 响应格式 → OpenAI Chat Completions 格式转换器
  * 将 Gemini API 的原生响应转为标准 OpenAI chat.completion / chat.completion.chunk 格式
@@ -15,6 +16,7 @@ export const getGeminiPromptBlockReason = (response) => {
 }
 
 export const mapGeminiUsageToOpenAI = (meta) => {
+  meta = mergeGeminiUsage(null, meta)
   if (!meta) {
     return undefined
   }
@@ -41,6 +43,7 @@ export class GeminiToOpenAIConverter {
       functionIndex: 0,
       candidatesWithFunctionCalls: new Set(),
       roleSent: false,
+      usage: null,
     }
   }
 
@@ -205,6 +208,9 @@ export class GeminiToOpenAIConverter {
     // 兼容 v1internal 包裹格式 { response: { candidates: [...] } }
     const data = geminiData.response || geminiData
 
+    const previousUsage = state.usage
+    state.usage = mergeGeminiUsage(previousUsage, data.usageMetadata)
+
     // 更新元数据
     if (data.responseId) {
       state.id = data.responseId
@@ -225,17 +231,17 @@ export class GeminiToOpenAIConverter {
       this._injectRole(state, chunk.choices[0].delta)
       chunk.choices[0].finish_reason = 'content_filter'
       chunk.prompt_feedback = data.promptFeedback
-      const usage = this._mapUsage(data.usageMetadata)
+      const usage = this._mapUsage(state.usage)
       if (usage) {
         chunk.usage = usage
       }
       return [chunk]
     }
-    if (candidates.length === 0 && data.usageMetadata) {
+    if (candidates.length === 0 && state.usage && state.usage !== previousUsage) {
       // 仅 usage 的最终 chunk
       const chunk = this._makeChunk(state, model)
       chunk.choices = []
-      chunk.usage = this._mapUsage(data.usageMetadata)
+      chunk.usage = this._mapUsage(state.usage)
       return [chunk]
     }
 
@@ -313,8 +319,8 @@ export class GeminiToOpenAIConverter {
           chunk.choices[0].finish_reason = this._mapFinishReason(candidate.finishReason)
         }
 
-        if (data.usageMetadata) {
-          chunk.usage = this._mapUsage(data.usageMetadata)
+        if (state.usage) {
+          chunk.usage = this._mapUsage(state.usage)
         }
 
         results.push(chunk)

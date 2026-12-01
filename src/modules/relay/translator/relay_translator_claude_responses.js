@@ -1,3 +1,4 @@
+import { parseLosslessJson } from '../../../common/lossless_json.js'
 // Claude Messages ↔ OpenAI Responses 双向转换（对齐 CLIProxyAPI/sub2api 核心字段）
 import * as thinkingMap from './relay_translator_thinking.js'
 import { mergeClaudeMessageTurns } from '../relay_claude_message_turns.js'
@@ -25,7 +26,7 @@ const safeJsonParse = (text, fallback = {}) => {
     return text ?? fallback
   }
   try {
-    return JSON.parse(text)
+    return parseLosslessJson(text)
   } catch {
     return fallback
   }

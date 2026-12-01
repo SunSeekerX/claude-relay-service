@@ -1,3 +1,4 @@
+import { cloneJsonValue } from '../../common/lossless_json.js'
 import { startUpstreamTiming, finishUpstreamTiming, trackRequestTiming } from '../../common/request_timing.js'
 import { fileURLToPath } from 'node:url'
 import https from 'node:https'
@@ -57,9 +58,6 @@ import { sanitizeClaudeBodyFallbacks } from './translator/relay_translator_body_
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
-
-// structuredClone polyfill for Node < 17
-const safeClone = typeof structuredClone === 'function' ? structuredClone : (obj) => JSON.parse(JSON.stringify(obj))
 
 class ClaudeRelayService {
   constructor() {
@@ -1234,8 +1232,7 @@ class ClaudeRelayService {
       return body
     }
 
-    // 使用 safeClone 替代 JSON.parse(JSON.stringify()) 提升性能
-    const processedBody = safeClone(body)
+    const processedBody = cloneJsonValue(body)
 
     processedBody.messages = this._patchOrphanedToolUse(processedBody.messages)
 

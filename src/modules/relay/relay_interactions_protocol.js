@@ -1,3 +1,4 @@
+import { mergeGeminiUsage } from './relay_request_detail_helper.js'
 import crypto from 'node:crypto'
 
 export const interactionError = (message, code = 'interaction_feature_unsupported', statusCode = 400) =>
@@ -8,8 +9,8 @@ const contentTypes = new Set(['text', 'image', 'audio', 'video', 'document'])
 const safetyCategories = new Map(
   ['hate_speech', 'dangerous_content', 'harassment', 'sexually_explicit', 'jailbreak'].map((type) => [
     type,
-    `HARM_CATEGORY_${type.toUpperCase()}`
-  ])
+    `HARM_CATEGORY_${type.toUpperCase()}`,
+  ]),
 )
 const safetyThresholds = new Set(['block_low_and_above', 'block_medium_and_above', 'block_only_high', 'off'])
 const toolModes = new Set(['auto', 'any', 'none', 'validated'])
@@ -55,12 +56,12 @@ const convertToolChoice = (choice, declarations, hasServerTools) => {
       ...(allowed.mode === undefined ? {} : { mode: allowed.mode.toUpperCase() }),
       ...(allowed.tools === undefined || !['any', 'validated'].includes(allowed.mode)
         ? {}
-        : { allowedFunctionNames: allowed.tools })
+        : { allowedFunctionNames: allowed.tools }),
     },
     functionDeclarations:
       allowed.tools !== undefined && !['any', 'validated'].includes(allowed.mode)
         ? declarations.filter((tool) => allowed.tools.includes(tool.name))
-        : declarations
+        : declarations,
   }
 }
 
@@ -83,7 +84,7 @@ export const assertStatelessInteraction = (body) => {
     'agent_config',
     'environment',
     'environment_id',
-    'webhook_config'
+    'webhook_config',
   ]) {
     if (body[field] !== undefined) {
       throw interactionError(`${field} requires a Gemini API account with native Interactions support`)
@@ -134,8 +135,8 @@ export const interactionToGenerateContent = (body) => {
           parts: parts.map((part) => ({
             ...part,
             thought: true,
-            ...(signature ? { thoughtSignature: signature } : {})
-          }))
+            ...(signature ? { thoughtSignature: signature } : {}),
+          })),
         })
       }
     } else if (step?.type === 'user_input' || step?.type === 'model_output') {
@@ -147,9 +148,9 @@ export const interactionToGenerateContent = (body) => {
         parts: [
           {
             functionCall: { id: step.id, name: step.name, args: step.arguments },
-            ...(signature ? { thoughtSignature: signature } : {})
-          }
-        ]
+            ...(signature ? { thoughtSignature: signature } : {}),
+          },
+        ],
       })
       signature = null
     } else if (step?.type === 'function_result') {
@@ -160,10 +161,10 @@ export const interactionToGenerateContent = (body) => {
             functionResponse: {
               id: step.call_id,
               name: step.name ?? calls.get(step.call_id),
-              response: { output: step.result, ...(step.is_error === undefined ? {} : { is_error: step.is_error }) }
-            }
-          }
-        ]
+              response: { output: step.result, ...(step.is_error === undefined ? {} : { is_error: step.is_error }) },
+            },
+          },
+        ],
       })
     } else {
       throw interactionError(`Unsupported Interactions step: ${step?.type ?? 'unknown'}`)
@@ -180,7 +181,7 @@ export const interactionToGenerateContent = (body) => {
     top_p: 'topP',
     seed: 'seed',
     stop_sequences: 'stopSequences',
-    max_output_tokens: 'maxOutputTokens'
+    max_output_tokens: 'maxOutputTokens',
   })) {
     if (source[from] !== undefined) {
       generationConfig[to] = source[from]
@@ -189,7 +190,7 @@ export const interactionToGenerateContent = (body) => {
   if (source.thinking_level !== undefined || source.thinking_summaries !== undefined) {
     generationConfig.thinkingConfig = {
       ...(source.thinking_level === undefined ? {} : { thinkingLevel: source.thinking_level.toUpperCase() }),
-      ...(source.thinking_summaries === undefined ? {} : { includeThoughts: source.thinking_summaries !== 'none' })
+      ...(source.thinking_summaries === undefined ? {} : { includeThoughts: source.thinking_summaries !== 'none' }),
     }
   }
   for (const field of ['video_config', 'transcription_config', 'structured_speech_config', 'image_config']) {
@@ -238,7 +239,7 @@ export const interactionToGenerateContent = (body) => {
   }
   if (toolChoice) {
     request.toolConfig = {
-      functionCallingConfig: toolChoice.functionCallingConfig
+      functionCallingConfig: toolChoice.functionCallingConfig,
     }
   }
   return { model: body.model, request, stream: body.stream === true }
@@ -250,7 +251,7 @@ export const geminiInteractionUsage = (usage = {}) => ({
   total_thought_tokens: usage.thoughtsTokenCount ?? 0,
   total_cached_tokens: usage.cachedContentTokenCount ?? 0,
   total_tool_use_tokens: usage.toolUsePromptTokenCount ?? 0,
-  total_tokens: usage.totalTokenCount ?? 0
+  total_tokens: usage.totalTokenCount ?? 0,
 })
 
 const interactionStatus = (response) => {
@@ -276,14 +277,14 @@ const fromGeminiPart = (part) => {
       type: 'function_call',
       id: part.functionCall.id ?? `call_${crypto.randomUUID()}`,
       name: part.functionCall.name,
-      arguments: part.functionCall.args ?? {}
+      arguments: part.functionCall.args ?? {},
     }
   }
   if (part.thought || (part.thoughtSignature && part.text === undefined)) {
     return {
       type: 'thought',
       ...(part.thoughtSignature ? { signature: part.thoughtSignature } : {}),
-      summary: part.text === undefined ? [] : [{ type: 'text', text: part.text }]
+      summary: part.text === undefined ? [] : [{ type: 'text', text: part.text }],
     }
   }
   if (part.text !== undefined) {
@@ -301,14 +302,14 @@ const fromGeminiPart = (part) => {
     return {
       type: 'model_output',
       content: [
-        { type, mime_type: media.mimeType, ...(part.inlineData ? { data: media.data } : { uri: media.fileUri }) }
-      ]
+        { type, mime_type: media.mimeType, ...(part.inlineData ? { data: media.data } : { uri: media.fileUri }) },
+      ],
     }
   }
   throw interactionError(
     'The upstream returned an unsupported Gemini content part',
     'unsupported_upstream_content',
-    502
+    502,
   )
 }
 
@@ -323,7 +324,7 @@ export const generateContentToInteraction = (response, options = {}) => {
     updated: time,
     status: interactionStatus(response),
     steps,
-    ...(response.usageMetadata === undefined ? {} : { usage: geminiInteractionUsage(response.usageMetadata) })
+    ...(response.usageMetadata === undefined ? {} : { usage: geminiInteractionUsage(response.usageMetadata) }),
   }
 }
 
@@ -336,7 +337,7 @@ export const createInteractionStreamState = (options = {}) => ({
   steps: [],
   usage: null,
   activeText: null,
-  hasTools: false
+  hasTools: false,
 })
 
 const event = (event_type, payload) => ({ event_type, ...payload })
@@ -359,9 +360,9 @@ export const generateContentToInteractionEvents = (chunk, state) => {
       event('error', {
         error: {
           code: String(chunk.error.code ?? 'upstream_error'),
-          message: chunk.error.message ?? 'Upstream request failed'
-        }
-      })
+          message: chunk.error.message ?? 'Upstream request failed',
+        },
+      }),
     )
     return events
   }
@@ -375,13 +376,13 @@ export const generateContentToInteractionEvents = (chunk, state) => {
           object: 'interaction',
           status: 'in_progress',
           created: state.created,
-          updated: state.created
-        }
-      })
+          updated: state.created,
+        },
+      }),
     )
   }
   if (chunk.usageMetadata !== undefined) {
-    state.usage = chunk.usageMetadata
+    state.usage = mergeGeminiUsage(state.usage, chunk.usageMetadata)
   }
   for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
     const step = fromGeminiPart(part)
@@ -411,7 +412,7 @@ export const generateContentToInteractionEvents = (chunk, state) => {
     const interaction = generateContentToInteraction(chunk, {
       id: state.id,
       model: state.model,
-      created: state.created
+      created: state.created,
     })
     interaction.steps = state.steps
     if (reason === 'STOP' && state.hasTools) {
@@ -434,8 +435,8 @@ export const finishInteractionStream = (state) => {
   closeText(state, events)
   events.push(
     event('error', {
-      error: { code: 'upstream_stream_incomplete', message: 'Upstream stream ended before its terminal event' }
-    })
+      error: { code: 'upstream_stream_incomplete', message: 'Upstream stream ended before its terminal event' },
+    }),
   )
   return events
 }

@@ -9,6 +9,7 @@ const numericFields = new Set([
   'cached_tokens',
   'cache_write_tokens',
   'reasoning_tokens',
+  'thinking_tokens',
   'audio_tokens',
   'image_tokens',
   'text_tokens',
@@ -43,7 +44,7 @@ const numericFields = new Set([
   'x_users_fetched',
   'code_interpreter_calls',
   'file_search_calls',
-  'document_search_calls'
+  'document_search_calls',
 ])
 const nestedFields = new Set([
   'input_tokens_details',
@@ -54,19 +55,24 @@ const nestedFields = new Set([
   'cache_creation',
   'cache_write_tokens_details',
   'server_side_tool_usage_details',
-  'context_details'
+  'context_details',
 ])
 
 export const projectUpstreamUsage = (usage) => {
-  if (!usage || typeof usage !== 'object') {return null}
+  if (!usage || typeof usage !== 'object') {
+    return null
+  }
   const result = {}
   for (const [key, value] of Object.entries(usage)) {
-    if (numericFields.has(key) && typeof value === 'number' && Number.isFinite(value) && value >= 0)
-      {result[key] = value}
-    else if (key === 'cost_in_usd_ticks' && /^\d+$/.test(String(value))) {result[key] = String(value)}
-    else if (nestedFields.has(key)) {
+    if (numericFields.has(key) && typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      result[key] = value
+    } else if (key === 'cost_in_usd_ticks' && /^\d+$/.test(String(value))) {
+      result[key] = String(value)
+    } else if (nestedFields.has(key)) {
       const projected = projectUpstreamUsage(value)
-      if (projected && Object.keys(projected).length > 0) {result[key] = projected}
+      if (projected && Object.keys(projected).length > 0) {
+        result[key] = projected
+      }
     }
   }
   return result
@@ -82,7 +88,7 @@ export const buildBillingAudit = ({
   ratedCost,
   baseCost,
   realCost,
-  protocolTerminal
+  protocolTerminal,
 }) => ({
   schemaVersion: 1,
   model,
@@ -92,21 +98,17 @@ export const buildBillingAudit = ({
   pricingSource: pricingSource ?? null,
   pricingSnapshot: pricing
     ? Object.fromEntries(
-        Object.entries(pricing).filter(
-          ([, value]) => typeof value === 'number' && Number.isFinite(value)
-        )
+        Object.entries(pricing).filter(([, value]) => typeof value === 'number' && Number.isFinite(value)),
       )
     : null,
   toolPriceSnapshot: toolPricing
     ? Object.fromEntries(
-        Object.entries(toolPricing).filter(
-          ([, value]) => typeof value === 'number' && Number.isFinite(value)
-        )
+        Object.entries(toolPricing).filter(([, value]) => typeof value === 'number' && Number.isFinite(value)),
       )
     : null,
   tokenPriceUnit: 'USD per million tokens',
   baseCost,
   realCost,
   ratedCost,
-  effectiveRate: baseCost > 0 ? ratedCost / baseCost : null
+  effectiveRate: baseCost > 0 ? ratedCost / baseCost : null,
 })

@@ -222,12 +222,16 @@ const normalizeAntigravityEnvelope = (envelope) => {
     delete requestPayload.safetySettings
   }
 
-  // 对齐 CLIProxyAPI：有 tools 时默认启用 VALIDATED（除非显式 NONE）
-  if (Array.isArray(requestPayload.tools) && requestPayload.tools.length > 0) {
+  // Claude 的缺省工具模式使用 VALIDATED；显式模式保留用户约束。
+  if (
+    model.toLowerCase().includes('claude') &&
+    Array.isArray(requestPayload.tools) &&
+    requestPayload.tools.length > 0
+  ) {
     const existing = requestPayload?.toolConfig?.functionCallingConfig || null
-    if (existing?.mode !== 'NONE') {
+    if (existing?.mode === undefined || existing?.mode === null) {
       const nextCfg = { ...(existing || {}), mode: 'VALIDATED' }
-      requestPayload.toolConfig = { functionCallingConfig: nextCfg }
+      requestPayload.toolConfig = { ...requestPayload.toolConfig, functionCallingConfig: nextCfg }
     }
   }
 

@@ -7,7 +7,11 @@ import { createStreamBackpressure } from '../../common/stream_helper.js'
 import { buildClientError } from '../../common/client_error_builder.js'
 import * as geminiAccountService from '../account/account_gemini_service.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
-import { buildGeminiTokenUsagePayload, createRequestDetailMeta } from './relay_request_detail_helper.js'
+import {
+  buildGeminiTokenUsagePayload,
+  createRequestDetailMeta,
+  mergeGeminiUsage,
+} from './relay_request_detail_helper.js'
 import { requestDetailService } from './relay_request_detail_service.js'
 import { buildOpenAIChatGeminiRequest } from './relay_openai_gemini_request.js'
 import { GeminiToOpenAIConverter, getGeminiPromptBlockReason } from './relay_gemini_to_openai.js'
@@ -101,7 +105,7 @@ export const relayGeminiChatResponse = async ({
         ? 'content_filter'
         : (data.candidates?.find((item) => item.finishReason)?.finishReason ?? null),
     }
-    await settle(data.usageMetadata, result)
+    await settle(mergeGeminiUsage(null, data.usageMetadata), result)
     if (!res.destroyed && !res.writableEnded) {
       res.json(openaiResponse)
     }
@@ -127,7 +131,7 @@ export const relayGeminiChatResponse = async ({
       }
       const data = event.data.response ?? event.data
       if (data.usageMetadata) {
-        usage = data.usageMetadata
+        usage = mergeGeminiUsage(usage, data.usageMetadata)
       }
       if (data.error) {
         const status = Number(data.error.code)

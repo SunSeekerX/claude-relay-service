@@ -1,3 +1,4 @@
+import { readHttpErrorBody } from './relay_http_error_body.js'
 import {
   startUpstreamTiming,
   finishUpstreamTiming,
@@ -30,7 +31,7 @@ import { getMappedModelName } from '../../common/common_helper.js'
 import { assertOutboundModelAccess, modelAccessErrorBody } from './relay_model_access.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { pricingService } from '../pricing/pricing_service.js'
-import { isNonProtocolUpstreamBody, handleNonProtocolUpstream } from './relay_upstream_protocol_guard.js'
+import { isNonProtocolUpstreamBody } from './relay_upstream_protocol_guard.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
 import { readAudioResponse } from './relay_audio_response.js'
@@ -295,6 +296,7 @@ class OpenAIResponsesRelayService {
           response,
           req.body?.stream,
           sessionHash,
+          abortController.signal,
         )
 
         // 关闭自动防护也要记错误历史（markTempUnavailable skip 时仍留痕）
@@ -334,180 +336,82 @@ class OpenAIResponsesRelayService {
 
       // 处理其他错误状态码
       if (response.status >= 400) {
-        // 处理流式错误响应
-        let errorData = response.data
-        if (response.data && typeof response.data.pipe === 'function') {
-          // 流式响应需要先读取内容
-          const chunks = []
-          await new Promise((resolve) => {
-            response.data.on('data', (chunk) => chunks.push(chunk))
-            response.data.on('end', resolve)
-            response.data.on('error', resolve)
-            setTimeout(resolve, 5000) // 超时保护
-          })
-          const fullResponse = Buffer.concat(chunks).toString()
-
-          // 尝试解析错误响应
+        await readHttpErrorBody(response, {
+          signal: abortController.signal,
+          timeoutMs: requestOptions.timeout,
+        })
+        const rawError = response.data
+        const nonProtocol = isNonProtocolUpstreamBody({
+          statusCode: response.status,
+          contentType: response.headers?.['content-type'],
+          bodyText: typeof rawError === 'string' ? rawError : '',
+        })
+        let errorData = rawError
+        let parseError = null
+        if (typeof rawError === 'string' && !nonProtocol) {
           try {
-            if (fullResponse.includes('data: ')) {
-              // SSE格式
-              const lines = fullResponse.split('\n')
-              for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                  const jsonStr = line.slice(6).trim()
-                  if (jsonStr && jsonStr !== '[DONE]') {
-                    errorData = JSON.parse(jsonStr)
-                    break
-                  }
-                }
+            if (
+              response.headers?.['content-type']?.includes('text/event-stream') ||
+              /^\s*(?:event:|data:)/.test(rawError)
+            ) {
+              const parser = new IncrementalSSEParser()
+              const events = [...parser.feed(rawError), ...parser.finish()]
+              const payload = events.find((event) => event.type === 'data')
+              if (!payload) {
+                throw new Error('Upstream error stream contains no JSON event')
               }
+              errorData = payload.data
             } else {
-              // 普通JSON
-              errorData = JSON.parse(fullResponse)
+              errorData = JSON.parse(rawError)
             }
-          } catch (e) {
-            logger.error('Failed to parse error response:', e)
-            errorData = { error: { message: fullResponse || 'Unknown error' } }
+          } catch (error) {
+            parseError = summarizeErrorForLog(error)
           }
-
-          // HTML/非协议体：断粘性 + temp_unavailable（防粘性连打坏上游）
-          if (
-            isNonProtocolUpstreamBody({
-              statusCode: response.status,
-              contentType: response.headers?.['content-type'],
-              bodyText: fullResponse,
-            })
-          ) {
-            const oaiAutoProtectionDisabled =
-              account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
-            await handleNonProtocolUpstream({
-              accountId: account?.id,
-              accountType: 'openai-responses',
-              sessionHash,
-              statusCode: response.status,
-              disableAutoProtection: oaiAutoProtectionDisabled,
-              errorContext: upstreamErrorHelper.buildErrorContext({
-                url: requestOptions.url,
-                method: requestOptions.method,
-                requestHeaders: requestOptions.headers,
-                requestBody: requestOptions.data,
-                model: req.body?.model,
-                sessionId: sessionHash,
-                responseStatus: response.status,
-                responseHeaders: response.headers,
-                responseBody: fullResponse.slice(0, 500),
-              }),
-              clearSticky: sessionHash ? () => unifiedOpenAIScheduler._deleteSessionMapping(sessionHash) : null,
-            })
-          }
-        } else if (
-          // 非流错误体也可能是 HTML 字符串
-          isNonProtocolUpstreamBody({
-            statusCode: response.status,
-            contentType: response.headers?.['content-type'],
-            bodyText: typeof errorData === 'string' ? errorData : '',
-          })
-        ) {
-          const oaiAutoProtectionDisabled =
-            account?.disableAutoProtection === true || account?.disableAutoProtection === 'true'
-          const preview =
-            typeof errorData === 'string' ? errorData.slice(0, 500) : JSON.stringify(errorData || {}).slice(0, 500)
-          await handleNonProtocolUpstream({
-            accountId: account?.id,
-            accountType: 'openai-responses',
-            sessionHash,
-            statusCode: response.status,
-            disableAutoProtection: oaiAutoProtectionDisabled,
-            errorContext: upstreamErrorHelper.buildErrorContext({
-              url: requestOptions.url,
-              method: requestOptions.method,
-              model: req.body?.model,
-              sessionId: sessionHash,
-              responseStatus: response.status,
-              responseHeaders: response.headers,
-              responseBody: preview,
-            }),
-            clearSticky: sessionHash ? () => unifiedOpenAIScheduler._deleteSessionMapping(sessionHash) : null,
-          })
         }
-
-        // 禁止日志打上游 error 原文
-        // DEC_20260905_155232
-        logger.error('OpenAI-Responses API error', {
-          status: response.status,
-          statusText: response.statusText,
-          message: extractSafeMessage(errorData) || 'upstream error',
+        const errorContext = upstreamErrorHelper.buildErrorContext({
+          url: requestOptions.url,
+          method: requestOptions.method,
+          requestHeaders: requestOptions.headers,
+          requestBody: requestOptions.data,
+          model: req.body?.model,
+          sessionId: sessionHash,
+          responseStatus: response.status,
+          responseHeaders: response.headers,
+          responseBody: errorData,
         })
 
-        if (response.status === 401) {
-          logger.warn(`OpenAI Responses账号认证失败（401错误）for account ${account?.id}`)
+        // DEC_20260905_155232：控制台保留可定位摘要，正文由脱敏错误历史保存。
+        logger.error('OpenAI-Responses API error', {
+          requestId: req.requestId,
+          url: errorContext?.url,
+          accountId: account.id,
+          model: req.body?.model,
+          status: response.status,
+          statusText: response.statusText,
+          contentType: response.headers?.['content-type'],
+          message: nonProtocol
+            ? 'Upstream returned a non-API error body'
+            : (extractSafeMessage(errorData) ?? 'upstream error'),
+          ...(parseError ? { parseError } : {}),
+        })
 
+        if ((nonProtocol || response.status === 401 || response.status >= 500) && account?.id) {
+          // 自动防护开关由统一入口判定；关闭防护时仍保留错误历史。
           try {
-            // 仅临时暂停，不永久禁用
-            const errorContext401 = upstreamErrorHelper.buildErrorContext({
-              url: requestOptions.url,
-              method: requestOptions.method,
-              requestHeaders: requestOptions.headers,
-              requestBody: requestOptions.data,
-              model: req.body?.model,
-              sessionId: sessionHash,
-              responseStatus: 401,
-              responseHeaders: response.headers,
-              responseBody: errorData,
-            })
-            await upstreamErrorHelper
-              .markTempUnavailable(account.id, 'openai-responses', 401, null, errorContext401)
-              .catch(() => {})
-            if (sessionHash) {
-              await unifiedOpenAIScheduler._deleteSessionMapping(sessionHash).catch(() => {})
-            }
-          } catch (markError) {
-            logger.error('Failed to mark OpenAI-Responses account temporarily unavailable after 401:', markError)
-          }
-
-          // 401 走 buildClientError：隐藏我方账户鉴权，禁止 errorData 原文出站
-          // DEC_20260905_155232
-          detachClientDisconnect()
-
-          await releaseAccountConcurrency()
-
-          const clientError = buildClientError({
-            statusCode: 401,
-            protocol: 'openai',
-            upstreamBody: errorData,
-          })
-          {
-            const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
-            return res.status(clientError.statusCode).json(sanitized.payload)
-          }
-        }
-
-        // 处理 5xx 上游错误
-        if (response.status >= 500 && account?.id) {
-          try {
-            const errorContext5xx = upstreamErrorHelper.buildErrorContext({
-              url: requestOptions.url,
-              method: requestOptions.method,
-              requestHeaders: requestOptions.headers,
-              requestBody: requestOptions.data,
-              model: req.body?.model,
-              sessionId: sessionHash,
-              responseStatus: response.status,
-              responseHeaders: response.headers,
-              responseBody: errorData,
-            })
             await upstreamErrorHelper.markTempUnavailable(
               account.id,
               'openai-responses',
               response.status,
               null,
-              errorContext5xx,
+              errorContext,
             )
-            if (sessionHash) {
-              await unifiedOpenAIScheduler._deleteSessionMapping(sessionHash).catch(() => {})
-            }
           } catch (markError) {
-            logger.warn('Failed to mark OpenAI-Responses account temporarily unavailable:', markError)
+            logger.warn('Failed to record OpenAI-Responses account error:', summarizeErrorForLog(markError))
+          }
+          if (sessionHash) {
+            await unifiedOpenAIScheduler
+              ._deleteSessionMapping(sessionHash)
+              .catch((error) => logger.warn('Failed to clear OpenAI-Responses session:', summarizeErrorForLog(error)))
           }
         }
 
@@ -1072,24 +976,15 @@ class OpenAIResponsesRelayService {
   }
 
   // 处理 429 限流错误
-  async _handle429Error(account, response, isStream = false, sessionHash = null) {
+  async _handle429Error(account, response, isStream = false, sessionHash = null, signal = undefined) {
     let resetsInSeconds = null
     let errorData = null
 
     try {
       // 对于429错误，响应可能是JSON或SSE格式
       if (isStream && response.data && typeof response.data.pipe === 'function') {
-        // 流式响应需要先收集数据
-        const chunks = []
-        await new Promise((resolve, reject) => {
-          response.data.on('data', (chunk) => chunks.push(chunk))
-          response.data.on('end', resolve)
-          response.data.on('error', reject)
-          // 设置超时防止无限等待
-          setTimeout(resolve, 5000)
-        })
-
-        const fullResponse = Buffer.concat(chunks).toString()
+        await readHttpErrorBody(response, { signal, timeoutMs: this.defaultTimeout })
+        const fullResponse = response.data
 
         // 尝试解析SSE格式的错误响应
         if (fullResponse.includes('data: ')) {

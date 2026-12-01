@@ -10,26 +10,29 @@ const videoDb = {
   eval: jest.fn().mockResolvedValue(1),
   hgetall: jest.fn(),
   hset: jest.fn(),
-  hdel: jest.fn()
+  hdel: jest.fn(),
 }
 const reserveCost = jest.fn().mockResolvedValue()
 const releaseCostReservation = jest.fn().mockResolvedValue()
-const logger = new Proxy({}, { get: () => jest.fn() })
+const logger = Object.fromEntries(['debug', 'info', 'warn', 'error', 'api', 'success'].map((name) => [name, jest.fn()]))
 const apiKeyService = {
   recordUsage: jest.fn().mockResolvedValue({ realCost: 1, ratedCost: 1 }),
   hasPermission: jest.fn().mockReturnValue(true),
-  calculateRatedCost: jest.fn(async (_key, _service, base) => base * 2)
+  calculateRatedCost: jest.fn(async (_key, _service, base) => base * 2),
 }
 const requestDetailService = {
   captureUnmeteredRequest: jest.fn().mockResolvedValue({ captured: true }),
-  captureRequestDetail: jest.fn().mockResolvedValue({ captured: true })
+  captureRequestDetail: jest.fn().mockResolvedValue({ captured: true }),
 }
 const openaiResponsesAccountService = {
   getAccount: jest.fn(),
   updateAccountUsage: jest.fn().mockResolvedValue(undefined),
   updateUsageQuota: jest.fn().mockResolvedValue(undefined),
 }
-const unifiedOpenAIScheduler = { markAccountRateLimited: jest.fn().mockResolvedValue(undefined) }
+const unifiedOpenAIScheduler = {
+  markAccountRateLimited: jest.fn().mockResolvedValue(undefined),
+  _deleteSessionMapping: jest.fn().mockResolvedValue(),
+}
 const grokAccountService = {
   recordQuotaObservation: jest.fn().mockResolvedValue(undefined),
   markAccountRateLimited: jest.fn().mockResolvedValue(undefined),
@@ -62,15 +65,17 @@ const modules = {
   '../src/common/logger.js': { logger },
   '../src/infra/redis.js': {
     redis: {
-      getClientSafe: () => videoDb, reserveCost, releaseCostReservation,
+      getClientSafe: () => videoDb,
+      reserveCost,
+      releaseCostReservation,
       incrOpenaiResponsesAccountConcurrency: jest.fn().mockResolvedValue(2),
       decrOpenaiResponsesAccountConcurrency: jest.fn().mockResolvedValue(1),
-    }
+    },
   },
   '../src/infra/redis_key.js': {
     RedisKeys: { session: { grokVideoTask: (_key, id) => `fixture-video:${id}` } },
     TTL: { grokVideoTask: 172800, grokVideoSettlementLease: 60 },
-    LIMITS: { responsesContextBytes: 16 * 1024 * 1024 }
+    LIMITS: { responsesContextBytes: 16 * 1024 * 1024 },
   },
   '../src/modules/apikey/apikey_service.js': { apiKeyService },
   '../src/modules/account/account_grok_service.js': { grokAccountService },
@@ -82,7 +87,7 @@ const modules = {
   '../src/modules/account/account_gemini_api_service.js': {
     geminiApiAccountService: {
       getAccount: jest.fn().mockResolvedValue(geminiAccount),
-      markAccountUsed: jest.fn().mockResolvedValue(undefined)
+      markAccountUsed: jest.fn().mockResolvedValue(undefined),
     },
   },
   '../src/modules/relay/relay_grok_scheduler.js': { grokScheduler },
@@ -110,7 +115,10 @@ const modules = {
   },
   '../src/modules/proxy/proxy_helper.js': { ProxyHelper: {} },
   '../src/common/xai_helper.js': {
-    normalizeChatCompletionsBody: (body) => ({ ...body, ...(body.stream ? { stream_options: { ...body.stream_options, include_usage: true } } : {}) }),
+    normalizeChatCompletionsBody: (body) => ({
+      ...body,
+      ...(body.stream ? { stream_options: { ...body.stream_options, include_usage: true } } : {}),
+    }),
     isOfficialBaseUrl: () => true,
     mapModel: (model) => model,
     buildResponsesUrl: (base) => `${base}/responses`,
@@ -123,18 +131,18 @@ const modules = {
   '../src/common/common_helper.js': { getMappedModelName: jest.fn() },
   '../src/modules/pricing/pricing_cost_calculator.js': { CostCalculator: {} },
   '../src/modules/pricing/pricing_service.js': {
-    pricingService: { calculateCost: () => ({ totalCost: 3.25 }) }
+    pricingService: { calculateCost: () => ({ totalCost: 3.25 }) },
   },
   '../src/modules/payment/payment_service_rates_service.js': {
-    serviceRatesService: { getService: () => 'grok' }
+    serviceRatesService: { getService: () => 'grok' },
   },
   '../src/modules/account/account_claude_console_service.js': {
     claudeConsoleAccountService: {
       isAccountRateLimited: jest.fn().mockResolvedValue(false),
       removeAccountRateLimit: jest.fn(),
       isAccountOverloaded: jest.fn().mockResolvedValue(false),
-      removeAccountOverload: jest.fn()
-    }
+      removeAccountOverload: jest.fn(),
+    },
   },
   '../src/modules/user/user_message_queue_service.js': { userMessageQueueService: {} },
   '../src/modules/relay/relay_rate_limit_helper.js': { updateRateLimitCounters: jest.fn() },
@@ -143,8 +151,13 @@ const modules = {
     handleNonProtocolUpstream: jest.fn(),
   },
   '../src/modules/relay/relay_openai_compact_v2.js': { applyOpenAIServiceTierAlias: jest.fn() },
-  '../src/modules/relay/relay_openai_model_alias.js': { applyOpenAIPublicModelAlias: jest.fn(), normalizeKnownOpenAICodexModel: () => null },
-  '../src/modules/relay/relay_codex_bootstrap_normalize.js': { normalizeCodexBootstrapBody: jest.fn() },
+  '../src/modules/relay/relay_openai_model_alias.js': {
+    applyOpenAIPublicModelAlias: jest.fn(),
+    normalizeKnownOpenAICodexModel: () => null,
+  },
+  '../src/modules/relay/relay_codex_bootstrap_normalize.js': {
+    normalizeCodexBootstrapBody: jest.fn((body) => ({ body, changed: false })),
+  },
   '../src/modules/relay/relay_gemini_relay_service.js': {
     relayGeminiChatResponse: jest.fn(),
     getAvailableModels: jest.fn(),
@@ -152,14 +165,13 @@ const modules = {
   '../src/modules/relay/relay_session_helper.js': {
     sessionHelper: { generateSessionHash: () => 'fixture-session' },
   },
-  '../src/modules/relay/translator/relay_translator_interactions.js': {}
+  '../src/modules/relay/translator/relay_translator_interactions.js': {},
 }
 for (const [name, exports] of Object.entries(modules)) {
   jest.unstable_mockModule(name, () => exports)
 }
 
-const { claudeConsoleRelayService } =
-  await import('../src/modules/relay/relay_claude_console_relay_service.js')
+const { claudeConsoleRelayService } = await import('../src/modules/relay/relay_claude_console_relay_service.js')
 const { grokRelayService } = await import('../src/modules/relay/relay_grok_relay_service.js')
 const { CodexToOpenAIConverter } = await import('../src/modules/relay/relay_codex_to_openai.js')
 const { openaiResponsesRelayService } = await import('../src/modules/relay/relay_openai_responses_relay_service.js')
@@ -188,7 +200,9 @@ const makeResponse = () => {
     return true
   })
   res.end = jest.fn((chunk) => {
-    if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {res.chunks.push(String(chunk))}
+    if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
+      res.chunks.push(String(chunk))
+    }
     res.writableEnded = true
     res.emit('finish')
     res.finishResponse()
@@ -241,9 +255,18 @@ describe('Grok forwarding contracts', () => {
     const source = new PassThrough()
     const res = makeResponse()
     const req = makeRequest(res, { model: 'grok-test', stream: true })
-    res.write.mockImplementationOnce((chunk) => { res.chunks.push(String(chunk)); return false })
+    res.write.mockImplementationOnce((chunk) => {
+      res.chunks.push(String(chunk))
+      return false
+    })
     const completion = grokRelayService._handleStreamResponse(
-      { status: 200, headers: {}, data: source }, res, account, req.apiKey, 'grok-test', req, options,
+      { status: 200, headers: {}, data: source },
+      res,
+      account,
+      req.apiKey,
+      'grok-test',
+      req,
+      options,
     )
     source.write('data: {"type":"response.created","response":{"id":"fixture","model":"grok-test"}}\n\n')
     source.write(`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'fixture', usage } })}\n\n`)
@@ -594,18 +617,35 @@ describe('Grok forwarding contracts', () => {
   it('restores native Responses namespace calls while billing the raw terminal usage once', async () => {
     const res = makeResponse()
     const req = makeRequest(res, { model: 'grok-test', stream: true })
-    const toolAdapter = adaptResponsesTools({ tools: [{ type: 'namespace', name: 'fs', tools: [{ type: 'function', name: 'read', parameters: {} }] }] })
+    const toolAdapter = adaptResponsesTools({
+      tools: [{ type: 'namespace', name: 'fs', tools: [{ type: 'function', name: 'read', parameters: {} }] }],
+    })
     const item = { type: 'function_call', id: 'fc1', call_id: 'c1', name: 'fs__read', arguments: '{}' }
-    await grokRelayService._handleStreamResponse(upstream([
-      { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
-      { type: 'response.output_item.done', output_index: 0, item },
-      { type: 'response.completed', response: { model: 'grok-test', status: 'completed', output: [item], usage } }
-    ]), res, account, req.apiKey, 'grok-test', req, { endpointKind: 'responses', toolAdapter })
+    await grokRelayService._handleStreamResponse(
+      upstream([
+        { type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
+        { type: 'response.output_item.done', output_index: 0, item },
+        { type: 'response.completed', response: { model: 'grok-test', status: 'completed', output: [item], usage } },
+      ]),
+      res,
+      account,
+      req.apiKey,
+      'grok-test',
+      req,
+      { endpointKind: 'responses', toolAdapter },
+    )
     const parser = new IncrementalSSEParser()
-    const events = parser.feed(res.chunks.join('')).filter((event) => event.type === 'data').map((event) => event.data)
+    const events = parser
+      .feed(res.chunks.join(''))
+      .filter((event) => event.type === 'data')
+      .map((event) => event.data)
     expect(events.at(-1).response.output[0]).toMatchObject({ name: 'read', namespace: 'fs', call_id: 'c1' })
     expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
-    expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({ input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 40 })
+    expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({
+      input_tokens: 100,
+      cache_read_input_tokens: 900,
+      output_tokens: 40,
+    })
   })
   it('keeps a failed non-stream response failed when it also reports usage', async () => {
     const res = makeResponse()
@@ -748,10 +788,17 @@ describe('OpenAI Responses stream completion', () => {
     const data = [
       { type: 'response.completed', response: { usage } },
       { type: 'error', error: { message: 'trailing failure' } },
-    ].map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
+    ]
+      .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+      .join('')
     await openaiResponsesRelayService._handleStreamResponse(
-      { status: 200, headers: {}, data: Readable.from([data]) }, res, account, req.apiKey,
-      'gpt-test', jest.fn(), req,
+      { status: 200, headers: {}, data: Readable.from([data]) },
+      res,
+      account,
+      req.apiKey,
+      'gpt-test',
+      jest.fn(),
+      req,
     )
     expect(res.chunks.join('')).not.toContain('trailing failure')
     expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
@@ -768,8 +815,14 @@ describe('OpenAI Responses stream completion', () => {
       upstream([
         { type: 'response.created', response: { id: 'fixture' } },
         { type: 'response.output_text.delta', delta: 'hello' },
-        { type: 'response.completed', response: { usage } }
-      ]), res, account, req.apiKey, 'gpt-test', jest.fn(), req
+        { type: 'response.completed', response: { usage } },
+      ]),
+      res,
+      account,
+      req.apiKey,
+      'gpt-test',
+      jest.fn(),
+      req,
     )
     await nextTick()
     expect(res.chunks).toHaveLength(1)
@@ -791,8 +844,15 @@ describe('OpenAI Responses stream completion', () => {
     const completion = openaiResponsesRelayService._handleStreamResponse(
       upstream([
         { type: 'response.created', response: { id: 'fixture' } },
-        { type: 'response.completed', response: { usage } }
-      ]), res, account, req.apiKey, 'gpt-test', jest.fn(), req, { releaseConcurrency }
+        { type: 'response.completed', response: { usage } },
+      ]),
+      res,
+      account,
+      req.apiKey,
+      'gpt-test',
+      jest.fn(),
+      req,
+      { releaseConcurrency },
     )
     await nextTick()
     res.destroyed = true
@@ -810,8 +870,13 @@ describe('OpenAI Responses stream completion', () => {
     const req = makeRequest(res)
     res.write.mockReturnValueOnce(false)
     const completion = openaiResponsesRelayService._handleStreamResponse(
-      { status: 200, headers: {}, data: source }, res, account, req.apiKey,
-      'gpt-test', jest.fn(), req
+      { status: 200, headers: {}, data: source },
+      res,
+      account,
+      req.apiKey,
+      'gpt-test',
+      jest.fn(),
+      req,
     )
     source.write('data: {"type":"response.created","response":{"id":"fixture"}}\n\n')
     await nextTick()
@@ -969,50 +1034,47 @@ describe('OpenAI Responses stream completion', () => {
 })
 
 describe('Gemini API Key tool responses', () => {
-  it.each([false, true])(
-    'conversion errors cannot skip the upstream usage charge (stream=%s)',
-    async (stream) => {
-      const res = makeResponse()
-      const req = makeRequest(res, { model: 'gemini-test', input: 'hello', stream, store: false })
-      req.path = '/gemini/v1/responses'
-      const data = {
-        candidates: [
-          {
-            content: { parts: [{ inlineData: { mimeType: 'image/png', data: 'YWJj' } }] },
-            finishReason: 'STOP'
-          }
-        ],
-        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 }
-      }
-      axios.mockResolvedValue({
-        status: 200,
-        headers: {},
-        data: stream ? Readable.from([`data: ${JSON.stringify(data)}\n\n`]) : data
-      })
-      await relayResponsesViaProvider(req, res, {
-        provider: 'gemini',
-        handle: stream ? handleStandardStreamGenerateContent : handleStandardGenerateContent
-      })
-      await res.completion
-      await nextTick()
-      expect(axios).toHaveBeenCalledTimes(1)
-      expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
-      expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({
-        input_tokens: 10,
-        output_tokens: 2
-      })
-      expect(apiKeyService.recordUsage.mock.calls[0][6]).toMatchObject({
-        statusCode: 502,
-        errorCode: 'provider_conversion_error',
-        protocolTerminal: 'response.failed'
-      })
-      if (stream) {
-        expect(res.chunks.join('')).toContain('response.failed')
-      } else {
-        expect(res.statusCode).toBe(502)
-      }
+  it.each([false, true])('conversion errors cannot skip the upstream usage charge (stream=%s)', async (stream) => {
+    const res = makeResponse()
+    const req = makeRequest(res, { model: 'gemini-test', input: 'hello', stream, store: false })
+    req.path = '/gemini/v1/responses'
+    const data = {
+      candidates: [
+        {
+          content: { parts: [{ inlineData: { mimeType: 'image/png', data: 'YWJj' } }] },
+          finishReason: 'STOP',
+        },
+      ],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
     }
-  )
+    axios.mockResolvedValue({
+      status: 200,
+      headers: {},
+      data: stream ? Readable.from([`data: ${JSON.stringify(data)}\n\n`]) : data,
+    })
+    await relayResponsesViaProvider(req, res, {
+      provider: 'gemini',
+      handle: stream ? handleStandardStreamGenerateContent : handleStandardGenerateContent,
+    })
+    await res.completion
+    await nextTick()
+    expect(axios).toHaveBeenCalledTimes(1)
+    expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
+    expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({
+      input_tokens: 10,
+      output_tokens: 2,
+    })
+    expect(apiKeyService.recordUsage.mock.calls[0][6]).toMatchObject({
+      statusCode: 502,
+      errorCode: 'provider_conversion_error',
+      protocolTerminal: 'response.failed',
+    })
+    if (stream) {
+      expect(res.chunks.join('')).toContain('response.failed')
+    } else {
+      expect(res.statusCode).toBe(502)
+    }
+  })
   it.each([false, true])(
     'reverse Responses bills actual usage once with the failed terminal metadata (stream=%s)',
     async (stream) => {
@@ -1021,25 +1083,23 @@ describe('Gemini API Key tool responses', () => {
       req.path = '/gemini/v1/responses'
       req._crsRecordRelayResult = jest.fn()
       const data = {
-        candidates: [
-          { content: { parts: [{ text: 'partial output' }] }, finishReason: 'UNEXPECTED_TOOL_CALL' }
-        ],
+        candidates: [{ content: { parts: [{ text: 'partial output' }] }, finishReason: 'UNEXPECTED_TOOL_CALL' }],
         usageMetadata: {
           promptTokenCount: 100,
           cachedContentTokenCount: 60,
           candidatesTokenCount: 7,
           thoughtsTokenCount: 3,
-          totalTokenCount: 110
-        }
+          totalTokenCount: 110,
+        },
       }
       axios.mockResolvedValue({
         status: 200,
         headers: {},
-        data: stream ? Readable.from([`data: ${JSON.stringify(data)}\n\n`]) : data
+        data: stream ? Readable.from([`data: ${JSON.stringify(data)}\n\n`]) : data,
       })
       await relayResponsesViaProvider(req, res, {
         provider: 'gemini',
-        handle: stream ? handleStandardStreamGenerateContent : handleStandardGenerateContent
+        handle: stream ? handleStandardStreamGenerateContent : handleStandardGenerateContent,
       })
       await res.completion
       await nextTick()
@@ -1050,20 +1110,20 @@ describe('Gemini API Key tool responses', () => {
         input_tokens: 40,
         cache_read_input_tokens: 60,
         output_tokens: 7,
-        reasoning_tokens: 3
+        reasoning_tokens: 3,
       })
       expect(call[6]).toMatchObject({
         statusCode: 502,
         errorCode: 'upstream_unexpected_tool_call',
-        protocolTerminal: 'response.failed'
+        protocolTerminal: 'response.failed',
       })
       expect(req._crsRecordRelayResult).toHaveBeenCalledWith(
         expect.objectContaining({
           statusCode: 502,
           errorCode: 'upstream_unexpected_tool_call',
           hasUsage: true,
-          final: true
-        })
+          final: true,
+        }),
       )
       if (stream) {
         const events = new IncrementalSSEParser()
@@ -1074,18 +1134,18 @@ describe('Gemini API Key tool responses', () => {
           type: 'response.failed',
           response: {
             status: 'failed',
-            usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 }
-          }
+            usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
+          },
         })
         expect(events.some((event) => event.type === 'response.completed')).toBe(false)
       } else {
         expect(res.body).toMatchObject({
           status: 'failed',
           error: { code: 'upstream_unexpected_tool_call' },
-          usage: { total_tokens: 110 }
+          usage: { total_tokens: 110 },
         })
       }
-    }
+    },
   )
   it.each([false, true])(
     'reverse Responses preserves filtered partial output and one metered incomplete outcome (stream=%s)',
@@ -1094,19 +1154,17 @@ describe('Gemini API Key tool responses', () => {
       const req = makeRequest(res, { model: 'gemini-test', input: 'hello', stream, store: false })
       req.path = '/gemini/v1/responses'
       const data = {
-        candidates: [
-          { content: { parts: [{ text: 'partial output' }] }, finishReason: 'PROHIBITED_CONTENT' }
-        ],
-        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 }
+        candidates: [{ content: { parts: [{ text: 'partial output' }] }, finishReason: 'PROHIBITED_CONTENT' }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
       }
       axios.mockResolvedValue({
         status: 200,
         headers: {},
-        data: stream ? Readable.from([`data: ${JSON.stringify(data)}\n\n`]) : data
+        data: stream ? Readable.from([`data: ${JSON.stringify(data)}\n\n`]) : data,
       })
       await relayResponsesViaProvider(req, res, {
         provider: 'gemini',
-        handle: stream ? handleStandardStreamGenerateContent : handleStandardGenerateContent
+        handle: stream ? handleStandardStreamGenerateContent : handleStandardGenerateContent,
       })
       await res.completion
       await nextTick()
@@ -1115,7 +1173,7 @@ describe('Gemini API Key tool responses', () => {
       expect(apiKeyService.recordUsage.mock.calls[0][6]).toMatchObject({
         statusCode: 200,
         errorCode: 'response_incomplete',
-        protocolTerminal: 'response.incomplete'
+        protocolTerminal: 'response.incomplete',
       })
       const response = stream
         ? new IncrementalSSEParser()
@@ -1127,9 +1185,9 @@ describe('Gemini API Key tool responses', () => {
         status: 'incomplete',
         incomplete_details: { reason: 'content_filter' },
         output: [{ content: [{ text: 'partial output' }] }],
-        usage: { total_tokens: 12 }
+        usage: { total_tokens: 12 },
       })
-    }
+    },
   )
   it.each([false, true])('preserves tool IDs and media with stream=%s', async (stream) => {
     const functionResponse = {
@@ -1156,7 +1214,6 @@ describe('Gemini API Key tool responses', () => {
     expect(axios.mock.calls[0][0].data.contents[0].parts[0]).toEqual({ functionResponse })
   })
 })
-
 
 describe('Gemini /messages OAuth dispatch', () => {
   it.each([false, true])(
@@ -1201,19 +1258,30 @@ describe('Gemini UTF-8 success stream', () => {
     apiKeyService.recordUsage.mockClear()
     const event = {
       candidates: [{ content: { parts: [{ text: '中文' }] }, finishReason: 'STOP' }],
-      usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 900,
-        candidatesTokenCount: 100, thoughtsTokenCount: 50, totalTokenCount: 1150 }
+      usageMetadata: {
+        promptTokenCount: 1000,
+        cachedContentTokenCount: 900,
+        candidatesTokenCount: 100,
+        thoughtsTokenCount: 50,
+        totalTokenCount: 1150,
+      },
     }
     const res = makeResponse()
     const req = makeRequest(res, { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] })
     req.params.modelName = 'gemini-test'
-    axios.mockResolvedValue({ status: 200, headers: {},
-      data: stream ? Readable.from([Buffer.from(`data: ${JSON.stringify(event)}\n\n`)]) : event })
+    axios.mockResolvedValue({
+      status: 200,
+      headers: {},
+      data: stream ? Readable.from([Buffer.from(`data: ${JSON.stringify(event)}\n\n`)]) : event,
+    })
     await (stream ? handleStandardStreamGenerateContent : handleStandardGenerateContent)(req, res)
     await res.completion
     expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({
-      input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 100,
-      reasoning_tokens: 50, reasoning_included_in_output: false
+      input_tokens: 100,
+      cache_read_input_tokens: 900,
+      output_tokens: 100,
+      reasoning_tokens: 50,
+      reasoning_included_in_output: false,
     })
   })
 
@@ -1221,29 +1289,40 @@ describe('Gemini UTF-8 success stream', () => {
     apiKeyService.recordUsage.mockClear()
     const event = {
       candidates: [{ content: { parts: [{ text: '中文测试' }] }, finishReason: 'STOP' }],
-      usageMetadata: { promptTokenCount: 1000, cachedContentTokenCount: 900,
-        candidatesTokenCount: 100, totalTokenCount: 1100 }
+      usageMetadata: {
+        promptTokenCount: 1000,
+        cachedContentTokenCount: 900,
+        candidatesTokenCount: 100,
+        totalTokenCount: 1100,
+      },
     }
     const wire = Buffer.from(`data: null\n\ndata: ${JSON.stringify(event)}`)
     const res = makeResponse()
     const bytes = []
-    res.write.mockImplementation((chunk) => { bytes.push(Buffer.from(chunk)); return true })
+    res.write.mockImplementation((chunk) => {
+      bytes.push(Buffer.from(chunk))
+      return true
+    })
     const req = makeRequest(res, { messages: [{ role: 'user', content: 'hello' }], stream: true })
-    axios.mockResolvedValue({ status: 200, headers: {},
-      data: Readable.from([...wire].map((byte) => Buffer.from([byte]))) })
+    axios.mockResolvedValue({
+      status: 200,
+      headers: {},
+      data: Readable.from([...wire].map((byte) => Buffer.from([byte]))),
+    })
     await handleMessages(req, res)
     await res.completion
     expect(res.body).toBeUndefined()
     expect(Buffer.concat(bytes).toString()).toBe(wire.toString())
     expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({
-      input_tokens: 100, cache_read_input_tokens: 900
+      input_tokens: 100,
+      cache_read_input_tokens: 900,
     })
   })
 
   it('preserves multibyte content when the network splits every byte', async () => {
     const event = {
       candidates: [{ content: { parts: [{ text: '中文测试' }] } }],
-      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 }
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
     }
     const wire = Buffer.from(`data: ${JSON.stringify(event)}\n\n`)
     const res = makeResponse()
@@ -1253,7 +1332,7 @@ describe('Gemini UTF-8 success stream', () => {
     axios.mockResolvedValue({
       status: 200,
       headers: {},
-      data: Readable.from([...wire].map((byte) => Buffer.from([byte])))
+      data: Readable.from([...wire].map((byte) => Buffer.from([byte]))),
     })
     await handleStandardStreamGenerateContent(req, res)
     await res.completion
@@ -1262,7 +1341,7 @@ describe('Gemini UTF-8 success stream', () => {
       parser
         .feed(res.chunks.join(''))
         .filter((value) => value.type === 'data')
-        .map((value) => value.data)
+        .map((value) => value.data),
     ).toContainEqual(event)
     expect(res.chunks.join('')).not.toContain('\uFFFD')
   })
@@ -1272,7 +1351,9 @@ describe('Claude Console UTF-8 error stream', () => {
   const consoleResponse = () => {
     const res = makeResponse()
     res.req = makeRequest(res)
-    res.writeHead = jest.fn(() => { res.headersSent = true })
+    res.writeHead = jest.fn(() => {
+      res.headersSent = true
+    })
     res.end = jest.fn((callback) => {
       res.writableEnded = true
       res.emit('finish')
@@ -1281,23 +1362,35 @@ describe('Claude Console UTF-8 error stream', () => {
     })
     return res
   }
-  const consoleEvents = () => Readable.from([
-    'data: {"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":10}}}\n\n',
-    'data: {"type":"message_delta","usage":{"output_tokens":4}}\n\n',
-    'data: {"type":"message_stop"}\n\n'
-  ], { highWaterMark: 1 })
-  const runConsole = (res, usageCallback) => claudeConsoleRelayService._makeClaudeConsoleStreamRequest(
-    { model: 'claude-test', messages: [], stream: true },
-    { ...account, apiUrl: 'https://example.invalid', apiKey: 'fixture' },
-    null, {}, res, account.id, usageCallback
-  )
+  const consoleEvents = () =>
+    Readable.from(
+      [
+        'data: {"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":10}}}\n\n',
+        'data: {"type":"message_delta","usage":{"output_tokens":4}}\n\n',
+        'data: {"type":"message_stop"}\n\n',
+      ],
+      { highWaterMark: 1 },
+    )
+  const runConsole = (res, usageCallback) =>
+    claudeConsoleRelayService._makeClaudeConsoleStreamRequest(
+      { model: 'claude-test', messages: [], stream: true },
+      { ...account, apiUrl: 'https://example.invalid', apiKey: 'fixture' },
+      null,
+      {},
+      res,
+      account.id,
+      usageCallback,
+    )
 
   it('pauses a Console stream for downstream drain and reports final usage once', async () => {
     const res = consoleResponse()
     const source = consoleEvents()
     axios.mockResolvedValue({ status: 200, headers: {}, data: source })
     const { write } = res
-    res.write = jest.fn((chunk) => { write(chunk); return res.chunks.length > 1 })
+    res.write = jest.fn((chunk) => {
+      write(chunk)
+      return res.chunks.length > 1
+    })
     const usageCallback = jest.fn()
     const completion = runConsole(res, usageCallback)
     await nextTick()
@@ -1332,15 +1425,15 @@ describe('Claude Console UTF-8 error stream', () => {
     const wire = Buffer.from(JSON.stringify({ error: { type: 'invalid_request_error', message } }))
     const res = makeResponse()
     res.writeHead = jest.fn((status) => {
-         res.statusCode = status
-         return res
-       })
+      res.statusCode = status
+      return res
+    })
     const req = makeRequest(res, { model: 'claude-test', messages: [] })
     res.req = req
     axios.mockResolvedValue({
       status: 400,
       headers: {},
-      data: Readable.from([...wire].map((byte) => Buffer.from([byte])))
+      data: Readable.from([...wire].map((byte) => Buffer.from([byte]))),
     })
     await claudeConsoleRelayService._makeClaudeConsoleStreamRequest(
       req.body,
@@ -1349,7 +1442,7 @@ describe('Claude Console UTF-8 error stream', () => {
       {},
       res,
       'console',
-      jest.fn()
+      jest.fn(),
     )
     const parser = new IncrementalSSEParser()
     const errors = parser.feed(res.chunks.join('')).filter((event) => event.type === 'data')
@@ -1360,19 +1453,15 @@ describe('Claude Console UTF-8 error stream', () => {
 
 describe('Grok video reservation and settlement', () => {
   it('reserves the price calculation total after the customer rate', async () => {
-    const reservation = await grokRelayService._reserveVideoCost(
-      { id: 'key', dailyCostLimit: 10 },
-      'grok-video',
-      { duration: 6 }
-    )
+    const reservation = await grokRelayService._reserveVideoCost({ id: 'key', dailyCostLimit: 10 }, 'grok-video', {
+      duration: 6,
+    })
     expect(reservation.amount).toBe(6.5)
     expect(reserveCost.mock.calls[0][2]).toBe(6.5)
   })
 
   it('leaves processing polls unclaimed and unbilled', async () => {
-    expect(
-      await grokRelayService._claimVideoSettlement('key', 'task', { status: 'processing' })
-    ).toBeNull()
+    expect(await grokRelayService._claimVideoSettlement('key', 'task', { status: 'processing' })).toBeNull()
     expect(videoDb.eval).not.toHaveBeenCalled()
   })
 
@@ -1387,7 +1476,7 @@ describe('Grok video reservation and settlement', () => {
       req.apiKey,
       'grok-video',
       req,
-      { endpointKind: 'videos_generations' }
+      { endpointKind: 'videos_generations' },
     )
     expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
     const pollRes = makeResponse()
@@ -1399,7 +1488,7 @@ describe('Grok video reservation and settlement', () => {
       req.apiKey,
       'grok-video',
       pollReq,
-      { endpointKind: 'video_status' }
+      { endpointKind: 'video_status' },
     )
     expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
   })
@@ -1413,7 +1502,7 @@ describe('Grok video reservation and settlement', () => {
       settlementOwner: 'owner',
       model: 'grok-video',
       reservationId: 'reservation',
-      billingUsage: '{"video_resolution":"720p","video_input_seconds":4}'
+      billingUsage: '{"video_resolution":"720p","video_input_seconds":4}',
     }
     apiKeyService.recordUsage.mockRejectedValueOnce(new Error('ledger offline'))
     await grokRelayService._handleNormalResponse(
@@ -1423,19 +1512,96 @@ describe('Grok video reservation and settlement', () => {
       req.apiKey,
       'grok-video',
       req,
-      { endpointKind: 'video_status' }
+      { endpointKind: 'video_status' },
     )
     expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({
       video_output_seconds: 3,
       video_input_seconds: 4,
-      video_resolution: '720p'
+      video_resolution: '720p',
     })
     expect(apiKeyService.recordUsage.mock.calls[0][5]).toMatchObject({
       throwOnBillingFailure: true,
-      billingDedupTtl: 172800
+      billingDedupTtl: 172800,
     })
     expect(videoDb.hset).not.toHaveBeenCalled()
     expect(releaseCostReservation).not.toHaveBeenCalled()
     expect(videoDb.eval.mock.calls.at(-1).slice(1)).toEqual([1, 'fixture-video:task', 'owner'])
+  })
+})
+
+describe('Responses HTTP error cleanup', () => {
+  it.each([false, true])(
+    'collects HTML once with bounded memory and releases concurrency, protectionDisabled=%s',
+    async (disabled) => {
+      openaiResponsesAccountService.getAccount.mockResolvedValueOnce({
+        ...account,
+        disableAutoProtection: disabled,
+        baseApi: 'https://fixture.invalid/v1',
+        apiKey: 'fixture-secret',
+        maxConcurrentTasks: '3',
+      })
+      const source = Readable.from([Buffer.from(`<html>${'x'.repeat(100000)}</html>`)])
+      axios.mockResolvedValueOnce({
+        status: 502,
+        statusText: 'Bad Gateway',
+        headers: { 'content-type': 'text/html' },
+        data: source,
+      })
+      modules['../src/modules/relay/relay_upstream_protocol_guard.js'].isNonProtocolUpstreamBody.mockReturnValueOnce(
+        true,
+      )
+      const res = makeResponse()
+      const req = makeRequest(res)
+      req.headers['session-id'] = 'fixture-session'
+      await openaiResponsesRelayService.handleRequest(
+        req,
+        res,
+        { ...account, disableAutoProtection: disabled },
+        req.apiKey,
+      )
+      expect(res.statusCode).toBe(502)
+      expect(source.destroyed).toBe(true)
+      expect(markTempUnavailable).toHaveBeenCalledTimes(1)
+      expect(Buffer.byteLength(markTempUnavailable.mock.calls[0][4].responseBody)).toBe(65536)
+      expect(unifiedOpenAIScheduler._deleteSessionMapping).toHaveBeenCalledTimes(1)
+      expect(logger.error).toHaveBeenCalledTimes(1)
+      expect(logger.error.mock.calls[0]).toEqual([
+        'OpenAI-Responses API error',
+        expect.objectContaining({
+          status: 502,
+          requestId: 'fixture-request',
+          accountId: account.id,
+          contentType: 'text/html',
+        }),
+      ])
+      expect(JSON.stringify(logger.error.mock.calls)).not.toContain('<html>')
+      expect(JSON.stringify(res.body)).not.toContain('<html>')
+      const { redis: redisClient } = await import('../src/infra/redis.js')
+      expect(redisClient.decrOpenaiResponsesAccountConcurrency).toHaveBeenCalledTimes(1)
+      expect(source.listenerCount('data')).toBe(0)
+    },
+  )
+  it.each([
+    ['application/json', '{"error":{"message":"tool arguments are invalid","code":"invalid_tool_arguments"}}'],
+    [
+      'text/event-stream',
+      'event: error\ndata:{"error":{"message":"tool arguments are invalid","code":"invalid_tool_arguments"}}\n\n',
+    ],
+  ])('preserves actionable %s errors', async (contentType, body) => {
+    openaiResponsesAccountService.getAccount.mockResolvedValueOnce({
+      ...account,
+      baseApi: 'https://fixture.invalid/v1',
+      apiKey: 'fixture-secret',
+    })
+    const source = Readable.from([Buffer.from(body)])
+    axios.mockResolvedValueOnce({ status: 400, headers: { 'content-type': contentType }, data: source })
+    const res = makeResponse()
+    const req = makeRequest(res)
+    await openaiResponsesRelayService.handleRequest(req, res, account, req.apiKey)
+    expect(res.statusCode).toBe(400)
+    expect(res.body.error.message).toContain('tool arguments are invalid')
+    expect(source.destroyed).toBe(true)
+    expect(logger.error).toHaveBeenCalledTimes(1)
+    expect(markTempUnavailable).not.toHaveBeenCalled()
   })
 })

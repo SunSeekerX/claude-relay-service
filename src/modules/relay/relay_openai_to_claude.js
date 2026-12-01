@@ -1,3 +1,4 @@
+import { parseLosslessJson } from '../../common/lossless_json.js'
 import { logger } from '../../common/logger.js'
 import { parseSSEEvent } from './relay_sse_parser.js'
 import * as thinkingMap from './translator/relay_translator_thinking.js'
@@ -445,7 +446,7 @@ class OpenAIToClaudeConverter {
       type: 'tool_use',
       id: tc.id,
       name: tc.function.name,
-      input: JSON.parse(tc.function.arguments),
+      input: parseLosslessJson(tc.function.arguments),
     }))
   }
 
@@ -551,6 +552,10 @@ class OpenAIToClaudeConverter {
       }
     }
 
+    const thinking = claudeUsage.output_tokens_details?.thinking_tokens
+    if (thinking !== undefined && thinking !== null) {
+      usage.completion_tokens_details = { reasoning_tokens: thinking }
+    }
     return usage
   }
 
@@ -579,6 +584,7 @@ class OpenAIToClaudeConverter {
       baseChunk.choices[0].delta.role = 'assistant'
       const usage = event.message?.usage
       if (usage) {
+        streamState.thinking = usage.output_tokens_details?.thinking_tokens
         streamState.input = Number(usage.input_tokens) || 0
         streamState.cacheRead = Number(usage.cache_read_input_tokens) || 0
         streamState.cacheCreate = Number(usage.cache_creation_input_tokens) || 0
@@ -634,8 +640,10 @@ class OpenAIToClaudeConverter {
         baseChunk.choices[0].finish_reason = this._mapStopReason(event.delta.stop_reason)
       }
       if (event.usage) {
+        streamState.thinking = event.usage.output_tokens_details?.thinking_tokens ?? streamState.thinking
         baseChunk.usage = this._convertUsage({
           ...event.usage,
+          output_tokens_details: { thinking_tokens: streamState.thinking },
           input_tokens: streamState.input,
           cache_read_input_tokens: streamState.cacheRead,
           cache_creation_input_tokens: streamState.cacheCreate,

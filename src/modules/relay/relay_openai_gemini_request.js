@@ -1,3 +1,4 @@
+import { parseLosslessJson } from '../../common/lossless_json.js'
 import { openAIContentToGeminiParts } from './translator/relay_translator_gemini_parts.js'
 import { ensureThoughtSignaturesOnContents } from './translator/relay_translator_gemini_signature.js'
 import { buildGeminiGenerateBody } from './relay_gemini_request.js'
@@ -27,12 +28,12 @@ const functionArguments = (value) => {
   let parsed = value
   if (typeof value === 'string') {
     try {
-      parsed = JSON.parse(value)
+      parsed = parseLosslessJson(value)
     } catch {
       throw invalidRequest('Tool arguments must be valid JSON')
     }
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || JSON.isRawJSON(parsed)) {
     throw invalidRequest('Tool arguments must be a JSON object')
   }
   return parsed

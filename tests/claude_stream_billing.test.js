@@ -1,3 +1,4 @@
+import { convertResponsesRequestToClaude } from '../src/modules/relay/translator/relay_translator_claude_responses.js'
 import { jest } from '@jest/globals'
 import { EventEmitter } from 'node:events'
 import { PassThrough, Readable } from 'node:stream'
@@ -721,4 +722,18 @@ describe('Claude stream state validation and shared finalization', () => {
     expect(callback).toHaveBeenCalledTimes(1)
     expect(callback.mock.calls[0][0].output_tokens).toBe(9)
   })
+})
+
+test('the real Claude request preparation preserves large tool numbers through its deep clone', () => {
+  const body = convertResponsesRequestToClaude({
+    model: 'claude-opus-4-5',
+    input: [
+      { type: 'function_call', call_id: 'lookup-1', name: 'lookup', arguments: '{"id":9007199254740993}' },
+      { type: 'function_call_output', call_id: 'lookup-1', output: 'ok' },
+    ],
+  })
+  const prepared = claudeRelayService._processRequestBody(body, null, true)
+  const call = prepared.messages.flatMap((message) => message.content).find((block) => block.type === 'tool_use')
+  expect(JSON.stringify(call.input)).toBe('{"id":9007199254740993}')
+  expect(prepared).not.toBe(body)
 })

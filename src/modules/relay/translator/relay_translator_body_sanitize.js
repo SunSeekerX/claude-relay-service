@@ -1,3 +1,4 @@
+import { cloneJsonValue } from '../../../common/lossless_json.js'
 // Claude Messages body 字段清理（fallbacks 等）
 // DEC_20260904_170000 无对应 beta 时剥 fallbacks，避免上游 400 Extra inputs
 // Bedrock/console 无条件剥；1P 按 anthropic-beta 条件剥
@@ -62,6 +63,6 @@ export const sanitizeClaudeBodyFallbacksClone = (body, options = {}) => {
   if (!body || typeof body !== 'object') {
     return body
   }
-  const cloned = typeof structuredClone === 'function' ? structuredClone(body) : JSON.parse(JSON.stringify(body))
+  const cloned = cloneJsonValue(body)
   return sanitizeClaudeBodyFallbacks(cloned, options)
 }

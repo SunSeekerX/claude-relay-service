@@ -1,3 +1,4 @@
+import { parseLosslessJson } from '../../common/lossless_json.js'
 import crypto from 'node:crypto'
 import { normalizeNamedToolNotifications, requireResponsesCallId } from './relay_responses_tool_context.js'
 import { LIMITS } from '../../infra/redis_key.js'
@@ -11,7 +12,7 @@ import {
   normalizeClaudeRequestForModel,
   convertLevelToBudget,
 } from './translator/relay_translator_thinking.js'
-import { normalizeGeminiTokenUsage } from './relay_request_detail_helper.js'
+import { normalizeGeminiTokenUsage, mergeGeminiUsage, extractThinkingTokens } from './relay_request_detail_helper.js'
 
 export const responsesConversionError = (message, code = 'unsupported_parameter') =>
   Object.assign(new Error(message), { statusCode: 400, code })
@@ -114,11 +115,11 @@ export const buildResponsesProviderRequest = (source, provider) => {
     } else if (item.type === 'function_call') {
       let args
       try {
-        args = JSON.parse(item.arguments ?? '{}')
+        args = parseLosslessJson(item.arguments ?? '{}')
       } catch {
         throw responsesConversionError('Tool arguments must be valid JSON', 'invalid_tool_arguments')
       }
-      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      if (!args || typeof args !== 'object' || Array.isArray(args) || JSON.isRawJSON(args)) {
         throw responsesConversionError('Tool arguments must be a JSON object')
       }
       messages.push({
@@ -294,7 +295,7 @@ export const buildResponsesProviderRequest = (source, provider) => {
         type: 'tool_use',
         id: call.id,
         name: call.function.name,
-        input: JSON.parse(call.function.arguments),
+        input: parseLosslessJson(call.function.arguments),
       })
     }
     native.messages.push({ role: message.role, content })
@@ -372,6 +373,7 @@ export class ProviderResponsesState {
     this.sequence = 0
     this.stopReason = null
     this.usage = null
+    this.geminiUsage = null
     this.error = null
     this.ended = false
     this.outputBytes = 0
@@ -591,13 +593,18 @@ export class ProviderResponsesState {
       return
     }
     if (this.provider === 'gemini') {
+      this.geminiUsage = mergeGeminiUsage(this.geminiUsage, raw)
+      if (!this.geminiUsage) {
+        return
+      }
+      raw = this.geminiUsage
       const usage = normalizeGeminiTokenUsage(raw)
       this.usage = {
         input_tokens: usage.inputTokens + usage.cacheReadTokens,
-        output_tokens: usage.outputTokens + (raw.thoughtsTokenCount ?? 0),
-        total_tokens: usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + (raw.thoughtsTokenCount ?? 0),
+        output_tokens: usage.outputTokens + extractThinkingTokens(raw),
+        total_tokens: usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + extractThinkingTokens(raw),
         input_tokens_details: { cached_tokens: usage.cacheReadTokens },
-        output_tokens_details: { reasoning_tokens: raw.thoughtsTokenCount ?? 0 },
+        output_tokens_details: { reasoning_tokens: extractThinkingTokens(raw) },
       }
     } else {
       const previous = this.usage ?? { input_tokens: 0, output_tokens: 0, input_tokens_details: {} }
@@ -613,6 +620,10 @@ export class ProviderResponsesState {
           created,
         output_tokens: raw.output_tokens ?? previous.output_tokens,
         input_tokens_details: { cached_tokens: cached, cache_write_tokens: created },
+      }
+      const thinking = raw.output_tokens_details?.thinking_tokens ?? previous.output_tokens_details?.reasoning_tokens
+      if (thinking !== undefined) {
+        this.usage.output_tokens_details = { reasoning_tokens: thinking }
       }
       this.usage.total_tokens = this.usage.input_tokens + this.usage.output_tokens
     }

@@ -144,3 +144,44 @@ describe('Antigravity generation retries', () => {
     expect(axios).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('Antigravity explicit tool constraints', () => {
+  it.each(['ANY', 'NONE', 'AUTO', 'VALIDATED'])('preserves %s in the actual outbound request', async (mode) => {
+    axios.mockResolvedValue({ status: 200, data: { response: {} } })
+    const toolConfig = { functionCallingConfig: { mode, allowedFunctionNames: ['lookup'] } }
+    await request({
+      ...payload,
+      requestData: {
+        model: 'gemini-2.5-flash',
+        request: {
+          contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+          tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { type: 'OBJECT', properties: {} } }] }],
+          toolConfig,
+        },
+      },
+    })
+    expect(axios).toHaveBeenCalledTimes(1)
+    expect(axios.mock.calls[0][0].data.request.toolConfig).toEqual(toolConfig)
+  })
+  it.each(['ANY', 'NONE', 'AUTO', 'VALIDATED', undefined])(
+    'retains explicit Claude mode %s and defaults only when missing',
+    async (mode) => {
+      axios.mockResolvedValue({ status: 200, data: { response: {} } })
+      await request({
+        ...payload,
+        requestData: {
+          model: 'claude-sonnet-4-5',
+          request: {
+            contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+            tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { type: 'object', properties: {} } }] }],
+            toolConfig: { functionCallingConfig: { ...(mode ? { mode } : {}), allowedFunctionNames: ['lookup'] } },
+          },
+        },
+      })
+      expect(axios.mock.calls[0][0].data.request.toolConfig.functionCallingConfig).toEqual({
+        mode: mode ?? 'VALIDATED',
+        allowedFunctionNames: ['lookup'],
+      })
+    },
+  )
+})
