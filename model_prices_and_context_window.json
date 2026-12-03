@@ -210,6 +210,7 @@
     "cache_read_input_token_cost_above_100k_tokens": 5e-08,
     "cache_read_input_token_cost_above_100k_tokens_batches": 2.5e-08,
     "cache_read_input_token_cost_batches": 5e-09,
+    "default_reasoning_effort": "medium",
     "input_cost_per_token": 1e-07,
     "input_cost_per_token_above_100k_tokens": 5e-07,
     "input_cost_per_token_above_100k_tokens_batches": 2.5e-07,
@@ -808,6 +809,7 @@
     "supports_native_structured_output": true,
     "supports_output_config": true,
     "supports_pdf_input": true,
+    "supports_per_turn_effort": true,
     "supports_prompt_caching": true,
     "supports_reasoning": true,
     "supports_response_schema": true,
@@ -826,6 +828,7 @@
     "cache_creation_input_token_cost_batches": 2.5e-06,
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_batches": 1e-07,
+    "default_reasoning_effort": "medium",
     "input_cost_per_token": 4e-06,
     "input_cost_per_token_batches": 2e-06,
     "litellm_provider": "anthropic",
@@ -1099,6 +1102,7 @@
     "supports_adaptive_thinking": true,
     "supports_anthropic_compaction": true,
     "supports_assistant_prefill": false,
+    "supports_between_tools_thinking": true,
     "supports_computer_use": true,
     "supports_forced_tool_use": false,
     "supports_function_calling": true,
@@ -1958,7 +1962,7 @@
     "output_cost_per_audio_token": 1.2e-05,
     "output_cost_per_token": 2e-06,
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
-    "successor_model": "gemini/gemini-3.8-live",
+    "successor_model": "gemini/gemini-4-live",
     "supported_endpoints": [
       "/v1/realtime"
     ],
@@ -2781,7 +2785,7 @@
     "output_cost_per_audio_token": 1.2e-05,
     "output_cost_per_token": 4.5e-06,
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
-    "successor_model": "gemini/gemini-3.8-live",
+    "successor_model": "gemini/gemini-4-live",
     "supported_endpoints": [
       "/v1/realtime"
     ],
@@ -3325,6 +3329,7 @@
     "output_cost_per_token": 2.1e-05,
     "rpm": 10,
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "successor_model": "gemini/gemini-4-live-translate",
     "supported_endpoints": [
       "/v1/realtime"
     ],
@@ -3744,6 +3749,7 @@
     "output_cost_per_audio_token": 1.2e-05,
     "output_cost_per_token": 4.5e-06,
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "successor_model": "gemini/gemini-4-live",
     "supported_endpoints": [
       "/v1/realtime"
     ],
@@ -3777,6 +3783,7 @@
     "output_cost_per_audio_token": 1.2e-05,
     "output_cost_per_token": 4.5e-06,
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "successor_model": "gemini/gemini-4-live",
     "supported_endpoints": [
       "/v1/realtime"
     ],
@@ -3805,6 +3812,8 @@
     "cache_read_input_token_cost_batches": 1e-07,
     "cache_read_input_token_cost_flex": 1e-07,
     "cache_read_input_token_cost_priority": 3.6e-07,
+    "deprecation_date": "2026-12-15",
+    "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
     "google_maps_grounding_cost_per_query": 0.014,
     "input_cost_per_token": 4e-06,
     "input_cost_per_token_batches": 2e-06,
@@ -3832,6 +3841,7 @@
       "shared_group": "gemini-3"
     },
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "successor_model": "gemini/gemini-4-carbon",
     "supported_endpoints": [
       "/v1/chat/completions",
       "/v1/completions"
@@ -4142,6 +4152,81 @@
     "supports_xhigh_reasoning_effort": true,
     "tpm": 800000.0,
     "web_search_billing_unit": "per_query"
+  },
+  "gemini-4-live": {
+    "gemini_audio_only_live": true,
+    "input_cost_per_audio_token": 3e-06,
+    "input_cost_per_image_token": 1e-06,
+    "input_cost_per_token": 7.5e-07,
+    "input_cost_per_video_token": 1e-06,
+    "litellm_provider": "gemini",
+    "max_input_tokens": 131072,
+    "max_output_tokens": 65536,
+    "mode": "realtime",
+    "output_cost_per_audio_token": 1.2e-05,
+    "output_cost_per_token": 4.5e-06,
+    "search_context_cost_per_query": {
+      "search_context_size_high": 0.014,
+      "search_context_size_low": 0.014,
+      "search_context_size_medium": 0.014
+    },
+    "search_free_requests": {
+      "count": 5000,
+      "period": "month",
+      "shared_group": "gemini-3"
+    },
+    "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-live",
+    "supported_endpoints": [
+      "/v1/realtime"
+    ],
+    "supported_modalities": [
+      "text",
+      "image",
+      "audio",
+      "video"
+    ],
+    "supported_output_modalities": [
+      "text",
+      "audio"
+    ],
+    "supports_audio_input": true,
+    "supports_audio_output": true,
+    "supports_function_calling": true,
+    "supports_prompt_caching": false,
+    "supports_reasoning": true,
+    "supports_response_schema": false,
+    "supports_video_input": true,
+    "supports_vision": true,
+    "supports_web_search": true,
+    "tpm": 250000.0,
+    "web_search_billing_unit": "per_query"
+  },
+  "gemini-4-live-translate": {
+    "input_cost_per_audio_token": 3.5e-06,
+    "litellm_provider": "gemini",
+    "max_input_tokens": 16384,
+    "max_output_tokens": 32768,
+    "mode": "realtime",
+    "output_cost_per_audio_token": 2.1e-05,
+    "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-live-translate",
+    "supported_endpoints": [
+      "/v1/realtime"
+    ],
+    "supported_modalities": [
+      "audio"
+    ],
+    "supported_output_modalities": [
+      "audio",
+      "text"
+    ],
+    "supports_audio_input": true,
+    "supports_audio_output": true,
+    "supports_function_calling": false,
+    "supports_prompt_caching": false,
+    "supports_reasoning": false,
+    "supports_response_schema": false,
+    "supports_web_search": false,
+    "tpm": 100000.0
   },
   "gemini-4-neon": {
     "cache_creation_input_token_cost": 3e-06,
@@ -5459,7 +5544,8 @@
     "max_output_tokens": 4096,
     "mode": "chat",
     "output_cost_per_token": 4e-06,
-    "successor_model": "gpt-6.1-terra",
+    "source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-5.6-terra",
     "supports_prompt_caching": true,
     "supports_system_messages": true,
     "supports_tool_choice": true
@@ -6484,7 +6570,8 @@
     "max_output_tokens": 16384,
     "mode": "chat",
     "output_cost_per_token": 1e-05,
-    "successor_model": "gpt-5.2-chat-latest",
+    "source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-5.6-sol",
     "supported_endpoints": [
       "/v1/chat/completions",
       "/v1/batch",
@@ -8471,8 +8558,10 @@
     "cache_creation_input_token_cost": 6.25e-06,
     "cache_creation_input_token_cost_above_12hr": 1.25e-05,
     "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 2.5e-05,
+    "cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches": 1.25e-05,
     "cache_creation_input_token_cost_above_12hr_above_272k_tokens_flex": 1.25e-05,
     "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 5e-05,
+    "cache_creation_input_token_cost_above_12hr_batches": 6.25e-06,
     "cache_creation_input_token_cost_above_12hr_flex": 6.25e-06,
     "cache_creation_input_token_cost_above_12hr_priority": 2.5e-05,
     "cache_creation_input_token_cost_above_272k_tokens": 1.25e-05,
@@ -9110,6 +9199,8 @@
   "gpt-6-cyber": {
     "cache_creation_input_token_cost": 2.5e-05,
     "cache_creation_input_token_cost_above_12hr": 5e-05,
+    "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 0.0001,
+    "cache_creation_input_token_cost_above_272k_tokens": 5e-05,
     "cache_read_input_token_cost": 2e-06,
     "cache_read_input_token_cost_above_272k_tokens": 4e-06,
     "input_cost_per_token": 2e-05,
