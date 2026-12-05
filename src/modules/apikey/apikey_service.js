@@ -21,6 +21,10 @@ import * as groupPolicy from '../account/account_group_policy.js'
 import { RedisKeys, TTL, LIMITS } from '../../infra/redis_key.js'
 import { apiKeyIndexService } from './apikey_index_service.js'
 import { appendCredentialSnapshot, rotateCredential } from './apikey_credential_history.js'
+import { isApiKeyExpired, getApiKeyStatus } from './apikey_status.js'
+import { computeApiKeyCandidateHashes, resolveApiKeyBySecret } from './apikey_lookup.js'
+import { getActivationDurationMs, isPendingApiKeyActivation } from './apikey_expiry.js'
+import { withRedisTransaction } from '../../infra/redis_transaction.js'
 import { costRankService } from '../pricing/pricing_cost_rank_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { buildBillingAudit } from '../pricing/pricing_billing_audit.js'
@@ -191,6 +195,69 @@ const parseOpenAIResponsesPayloadRules = (rawRules) => {
 class ApiKeyService {
   constructor() {
     this.prefix = config.security.apiKeyPrefix
+  }
+
+  // 额度卡业务与首次激活共用 Key 写入入口，由调用方将关联业务记录一并提交。
+  queueEntitlementUpdate(transaction, keyId, updates) {
+    const fields = Object.fromEntries(Object.entries(updates).map(([field, value]) => [field, String(value ?? '')]))
+    fields.updatedAt = new Date().toISOString()
+    transaction.hset(RedisKeys.apiKey.byId(keyId), fields)
+    transaction.expire(RedisKeys.apiKey.byId(keyId), TTL.apiKeyData)
+    if (updates.lastUsedAt) {
+      transaction.zadd(RedisKeys.apiKey.idx.lastUsedAt, Date.parse(updates.lastUsedAt), keyId)
+    }
+  }
+
+  async activatePendingApiKey(keyId, { expectedHash, admin = false, enableKey = false, operator } = {}) {
+    const result = await withRedisTransaction([RedisKeys.apiKey.byId(keyId)], async (client) => {
+      const keyData = await client.hgetall(RedisKeys.apiKey.byId(keyId))
+      if (
+        !keyData.id ||
+        keyData.isDeleted === 'true' ||
+        (!admin && (keyData.apiKey !== expectedHash || keyData.isActive !== 'true'))
+      ) {
+        if (admin) {
+          if (keyData.isDeleted === 'true') {
+            throw new Error('Cannot update a deleted API key; restore it first')
+          }
+          throw new Error('API Key 不存在或已删除')
+        }
+        return { value: { keyData, updates: {} } }
+      }
+      if (!isPendingApiKeyActivation(keyData)) {
+        if (admin) {
+          throw new Error('该 API Key 已激活，或已有明确的过期时间')
+        }
+        return { value: { keyData, updates: {} } }
+      }
+      const now = new Date()
+      const updates = {
+        isActivated: 'true',
+        activatedAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + getActivationDurationMs(keyData)).toISOString(),
+        ...(!admin ? { lastUsedAt: now.toISOString() } : {}),
+        ...(enableKey ? { isActive: 'true' } : {}),
+      }
+      const transaction = client.multi()
+      this.queueEntitlementUpdate(transaction, keyId, updates)
+      if (enableKey) {
+        await apiKeyIndexService.updateIndex(keyId, { isActive: true }, keyData, transaction)
+      }
+      return {
+        transaction,
+        value: { keyData: { ...keyData, ...updates }, updates, previousActive: keyData.isActive === 'true' },
+      }
+    })
+    if (admin && enableKey && !result.previousActive) {
+      await this.appendChangeHistory(keyId, {
+        action: 'enable',
+        operator,
+        operatorType: 'admin',
+        before: { isActive: false },
+        after: { isActive: true },
+      })
+    }
+    return result
   }
 
   // 生成新的API Key
@@ -373,7 +440,7 @@ class ApiKeyService {
       totalCostLimit: parseFloat(keyData.totalCostLimit || 0),
       weeklyOpusCostLimit: parseFloat(keyData.weeklyOpusCostLimit || 0),
       tags: JSON.parse(keyData.tags || '[]'),
-      activationDays: parseInt(keyData.activationDays || 0),
+      activationDays: Number(keyData.activationDays ?? 0),
       activationUnit: keyData.activationUnit || 'days',
       expirationMode: keyData.expirationMode || 'fixed',
       isActivated: keyData.isActivated === 'true',
@@ -399,7 +466,7 @@ class ApiKeyService {
       const hashedKey = this._hashApiKey(apiKey)
 
       // 通过哈希值直接查找API Key（性能优化）
-      const keyData = await redis.findApiKeyByHash(hashedKey)
+      let keyData = await redis.findApiKeyByHash(hashedKey)
 
       if (!keyData) {
         // 警告：映射表查找失败，可能是竞态条件或映射表损坏
@@ -420,47 +487,19 @@ class ApiKeyService {
         return { valid: false, error: 'API key is disabled' }
       }
 
-      // 处理激活逻辑（仅在 activation 模式下）
-      if (keyData.expirationMode === 'activation' && keyData.isActivated !== 'true') {
-        // 首次使用，需要激活
-        const now = new Date()
-        const activationPeriod = parseInt(keyData.activationDays || 30) // 默认30
-        const activationUnit = keyData.activationUnit || 'days' // 默认天
-
-        // 根据单位计算过期时间
-        let milliseconds
-        if (activationUnit === 'hours') {
-          milliseconds = activationPeriod * 60 * 60 * 1000 // 小时转毫秒
-        } else {
-          milliseconds = activationPeriod * 24 * 60 * 60 * 1000 // 天转毫秒
+      // 处理激活逻辑（仅在 activation 模式且尚未设置显式过期时间时）
+      if (isPendingApiKeyActivation(keyData)) {
+        ;({ keyData } = await this.activatePendingApiKey(keyData.id, { expectedHash: hashedKey }))
+        if (!keyData?.id || keyData.apiKey !== hashedKey || keyData.isDeleted === 'true') {
+          return { valid: false, error: 'API key not found' }
         }
-
-        const expiresAt = new Date(now.getTime() + milliseconds)
-
-        // 更新激活状态和过期时间
-        keyData.isActivated = 'true'
-        keyData.activatedAt = now.toISOString()
-        keyData.expiresAt = expiresAt.toISOString()
-        keyData.lastUsedAt = now.toISOString()
-
-        // 保存到 Redis：hash + LAST_USED_AT 排序索引原子更新（激活会写 lastUsedAt，
-        // 排序索引须同步，否则按"最后使用时间"排序时该 key 长期错序）
-        await redis.setApiKeyWithLastUsedIndex(keyData.id, {
-          isActivated: keyData.isActivated,
-          activatedAt: keyData.activatedAt,
-          expiresAt: keyData.expiresAt,
-          lastUsedAt: keyData.lastUsedAt,
-        })
-
-        logger.success(
-          `API key activated: ${keyData.id} (${
-            keyData.name
-          }), will expire in ${activationPeriod} ${activationUnit} at ${expiresAt.toISOString()}`,
-        )
+        if (keyData.isActive !== 'true') {
+          return { valid: false, error: 'API key is disabled' }
+        }
       }
 
       // 检查是否过期
-      if (keyData.expiresAt && new Date() > new Date(keyData.expiresAt)) {
+      if (isApiKeyExpired(keyData)) {
         return { valid: false, error: 'API key has expired' }
       }
 
@@ -672,7 +711,7 @@ class ApiKeyService {
           // 添加激活相关字段
           expirationMode: keyData.expirationMode || 'fixed',
           isActivated: keyData.isActivated === 'true',
-          activationDays: parseInt(keyData.activationDays || 0),
+          activationDays: Number(keyData.activationDays ?? 0),
           activationUnit: keyData.activationUnit || 'days',
           activatedAt: keyData.activatedAt || null,
           claudeAccountId: keyData.claudeAccountId,
@@ -927,7 +966,7 @@ class ApiKeyService {
             parseInt(key.weeklyResetDay || 1),
             parseInt(key.weeklyResetHour || 0),
           )) || 0
-        key.activationDays = parseInt(key.activationDays || 0)
+        key.activationDays = Number(key.activationDays ?? 0)
         key.activationUnit = key.activationUnit || 'days'
         key.expirationMode = key.expirationMode || 'fixed'
         key.isActivated = key.isActivated === 'true'
@@ -1173,7 +1212,7 @@ class ApiKeyService {
         key.dailyCostLimit = parseFloat(key.dailyCostLimit) || 0
         key.totalCostLimit = parseFloat(key.totalCostLimit) || 0
         key.weeklyOpusCostLimit = parseFloat(key.weeklyOpusCostLimit) || 0
-        key.activationDays = parseInt(key.activationDays) || 0
+        key.activationDays = Number(key.activationDays ?? 0)
         key.isActive = key.isActive === 'true' || key.isActive === true
         key.enableModelRestriction = key.enableModelRestriction === 'true' || key.enableModelRestriction === true
         key.enableClientRestriction = key.enableClientRestriction === 'true' || key.enableClientRestriction === true
@@ -1326,10 +1365,22 @@ class ApiKeyService {
     const allKeys = await redis.batchGetApiKeys(keyIds)
     let deletedKeys = allKeys.filter((key) => key.isDeleted === true)
 
-    // 按名称过滤（搜索）
-    const keyword = (search || '').trim().toLowerCase()
+    // 按名称或完整 Key 精确过滤（搜索）
+    const rawKeyword = (search || '').trim()
+    const keyword = rawKeyword.toLowerCase()
     if (keyword) {
-      deletedKeys = deletedKeys.filter((key) => (key.name || '').toLowerCase().includes(keyword))
+      const candidateHashes = new Set(computeApiKeyCandidateHashes(rawKeyword))
+      let matchedHistoryKeyId = null
+      if (candidateHashes.size > 0) {
+        const resolved = await resolveApiKeyBySecret(rawKeyword)
+        matchedHistoryKeyId = resolved?.keyId || null
+      }
+      deletedKeys = deletedKeys.filter(
+        (key) =>
+          (key.name || '').toLowerCase().includes(keyword) ||
+          (candidateHashes.size > 0 && key.apiKey && candidateHashes.has(key.apiKey)) ||
+          (matchedHistoryKeyId && key.id === matchedHistoryKeyId),
+      )
     }
 
     // 按删除时间倒序，最近删除的排在前面
@@ -1506,6 +1557,20 @@ class ApiKeyService {
           } else {
             updatedData[field] = (value !== null && value !== undefined ? value : '').toString()
           }
+        }
+      }
+
+      // 对未激活的 activation 模式 Key 显式设置过期时间时，同步标记已激活，
+      // 避免首次认证按 activationDays 重新拉长过期时间或跳过已过期校验
+      if (
+        updatedData.expiresAt &&
+        keyData.expirationMode === 'activation' &&
+        keyData.isActivated !== 'true' &&
+        updates.isActivated === undefined
+      ) {
+        updatedData.isActivated = 'true'
+        if (!updatedData.activatedAt && !keyData.activatedAt) {
+          updatedData.activatedAt = new Date().toISOString()
         }
       }
 
@@ -2912,6 +2977,10 @@ class ApiKeyService {
           key: key.maskedKey || null, // Fast版本已提供maskedKey
           tokenLimit: parseInt(key.tokenLimit || 0),
           isActive: key.isActive === true, // Fast版本返回布尔值
+          expirationMode: key.expirationMode || 'fixed',
+          isActivated: key.isActivated === true || key.isActivated === 'true',
+          isExpired: isApiKeyExpired(key),
+          status: getApiKeyStatus(key),
           createdAt: key.createdAt,
           lastUsedAt: key.lastUsedAt,
           expiresAt: key.expiresAt,
@@ -3152,32 +3221,12 @@ class ApiKeyService {
     }
   }
 
-  // 清理过期的API Keys
+  // 清理过期的API Keys（过期与手动禁用区分，不再将过期 Key 的 isActive 改为 false）
   async cleanupExpiredKeys() {
-    try {
-      const apiKeys = await this.getAllApiKeysFast()
-      const now = new Date()
-      let cleanedCount = 0
-
-      for (const key of apiKeys) {
-        // 检查是否已过期且仍处于激活状态（Fast版本返回布尔值）
-        if (key.expiresAt && new Date(key.expiresAt) < now && key.isActive === true) {
-          // 将过期的 API Key 标记为禁用状态，而不是直接删除
-          await this.updateApiKey(key.id, { isActive: false })
-          logger.info(`API Key ${key.id} (${key.name}) has expired and been disabled`)
-          cleanedCount++
-        }
-      }
-
-      if (cleanedCount > 0) {
-        logger.success(`Disabled ${cleanedCount} expired API keys`)
-      }
-
-      return cleanedCount
-    } catch (error) {
-      logger.error('Failed to cleanup expired keys:', error)
-      return 0
-    }
+    logger.debug(
+      'Skipped mutating isActive for expired API keys: expiration is enforced separately from manual disable',
+    )
+    return 0
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -3242,7 +3291,7 @@ class ApiKeyService {
       const keyName = keyData.name || 'Unknown'
       return { valid: false, error: `API Key "${keyName}" 已被禁用`, keyName }
     }
-    if (keyData.isActivated === 'true' && keyData.expiresAt && new Date() > new Date(keyData.expiresAt)) {
+    if (isApiKeyExpired(keyData)) {
       const keyName = keyData.name || 'Unknown'
       return { valid: false, error: `API Key "${keyName}" 已过期`, keyName }
     }
@@ -3408,17 +3457,19 @@ class ApiKeyService {
       const prevActive = keyData.isActive === 'true' || keyData.isActive === true
       const prevActivated = keyData.isActivated === 'true' || keyData.isActivated === true
 
-      // [人工决策-2026-08-11 11:12:34] 管理员延时语义仅 opt-in（restoreActiveOnExtend），不进核销等旁路；快捷调整显式开启
-      if (options.restoreActiveOnExtend) {
-        // 延长到未来一律恢复 isActive=true，与续期 PUT 对齐；手动禁过后管理员延时视同意图启用
-        if (new Date(newExpiresAt) > now) {
-          updates.isActive = true
-        }
-        // activation 未激活号：管理员明确延时=立即激活，避免首次请求按 activationDays 覆盖 expiresAt
-        if (keyData.expirationMode === 'activation' && !prevActivated) {
-          updates.isActivated = true
-          updates.activatedAt = now.toISOString()
-        }
+      // 延长有效期与手动禁用解耦：默认不隐式改写 isActive，避免手动禁用（如退款）的 Key 在延时时被误恢复；
+      // 仅当管理员显式要求恢复启用（restoreActiveOnExtend=true）且新过期时间在未来时才恢复 isActive=true。
+      if (options.restoreActiveOnExtend === true && new Date(newExpiresAt) > now) {
+        updates.isActive = true
+      }
+      // activation 未激活号：管理员明确延时时同步标记已激活，避免首次请求按 activationDays 覆盖 expiresAt
+      if (
+        (options.activateIfUnactivated === true || options.restoreActiveOnExtend === true) &&
+        keyData.expirationMode === 'activation' &&
+        !prevActivated
+      ) {
+        updates.isActivated = true
+        updates.activatedAt = now.toISOString()
       }
 
       // 仅 opt-in 且实际从禁用→启用时记 enable 流水；核销默认不记

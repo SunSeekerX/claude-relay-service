@@ -1078,14 +1078,19 @@
           <span class="text-red-700 dark:text-red-300">核销对象：</span>
           <span>{{ revokingRedemption.apiKeyName || revokingRedemption.username || revokingRedemption.apiKeyId || '-' }}</span>
         </div>
-        <div v-if="revokingRedemption.quotaAmount || revokingRedemption.timeAmount">
+        <div v-if="revokingRedemption.quotaAdded || revokingRedemption.timeAdded">
           <span class="text-red-700 dark:text-red-300">核销内容：</span>
           <span>
-            <template v-if="revokingRedemption.quotaAmount">${{ revokingRedemption.quotaAmount }}</template>
-            <template v-if="revokingRedemption.quotaAmount && revokingRedemption.timeAmount"> + </template>
-            <template v-if="revokingRedemption.timeAmount">{{ revokingRedemption.timeAmount }}</template>
+            <template v-if="revokingRedemption.quotaAdded">${{ revokingRedemption.quotaAdded }}</template>
+            <template v-if="revokingRedemption.quotaAdded && revokingRedemption.timeAdded"> + </template>
+            <template v-if="revokingRedemption.timeAdded">
+              {{ revokingRedemption.timeAdded }}{{ revokingRedemption.timeUnit === 'hours' ? '小时' : revokingRedemption.timeUnit === 'months' ? '月' : '天' }}
+            </template>
           </span>
         </div>
+        <p v-if="revokingRedemption.timeRollback === 'activation'" class="pt-2">
+          将扣回本次增加的时长。未激活时扣减累计时长；已激活时提前到期时间，可能立即过期。手动禁用状态保持不变。
+        </p>
       </div>
       <div>
         <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">

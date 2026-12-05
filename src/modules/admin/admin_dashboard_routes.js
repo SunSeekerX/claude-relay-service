@@ -1,5 +1,6 @@
 import express from 'express'
 import { apiKeyService } from '../apikey/apikey_service.js'
+import { getApiKeyStatus } from '../apikey/apikey_status.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
 import { claudeConsoleAccountService } from '../account/account_claude_console_service.js'
 import { bedrockAccountService } from '../account/account_bedrock_service.js'
@@ -202,7 +203,7 @@ router.get(
           totalCacheReadTokensUsed += usage.cacheReadTokens || 0
           totalAllTokensUsed += usage.allTokens || 0
         }
-        if (key.isActive) {
+        if (getApiKeyStatus(key) === 'active') {
           activeApiKeys++
         }
       }

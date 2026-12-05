@@ -191,6 +191,25 @@
             </div>
           </div>
 
+          <!-- 手动禁用提示：修改过期时间默认不解除手动禁用 -->
+          <div
+            v-if="apiKey && apiKey.isActive === false"
+            class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200"
+          >
+            <p class="font-medium">
+              <i class="i-lucide-triangle-alert mr-1" />
+              当前 Key 处于手动禁用状态，仅修改过期时间不会自动恢复启用。
+            </p>
+            <label class="mt-2 flex cursor-pointer items-center gap-2">
+              <input
+                v-model="localForm.enableKey"
+                class="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                type="checkbox"
+              />
+              <span>保存时同时恢复启用此 Key</span>
+            </label>
+          </div>
+
           <!-- 操作按钮 -->
                     <div class="flex items-center gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
             <DialogSaveActions
@@ -281,7 +300,8 @@ const handleCancelModal = () => {
 const localForm = reactive({
   expireDuration: '',
   customExpireDate: '',
-  expiresAt: null
+  expiresAt: null,
+  enableKey: false
 })
 
 // 快捷选项
@@ -298,6 +318,16 @@ const quickOptions = [
 
 // 计算最小日期时间
 const minDateTime = computed(() => toStoreDateTime(new Date(Date.now() + 60_000)))
+
+// 当 Key 状态在弹窗保持打开期间恢复为启用时，重置恢复勾选框
+watch(
+  () => props.apiKey?.isActive,
+  (isActive) => {
+    if (isActive) {
+      localForm.enableKey = false
+    }
+  }
+)
 
 // 监听显示状态，初始化表单
 watch(
@@ -322,6 +352,7 @@ watch(
 // 初始化表单
 const initializeForm = () => {
   saving.value = false
+  localForm.enableKey = false
 
   if (props.apiKey.expiresAt) {
     localForm.expireDuration = 'custom'
@@ -430,6 +461,7 @@ const handleSave = (closeAfter = false) => {
   emit('save', {
     keyId: props.apiKey.id,
     expiresAt: localForm.expiresAt,
+    enableKey: props.apiKey?.isActive === false ? localForm.enableKey : false,
     closeAfter
   })
 }
@@ -452,6 +484,7 @@ const handleActivateNow = async () => {
   emit('save', {
     keyId: props.apiKey.id,
     activateNow: true,
+    enableKey: props.apiKey?.isActive === false ? localForm.enableKey : false,
     closeAfter: false
   })
 }

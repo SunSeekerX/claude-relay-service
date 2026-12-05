@@ -1,4 +1,5 @@
 import { logger } from './logger.js'
+import { sanitizeUrlForLog } from './http_access_log.js'
 import { ok, isEnvelope, sendResult, sendError, resolveStatusCode } from './http_result.js'
 
 // handler 已自行写完响应（流式/文件）时返回此哨兵，asyncRoute 不再 json
@@ -29,7 +30,7 @@ export const asyncRoute = (labelOrHandler, maybeHandler) => {
       }
       return sendResult(res, ok(result))
     } catch (error) {
-      const logLabel = label || `${req.method} ${req.originalUrl}`
+      const logLabel = label || `${req.method} ${sanitizeUrlForLog(req.originalUrl)}`
       const statusCode = resolveStatusCode(error, 500)
       if (statusCode >= 500) {
         logger.error(logLabel, error)

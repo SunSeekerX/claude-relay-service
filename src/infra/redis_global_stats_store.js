@@ -1,6 +1,7 @@
 import { logger } from '../common/logger.js'
 import { config } from '../../config/config.js'
 import { RedisKeys } from './redis_key.js'
+import { getApiKeyStatus, isApiKeyDeleted } from '../modules/apikey/apikey_status.js'
 // ===
 // 全局统计聚合 / 数据迁移 / 系统指标清理（从 src/models/redis.js 按域抽出）
 // 经 attach(redisClient) 挂到同一个 RedisClient 单例上，this 绑定与原文件一致。
@@ -126,25 +127,42 @@ export const attach = (redisClient) => {
     }
   }
 
-  // 快速获取 API Key 计数（不拉全量数据）
+  // 快速获取 API Key 计数（不拉全量数据；活跃数排除已删除、手动禁用及已过期）
   redisClient.getApiKeyCount = async function () {
     const keyIds = await this.scanApiKeyIds()
     if (!keyIds || keyIds.length === 0) {
       return { total: 0, active: 0 }
     }
 
-    // 批量获取 isActive 字段
     const pipeline = this.client.pipeline()
-    keyIds.forEach((id) => pipeline.hget(RedisKeys.apiKey.byId(id), 'isActive'))
+    keyIds.forEach((id) =>
+      pipeline.hmget(RedisKeys.apiKey.byId(id), 'isActive', 'expiresAt', 'expirationMode', 'isActivated', 'isDeleted'),
+    )
     const results = await pipeline.exec()
+    const nowMs = Date.now()
 
+    let total = 0
     let active = 0
-    results.forEach(([err, val]) => {
-      if (!err && (val === 'true' || val === true)) {
+    results.forEach(([err, values]) => {
+      if (err || !Array.isArray(values)) {
+        return
+      }
+      const keyData = {
+        isActive: values[0],
+        expiresAt: values[1],
+        expirationMode: values[2],
+        isActivated: values[3],
+        isDeleted: values[4],
+      }
+      if (isApiKeyDeleted(keyData)) {
+        return
+      }
+      total++
+      if (getApiKeyStatus(keyData, nowMs) === 'active') {
         active++
       }
     })
-    return { total: keyIds.length, active }
+    return { total, active }
   }
 
   // 清理过期的系统分钟统计数据（启动时调用）

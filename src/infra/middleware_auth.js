@@ -1424,7 +1424,7 @@ export const authenticateApiKey = async (req, res, next) => {
       stack: error.stack,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl,
+      url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
     })
 
     return res.status(500).json({
@@ -1510,7 +1510,7 @@ export const authenticateAdmin = async (req, res, next) => {
       error: error.message,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl,
+      url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
     })
 
     return sendAuthFail(res, 500, 'Internal server error during admin authentication')
@@ -1576,7 +1576,7 @@ export const authenticateUser = async (req, res, next) => {
       error: error.message,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl,
+      url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
     })
 
     return sendAuthFail(res, 500, 'Internal server error during user authentication')
@@ -1668,7 +1668,7 @@ export const authenticateUserOrAdmin = async (req, res, next) => {
       error: error.message,
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      url: req.originalUrl,
+      url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
     })
 
     return sendAuthFail(res, 500, 'Internal server error during authentication')
@@ -1690,7 +1690,9 @@ export const requireRole = (allowedRoles) => (req, res, next) => {
     if (allowed.includes(userRole)) {
       return next()
     } else {
-      logger.security(`Access denied for user ${req.user.username} (role: ${userRole}) to ${req.originalUrl}`)
+      logger.security(
+        `Access denied for user ${req.user.username} (role: ${userRole}) to ${httpAccessLog.sanitizeUrlForLog(req.originalUrl)}`,
+      )
       return sendAuthFail(res, 403, `This resource requires one of the following roles: ${allowed.join(', ')}`)
     }
   }
@@ -1746,6 +1748,7 @@ export const corsMiddleware = (req, res, next) => {
       'Accept',
       'Authorization',
       'x-api-key',
+      'x-api-key-search',
       'x-goog-api-key',
       'api-key',
       'x-admin-token',
@@ -1870,7 +1873,7 @@ export const requestLogger = (req, res, next) => {
 
   const isDebugRoute = req.originalUrl.includes('event_logging')
   if (req.originalUrl !== '/health') {
-    logger.debug(`> [${requestId}] ${req.method} ${req.originalUrl}`, {
+    logger.debug(`> [${requestId}] ${req.method} ${httpAccessLog.sanitizeUrlForLog(req.originalUrl)}`, {
       ip: clientIP,
       // 入口 debug 也摘要，避免 body 刷屏
       body:
@@ -2111,7 +2114,7 @@ export const errorHandler = (error, req, res, _next) => {
   const logPayload = {
     error: error?.message,
     stack: error?.stack,
-    url: req.originalUrl,
+    url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
     method: req.method,
     ip: req.ip || 'unknown',
     userAgent: req.get('User-Agent') || 'unknown',
@@ -2173,7 +2176,7 @@ export const errorHandler = (error, req, res, _next) => {
   }
   if (isDevelopment) {
     errorResponse.stack = error?.stack
-    errorResponse.url = req.originalUrl
+    errorResponse.url = httpAccessLog.sanitizeUrlForLog(req.originalUrl)
     errorResponse.method = req.method
   }
   return res.status(statusCode).json(errorResponse)

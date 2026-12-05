@@ -70,6 +70,7 @@ export const revokeRedemptionBodySchema = z.object({
 export const extendExpiryBodySchema = z.object({
   amount: z.coerce.number().positive('amount must be a positive number'),
   unit: z.string().optional().default('days'),
+  enableKey: z.boolean().optional().default(false),
 })
 
 export const parsePaymentConfigBody = (body) => parseBody(paymentConfigBodySchema, body, '支付配置')

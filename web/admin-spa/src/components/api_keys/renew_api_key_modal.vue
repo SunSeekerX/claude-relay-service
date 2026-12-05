@@ -41,7 +41,7 @@
                 </p>
                 <p class="mt-1 text-sm text-gray-600 dark:text-gray-300">
                   当前过期时间：{{
-                    apiKey.expiresAt ? formatExpireDate(apiKey.expiresAt) : '永不过期'
+                    currentExpiresAt ? formatExpireDate(currentExpiresAt) : '永不过期'
                   }}
                 </p>
               </div>
@@ -74,6 +74,24 @@
               新的过期时间：{{ formatExpireDate(form.newExpiresAt) }}
             </p>
           </div>
+
+          <div
+            v-if="!currentIsActive"
+            class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200"
+          >
+            <p class="font-medium">
+              <i class="i-lucide-triangle-alert mr-1" />
+              当前 Key 处于手动禁用状态，仅续期不会自动恢复启用。
+            </p>
+            <label class="mt-2 flex cursor-pointer items-center gap-2">
+              <input
+                v-model="form.enableKey"
+                class="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                type="checkbox"
+              />
+              <span>续期时同时恢复启用此 Key</span>
+            </label>
+          </div>
         </div>
 
         <div class="flex items-center gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
@@ -91,7 +109,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
@@ -145,18 +163,34 @@ const renewDurationOptions = [
   { value: 'permanent', label: '设为永不过期' }
 ]
 
+// 弹窗当前展示/提交所使用的实时状态（点击「保存」不关闭弹窗时就地同步，避免仍显示手动禁用或重复提交 isActive）
+const currentIsActive = ref(!!props.apiKey.isActive)
+const currentExpiresAt = ref(props.apiKey.expiresAt || null)
+
 // 表单数据
 const form = reactive({
   renewDuration: '30d',
   customExpireDate: '',
-  newExpiresAt: null
+  newExpiresAt: null,
+  enableKey: false
 })
+
+watch(
+  () => [props.apiKey?.id, props.apiKey?.isActive, props.apiKey?.expiresAt],
+  ([, isActive, expiresAt]) => {
+    currentIsActive.value = !!isActive
+    currentExpiresAt.value = expiresAt || null
+    if (currentIsActive.value) {
+      form.enableKey = false
+    }
+  }
+)
 
 // 计算最小日期时间（保留供后续校验；选择器本身不限制 min）
 const minDateTime = computed(() => {
   // 如果有当前过期时间且未过期，从当前过期时间开始
-  if (props.apiKey.expiresAt && new Date(props.apiKey.expiresAt) > new Date()) {
-    return toStoreDateTime(props.apiKey.expiresAt)
+  if (currentExpiresAt.value && new Date(currentExpiresAt.value) > new Date()) {
+    return toStoreDateTime(currentExpiresAt.value)
   }
   // 否则从现在开始
   return toStoreDateTime(new Date(Date.now() + 60_000))
@@ -186,8 +220,8 @@ const updateRenewExpireAt = () => {
 
   // 计算新的过期时间
   const baseDate =
-    props.apiKey.expiresAt && new Date(props.apiKey.expiresAt) > new Date()
-      ? new Date(props.apiKey.expiresAt)
+    currentExpiresAt.value && new Date(currentExpiresAt.value) > new Date()
+      ? new Date(currentExpiresAt.value)
       : new Date()
 
   const duration = form.renewDuration
@@ -228,16 +262,30 @@ const renewApiKey = async (closeAfter = false) => {
   loading.value = true
 
   try {
+    const nextExpiresAt = form.renewDuration === 'permanent' ? null : form.newExpiresAt
+    const shouldEnable = !currentIsActive.value && form.enableKey
     const data = {
-      expiresAt: form.renewDuration === 'permanent' ? null : form.newExpiresAt
+      expiresAt: nextExpiresAt
+    }
+    if (shouldEnable) {
+      data.isActive = true
     }
 
     const result = await httpApis.updateApiKeyApi(props.apiKey.id, data)
 
     if (isOk(result)) {
-      showToast('API Key 续期成功', 'success')
-      emit('success', closeAfter)
-      if (closeAfter) requestClose()
+      currentExpiresAt.value = nextExpiresAt
+      if (shouldEnable) {
+        currentIsActive.value = true
+        form.enableKey = false
+      }
+      emit('success', {
+        keyId: props.apiKey.id,
+        expiresAt: nextExpiresAt,
+        isActive: shouldEnable ? true : currentIsActive.value,
+        closeAfter
+      })
+      if (closeAfter) visible.value = false
     } else {
       showToast(msgOf(result, '续期失败'), 'error')
     }

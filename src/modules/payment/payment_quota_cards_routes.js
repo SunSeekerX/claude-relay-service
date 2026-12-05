@@ -185,7 +185,8 @@ router.post(
   asyncRoute('Failed to extend expiry', async (req) => {
     const input = parseExtendExpiryBody(req.body)
     return apiKeyService.extendExpiry(req.params.id, parseInt(input.amount), input.unit || 'days', {
-      restoreActiveOnExtend: true,
+      activateIfUnactivated: true,
+      restoreActiveOnExtend: input.enableKey === true,
       operator: req.admin?.username || 'admin',
       operatorType: 'admin',
     })

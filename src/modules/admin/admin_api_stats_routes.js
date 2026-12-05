@@ -4,6 +4,7 @@ import { redis } from '../../infra/redis.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { logger } from '../../common/logger.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
+import { isApiKeyDeleted, isApiKeyExpired } from '../apikey/apikey_status.js'
 import { rotateCredential, queryCustomerCredentialHistory } from '../apikey/apikey_credential_history.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
@@ -166,7 +167,7 @@ router.post(
       // 直接通过 ID 获取 API Key 数据
       keyData = await redis.getApiKey(apiId)
 
-      if (!keyData || Object.keys(keyData).length === 0) {
+      if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
         logger.security(`API key not found for ID: ${apiId} from ${req.ip || 'unknown'}`)
         throw notFound('The specified API key does not exist')
       }
@@ -178,7 +179,7 @@ router.post(
       }
 
       // 检查是否过期
-      if (keyData.expiresAt && new Date() > new Date(keyData.expiresAt)) {
+      if (isApiKeyExpired(keyData)) {
         const keyName = keyData.name || 'Unknown'
         throw forbidden(`API Key "${keyName}" 已过期`, { data: { keyName } })
       }
@@ -604,7 +605,7 @@ router.get(
     }
 
     const keyData = await redis.getApiKey(apiId)
-    if (!keyData || Object.keys(keyData).length === 0) {
+    if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
       throw notFound('The specified API key does not exist')
     }
 
@@ -612,7 +613,7 @@ router.get(
       throw forbidden(`API Key "${keyData.name || 'Unknown'}" 已被禁用`)
     }
 
-    if (keyData.expiresAt && new Date() > new Date(keyData.expiresAt)) {
+    if (isApiKeyExpired(keyData)) {
       throw forbidden(`API Key "${keyData.name || 'Unknown'}" 已过期`)
     }
 
@@ -874,7 +875,7 @@ router.post(
       apiIds.map(async (apiId) => {
         const keyData = await redis.getApiKey(apiId)
 
-        if (!keyData || Object.keys(keyData).length === 0) {
+        if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
           return { error: 'Not found', apiId }
         }
 
@@ -884,7 +885,7 @@ router.post(
         }
 
         // 检查是否过期
-        if (keyData.expiresAt && new Date() > new Date(keyData.expiresAt)) {
+        if (isApiKeyExpired(keyData)) {
           return { error: 'Expired', apiId }
         }
 
@@ -1367,7 +1368,7 @@ router.post(
       // 直接通过 ID 获取 API Key 数据
       keyData = await redis.getApiKey(apiId)
 
-      if (!keyData || Object.keys(keyData).length === 0) {
+      if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
         logger.security(`API key not found for ID: ${apiId} from ${req.ip || 'unknown'}`)
         throw notFound('The specified API key does not exist')
       }
@@ -1376,6 +1377,12 @@ router.post(
       if (keyData.isActive !== 'true') {
         const keyName = keyData.name || 'Unknown'
         throw forbidden(`API Key "${keyName}" 已被禁用`, { data: { keyName } })
+      }
+
+      // 检查是否过期
+      if (isApiKeyExpired(keyData)) {
+        const keyName = keyData.name || 'Unknown'
+        throw forbidden(`API Key "${keyName}" 已过期`, { data: { keyName } })
       }
 
       keyId = apiId
@@ -1582,9 +1589,9 @@ router.post(
       throw badRequest('API ID 格式无效')
     }
 
-    // 验证 API Key 存在且有效
+    // 验证 API Key 存在且有效（仅阻止已删除与手动禁用；自然过期的 Key 仍可兑换时间卡续期）
     const keyData = await redis.getApiKey(apiId)
-    if (!keyData || Object.keys(keyData).length === 0) {
+    if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
       throw notFound('API Key 不存在')
     }
 

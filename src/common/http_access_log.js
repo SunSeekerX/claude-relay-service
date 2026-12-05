@@ -1,5 +1,6 @@
 import chalk from 'chalk'
 import { env } from '../../config/env.js'
+import { config } from '../../config/config.js'
 // HTTP 访问日志：人类可读摘要（对齐 llysc http_logger / request_body_log 思路）
 // - 大数组/大对象不整包 dump
 // - messages/input 等 AI 请求体压成计数摘要
@@ -17,6 +18,9 @@ const FILE_ARRAY_PREVIEW = 5
 const SENSITIVE_KEY_RE =
   /pass(word)?|secret|token|authorization|api[_-]?key|refresh[_-]?token|access[_-]?token|cookie|credential/i
 
+const SENSITIVE_QUERY_PARAM_RE =
+  /^(pass(word)?|secret|token|authorization|key|api[_-]?key|exact[_-]?key|refresh[_-]?token|access[_-]?token|credential)$/i
+
 export const maskSecret = (value) => {
   const text = String(value ?? '')
   if (!text) {
@@ -26,6 +30,59 @@ export const maskSecret = (value) => {
     return '***'
   }
   return `${text.slice(0, 4)}***${text.slice(-4)}`
+}
+
+const looksLikeSecretQueryValue = (value) => {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed || /\s/.test(trimmed)) {
+    return false
+  }
+  const configuredPrefix = String(config.security?.apiKeyPrefix || 'cr_').trim()
+  if (configuredPrefix && trimmed.startsWith(configuredPrefix) && trimmed.length >= configuredPrefix.length + 16) {
+    return true
+  }
+  return /^(cr_|sk-)/i.test(trimmed) && trimmed.length >= 20
+}
+
+// 脱敏访问日志里的 query string：防止精确 Key 搜索或 key/apiKey 查询参数把明文 Key 落盘
+export const sanitizeQueryForLog = (query) => {
+  if (typeof query !== 'string' || !query) {
+    return query
+  }
+  try {
+    const params = new URLSearchParams(query)
+    const searchMode = params.get('searchMode')
+    let changed = false
+    const sanitized = new URLSearchParams()
+    for (const [paramKey, paramValue] of params.entries()) {
+      const isExactSearchSecret =
+        paramKey === 'search' && paramValue && (searchMode === 'exactKey' || looksLikeSecretQueryValue(paramValue))
+      if ((SENSITIVE_QUERY_PARAM_RE.test(paramKey) && paramValue) || isExactSearchSecret) {
+        sanitized.append(paramKey, maskSecret(paramValue.trim()))
+        changed = true
+      } else {
+        sanitized.append(paramKey, paramValue)
+      }
+    }
+    return changed ? sanitized.toString() : query
+  } catch {
+    return query
+  }
+}
+
+// 脱敏包含查询参数的完整 URL（供鉴权错误日志、异常处理日志与路由日志复用）
+export const sanitizeUrlForLog = (rawUrl) => {
+  if (typeof rawUrl !== 'string' || !rawUrl) {
+    return rawUrl
+  }
+  const queryIdx = rawUrl.indexOf('?')
+  if (queryIdx === -1) {
+    return rawUrl
+  }
+  const pathOnly = rawUrl.slice(0, queryIdx)
+  const query = rawUrl.slice(queryIdx + 1)
+  const safeQuery = sanitizeQueryForLog(query)
+  return safeQuery ? `${pathOnly}?${safeQuery}` : pathOnly
 }
 
 export const formatBytes = (n) => {
@@ -367,11 +424,13 @@ export const buildAccessLogPayload = ({
     consoleMeta.ip = ip
   }
 
+  const safeQuery = typeof query === 'string' ? sanitizeQueryForLog(query) : query
+
   // 2xx GET 默认不打完整 res/ua/referer，避免管理端列表刷屏
   const isQuietGet = String(method).toUpperCase() === 'GET' && status < 400
   if (!isQuietGet) {
-    if (query) {
-      consoleMeta.query = summarizeForLog(query, 'console')
+    if (safeQuery) {
+      consoleMeta.query = summarizeForLog(safeQuery, 'console')
     }
     if (requestBody && typeof requestBody === 'object' && Object.keys(requestBody).length) {
       consoleMeta.req = summarizeForLog(requestBody, 'console')
@@ -435,8 +494,8 @@ export const buildAccessLogPayload = ({
   if (authInfo) {
     fileMeta.auth = summarizeForLog(authInfo, 'file')
   }
-  if (query) {
-    fileMeta.query = summarizeForLog(query, 'file')
+  if (safeQuery) {
+    fileMeta.query = summarizeForLog(safeQuery, 'file')
   }
   if (requestBody && typeof requestBody === 'object' && Object.keys(requestBody).length) {
     fileMeta.req = summarizeForLog(requestBody, 'file')

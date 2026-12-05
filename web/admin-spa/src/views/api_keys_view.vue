@@ -54,6 +54,17 @@
                 />
               </div>
 
+              <!-- 状态筛选器 -->
+              <div class="min-w-[130px]">
+                <CustomDropdown
+                  v-model="selectedStatusFilter"
+                  accent="green"
+                  icon="i-lucide-list-filter"
+                  :options="statusFilterOptions"
+                  placeholder="全部状态"
+                />
+              </div>
+
               <!-- 模型筛选器 -->
               <div class="min-w-[140px]">
                 <CustomDropdown
@@ -67,8 +78,8 @@
               </div>
 
               <!-- 搜索模式与搜索框 -->
-              <div class="flex min-w-[240px] flex-col gap-2 sm:flex-row sm:items-center">
-                <div class="sm:w-44">
+              <div class="flex min-w-[260px] flex-col gap-2 sm:flex-row sm:items-center">
+                <div class="sm:w-40">
                   <CustomDropdown
                     v-model="searchMode"
                     accent="cyan"
@@ -77,19 +88,14 @@
                     placeholder="选择搜索类型"
                   />
                 </div>
-                <div class="toolbar-search-wrap group">
+                <div class="toolbar-search-wrap group sm:min-w-[260px]">
                   <div class="relative flex items-center">
                     <input
                       v-model="searchKeyword"
-                      class="toolbar-search-input"
-                      :placeholder="
-                        searchMode === 'bindingAccount'
-                          ? '搜索所属账号...'
-                          : isLdapEnabled
-                            ? '搜索名称或所有者...'
-                            : '搜索名称...'
-                      "
+                      class="toolbar-search-input !pr-8"
+                      :placeholder="searchInputPlaceholder"
                       type="text"
+                      @keyup.enter="applyImmediateSearch"
                     />
                     <i
                       class="input-affix-icon input-affix-icon--left i-lucide-search text-cyan-500"
@@ -98,6 +104,7 @@
                       v-if="searchKeyword"
                       aria-label="清空 Key 搜索"
                       class="absolute right-2 flex h-5 w-5 items-center justify-center rounded-full text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-700 dark:hover:text-gray-300"
+                      type="button"
                       @click="clearSearch"
                     >
                       <i class="i-lucide-x text-sm" />
@@ -292,6 +299,17 @@
             </span>
           </div>
 
+          <!-- 历史旧 Key 精确命中提示 -->
+          <div
+            v-if="!apiKeysLoading && exactKeyMatch?.found && exactKeyMatch.matchedBy === 'history' && apiKeys.length > 0"
+            class="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800 dark:border-blue-800/60 dark:bg-blue-900/20 dark:text-blue-200"
+          >
+            <span class="inline-flex items-center gap-1.5">
+              <i class="i-lucide-history text-base" />
+              已通过历史旧 Key 精确匹配到当前 Key「{{ exactKeyMatch.keyName || exactKeyMatch.keyId }}」（该 Key 曾更换过凭据，可点击「Key 轨迹」核查）
+            </span>
+          </div>
+
           <div v-if="apiKeysLoading" class="py-12 text-center">
             <div class="loading-spinner mx-auto mb-4" />
             <p class="text-gray-500 dark:text-gray-400">正在加载 API Keys...</p>
@@ -303,8 +321,57 @@
             >
               <i class="i-lucide-key text-xl text-gray-400" />
             </div>
-            <p class="text-lg text-gray-500 dark:text-gray-400">暂无 API Keys</p>
-            <p class="mt-2 text-sm text-gray-400">点击上方按钮创建您的第一个 API Key</p>
+            <template v-if="exactKeyMatch?.found && exactKeyMatch.isDeleted">
+              <p class="text-lg text-gray-700 dark:text-gray-200">
+                精确匹配到 Key「{{ exactKeyMatch.keyName || exactKeyMatch.keyId }}」，但该 Key 已在已删除列表中
+              </p>
+              <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
+                可前往「已删除 API Keys」页签查看详情或恢复该 Key
+              </p>
+              <button
+                class="btn btn-primary mt-4 px-4 py-2 text-sm"
+                type="button"
+                @click="jumpToDeletedExactKey"
+              >
+                前往已删除列表查看
+              </button>
+            </template>
+            <template v-else-if="exactKeyMatch?.found && exactKeyMatch.filteredOut">
+              <p class="text-lg text-gray-700 dark:text-gray-200">
+                精确匹配到 Key「{{ exactKeyMatch.keyName || exactKeyMatch.keyId }}」（当前状态：{{ getApiKeyStatusLabel(exactKeyMatch.status) }}）
+              </p>
+              <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
+                该 Key 被当前的状态、标签或模型筛选条件过滤
+              </p>
+              <button
+                class="btn btn-secondary mt-4 px-4 py-2 text-sm"
+                type="button"
+                @click="clearNonSearchFilters"
+              >
+                清空筛选条件
+              </button>
+            </template>
+            <template v-else-if="searchMode === 'exactKey' && searchKeyword.trim()">
+              <p class="text-lg text-gray-500 dark:text-gray-400">未找到匹配的 API Key</p>
+              <p class="mt-2 text-sm text-gray-400">
+                请核对输入的完整 Key 是否正确（支持当前 Key 或已换发的历史旧 Key）
+              </p>
+            </template>
+            <template v-else-if="hasActiveFilters">
+              <p class="text-lg text-gray-500 dark:text-gray-400">没有符合条件的 API Keys</p>
+              <p class="mt-2 text-sm text-gray-400">可调整筛选条件或清空搜索后重试</p>
+              <button
+                class="btn btn-secondary mt-4 px-4 py-2 text-sm"
+                type="button"
+                @click="resetAllFilters"
+              >
+                重置筛选
+              </button>
+            </template>
+            <template v-else>
+              <p class="text-lg text-gray-500 dark:text-gray-400">暂无 API Keys</p>
+              <p class="mt-2 text-sm text-gray-400">点击上方按钮创建您的第一个 API Key</p>
+            </template>
           </div>
 
           <!-- 桌面端表格视图 -->
@@ -636,21 +703,20 @@
                       <td class="whitespace-nowrap px-3 py-3">
                         <div class="flex items-center gap-2">
                           <AppSwitch
-                            color="green"
+                            :color="getApiKeyDisplayStatus(key) === 'expired' ? 'amber' : 'green'"
                             :model-value="!!key.isActive"
                             size="sm"
-                            :title="key.isActive ? '点击禁用' : '点击激活'"
+                            :title="getApiKeySwitchTitle(key)"
                             @change="toggleApiKeyStatus(key)"
                           />
                           <span
                             :class="[
                               'text-sm font-semibold',
-                              key.isActive
-                                ? 'text-green-700 dark:text-green-400'
-                                : 'text-red-600 dark:text-red-400'
+                              getApiKeyStatusTextClass(key)
                             ]"
+                            :title="getApiKeyStatusTooltip(key)"
                           >
-                            {{ key.isActive ? '活跃' : '禁用' }}
+                            {{ getApiKeyStatusLabel(getApiKeyDisplayStatus(key)) }}
                           </span>
                         </div>
                       </td>
@@ -910,8 +976,8 @@
                           <!-- 已设置过期时间 -->
                           <span v-else-if="key.expiresAt">
                             <span
-                              v-if="isApiKeyExpired(key.expiresAt)"
-                              class="inline-flex cursor-pointer items-center text-red-600 hover:underline"
+                              v-if="isApiKeyExpired(key.expiresAt, key)"
+                              class="inline-flex cursor-pointer items-center text-amber-600 hover:underline dark:text-amber-400"
 
                               @click.stop="startEditExpiry(key)"
                             >
@@ -1026,7 +1092,7 @@
                           <button
                             v-if="
                               key.expiresAt &&
-                              (isApiKeyExpired(key.expiresAt) ||
+                              (isApiKeyExpired(key.expiresAt, key) ||
                                 isApiKeyExpiringSoon(key.expiresAt))
                             "
                             class="rounded px-2 py-1 text-sm font-medium text-green-600 transition-colors hover:bg-green-50 hover:text-green-900 dark:text-green-400 dark:hover:bg-green-900/20"
@@ -1053,12 +1119,12 @@
                                 : 'text-green-600 hover:bg-green-50 hover:text-green-900 dark:text-green-400 dark:hover:bg-green-900/20',
                               'rounded px-2 py-1 text-sm font-medium transition-colors'
                             ]"
-                            :title="key.isActive ? '禁用' : '激活'"
+                            :title="key.isActive ? '直接禁用' : '恢复启用'"
                             type="button"
                             @click="toggleApiKeyStatus(key)"
                           >
                             <i :class="[key.isActive ? 'i-lucide-ban' : 'i-lucide-circle-check']" />
-                            <span class="ml-1">{{ key.isActive ? '禁用' : '激活' }}</span>
+                            <span class="ml-1">{{ key.isActive ? '禁用' : '启用' }}</span>
                           </button>
                           <button
                             class="rounded px-2 py-1 text-sm font-medium text-red-600 transition-colors hover:bg-red-50 hover:text-red-900 dark:text-red-400 dark:hover:bg-red-900/20"
@@ -1360,18 +1426,16 @@
                 <span
                   :class="[
                     'inline-flex items-center rounded-full px-2 py-1 text-sm font-semibold',
-                    key.isActive
-                      ? 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300'
-                      : 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300'
+                    getApiKeyStatusBadgeClass(key)
                   ]"
                 >
                   <div
                     :class="[
                       'mr-1.5 h-1.5 w-1.5 rounded-full',
-                      key.isActive ? 'bg-green-500' : 'bg-red-500'
+                      getApiKeyStatusDotClass(key)
                     ]"
                   />
-                  {{ key.isActive ? '活跃' : '已停用' }}
+                  {{ getApiKeyStatusLabel(getApiKeyDisplayStatus(key)) }}
                 </span>
               </div>
 
@@ -1677,10 +1741,22 @@
                   <div class="flex items-center gap-1">
                     <span
                       :class="
-                        isApiKeyExpiringSoon(key.expiresAt) ? 'font-semibold text-orange-600' : ''
+                        isApiKeyExpired(key.expiresAt, key)
+                          ? 'font-semibold text-red-600 dark:text-red-400'
+                          : isApiKeyExpiringSoon(key.expiresAt)
+                            ? 'font-semibold text-orange-600'
+                            : ''
                       "
                     >
-                      {{ key.expiresAt ? formatDate(key.expiresAt) : '永不过期' }}
+                      {{
+                        key.expirationMode === 'activation' && !key.isActivated
+                          ? `未激活 (${key.activationDays || (key.activationUnit === 'hours' ? 24 : 30)}${key.activationUnit === 'hours' ? '小时' : '天'})`
+                          : isApiKeyExpired(key.expiresAt, key)
+                            ? `已过期 (${formatDate(key.expiresAt)})`
+                            : key.expiresAt
+                              ? formatDate(key.expiresAt)
+                              : '永不过期'
+                      }}
                     </span>
                     <button
                       aria-label="编辑过期时间"
@@ -1761,7 +1837,7 @@
                 <button
                   v-if="
                     key.expiresAt &&
-                    (isApiKeyExpired(key.expiresAt) || isApiKeyExpiringSoon(key.expiresAt))
+                    (isApiKeyExpired(key.expiresAt, key) || isApiKeyExpiringSoon(key.expiresAt))
                   "
                   class="flex items-center justify-center gap-1 rounded-lg bg-green-50 px-3 py-1.5 text-sm text-green-600 transition-colors hover:bg-green-100 dark:bg-green-900/30 dark:text-green-300 dark:hover:bg-green-900/50"
                   type="button"
@@ -1789,7 +1865,7 @@
                   @click="toggleApiKeyStatus(key)"
                 >
                   <i :class="[key.isActive ? 'i-lucide-ban' : 'i-lucide-circle-check']" />
-                  {{ key.isActive ? '禁用' : '激活' }}
+                  {{ key.isActive ? '禁用' : '启用' }}
                 </button>
                 <button
                   class="flex items-center justify-center gap-1 rounded-lg bg-red-50 px-3 py-1.5 text-sm text-red-600 transition-colors hover:bg-red-100 dark:bg-red-900/30 dark:text-red-300 dark:hover:bg-red-900/50"
@@ -1822,7 +1898,7 @@
                     <input
                       v-model="deletedSearchKeyword"
                       class="toolbar-search-input pr-8"
-                      placeholder="搜索已删除 Key 名称..."
+                      placeholder="搜索已删除 Key 名称或完整 Key..."
                       type="text"
                       @keyup.enter="applyDeletedSearch"
                     />
@@ -2566,6 +2642,15 @@ const selectedApiKeyForDetail = ref(null)
 const showUsageRecordsDialog = ref(false)
 const selectedApiKeyForTimeline = ref(null)
 
+// 状态筛选相关（区分 活跃 / 已过期 / 已禁用）
+const selectedStatusFilter = ref('')
+const statusFilterOptions = [
+  { value: '', label: '全部状态', icon: 'i-lucide-list-filter' },
+  { value: 'active', label: '活跃', icon: 'i-lucide-circle-check' },
+  { value: 'expired', label: '已过期', icon: 'i-lucide-clock' },
+  { value: 'disabled', label: '已禁用', icon: 'i-lucide-ban' }
+]
+
 // 标签相关
 const selectedTagFilter = ref('')
 const availableTags = ref([])
@@ -2577,10 +2662,28 @@ const availableModels = ref([])
 // 搜索相关
 const searchKeyword = ref('')
 const searchMode = ref('apiKey')
+const exactKeyMatch = ref(null)
 const searchModeOptions = computed(() => [
-  { value: 'apiKey', label: '按Key名称', icon: 'i-lucide-key' },
+  { value: 'apiKey', label: '按名称/Key', icon: 'i-lucide-search' },
+  { value: 'exactKey', label: '按完整Key', icon: 'i-lucide-key-round' },
   { value: 'bindingAccount', label: '按所属账号', icon: 'i-lucide-badge-check' }
 ])
+const searchInputPlaceholder = computed(() => {
+  if (searchMode.value === 'exactKey') {
+    return '输入完整 API Key 精确查找...'
+  }
+  if (searchMode.value === 'bindingAccount') {
+    return '搜索所属账号...'
+  }
+  return isLdapEnabled.value ? '搜索名称、所有者或粘贴完整 Key...' : '搜索名称或粘贴完整 Key...'
+})
+const hasActiveFilters = computed(
+  () =>
+    Boolean(searchKeyword.value.trim()) ||
+    Boolean(selectedStatusFilter.value) ||
+    Boolean(selectedTagFilter.value) ||
+    selectedModels.value.length > 0
+)
 
 const tagOptions = computed(() => {
   const options = [{ value: '', label: '所有标签', icon: 'i-lucide-asterisk' }]
@@ -2886,8 +2989,11 @@ const loadUsedModels = async () => {
   }
 }
 
-// 加载API Keys（使用后端分页）
+let apiKeysLoadSeq = 0
+
+// 加载API Keys（使用后端分页，防异步搜索过期响应覆盖）
 const loadApiKeys = async (clearStatsCache = true) => {
+  const seq = ++apiKeysLoadSeq
   apiKeysLoading.value = true
   try {
     // 清除缓存（刷新时）
@@ -2903,10 +3009,16 @@ const loadApiKeys = async (clearStatsCache = true) => {
     params.set('page', currentPage.value.toString())
     params.set('pageSize', pageSize.value.toString())
 
-    // 搜索参数
+    // 请求封装统一将搜索词放进请求头，避免依赖前缀猜测完整 Key
     params.set('searchMode', searchMode.value)
-    if (searchKeyword.value) {
-      params.set('search', searchKeyword.value)
+    const trimmedKeyword = searchKeyword.value.trim()
+    if (trimmedKeyword) {
+      params.set('search', trimmedKeyword)
+    }
+
+    // 状态筛选参数
+    if (selectedStatusFilter.value) {
+      params.set('status', selectedStatusFilter.value)
     }
 
     // 筛选参数
@@ -2967,9 +3079,11 @@ const loadApiKeys = async (clearStatsCache = true) => {
     }
 
     const data = await httpApis.getApiKeysWithParamsApi(params.toString())
+    if (seq !== apiKeysLoadSeq) return
     if (isOk(data)) {
       // 更新数据
       apiKeys.value = data.data?.items || []
+      exactKeyMatch.value = data.data?.exactKeyMatch || null
 
       // 更新分页信息
       if (data.data?.pagination) {
@@ -2994,9 +3108,13 @@ const loadApiKeys = async (clearStatsCache = true) => {
       loadPageLastUsage()
     }
   } catch {
-    showToast('加载 API Keys 失败', 'error')
+    if (seq === apiKeysLoadSeq) {
+      showToast('加载 API Keys 失败', 'error')
+    }
   } finally {
-    apiKeysLoading.value = false
+    if (seq === apiKeysLoadSeq) {
+      apiKeysLoading.value = false
+    }
   }
 }
 
@@ -3131,10 +3249,11 @@ const loadDeletedApiKeys = async () => {
   deletedSelectAllChecked.value = false
   deletedIsIndeterminate.value = false
   try {
+    const trimmedDeletedSearch = (deletedSearchApplied.value || '').trim()
     const data = await httpApis.getDeletedApiKeysApi({
       page: deletedCurrentPage.value,
       pageSize: deletedPageSize.value,
-      search: deletedSearchApplied.value || undefined
+      search: trimmedDeletedSearch || undefined
     })
     if (isOk(data)) {
       const payload = data.data || {}
@@ -3618,10 +3737,63 @@ const getDroidBindingInfo = (key) => {
   return ''
 }
 
-// 检查API Key是否过期
-const isApiKeyExpired = (expiresAt) => {
+// 检查API Key是否过期（首次使用激活模式且未激活时不视为过期）
+const isApiKeyExpired = (expiresAt, key = null) => {
+  if (key && key.expirationMode === 'activation' && !key.isActivated && !expiresAt) return false
   if (!expiresAt) return false
-  return new Date(expiresAt) < new Date()
+  const expiresAtMs = Date.parse(expiresAt)
+  return Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()
+}
+
+// 计算 API Key 展示状态：已禁用（手动） > 已过期（自然到期） > 活跃
+const API_KEY_STATUS_RANK = { active: 2, expired: 1, disabled: 0 }
+
+const getApiKeyDisplayStatus = (key) => {
+  if (!key || !key.isActive) return 'disabled'
+  if (isApiKeyExpired(key.expiresAt, key)) return 'expired'
+  return 'active'
+}
+
+const getApiKeyStatusLabel = (status) => {
+  if (status === 'active') return '活跃'
+  if (status === 'expired') return '已过期'
+  return '已禁用'
+}
+
+const getApiKeyStatusTextClass = (key) => {
+  const status = getApiKeyDisplayStatus(key)
+  if (status === 'active') return 'text-green-700 dark:text-green-400'
+  if (status === 'expired') return 'text-amber-600 dark:text-amber-400'
+  return 'text-red-600 dark:text-red-400'
+}
+
+const getApiKeyStatusBadgeClass = (key) => {
+  const status = getApiKeyDisplayStatus(key)
+  if (status === 'active') return 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300'
+  if (status === 'expired') return 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300'
+  return 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300'
+}
+
+const getApiKeyStatusDotClass = (key) => {
+  const status = getApiKeyDisplayStatus(key)
+  if (status === 'active') return 'bg-green-500'
+  if (status === 'expired') return 'bg-amber-500'
+  return 'bg-red-500'
+}
+
+const getApiKeySwitchTitle = (key) => {
+  const status = getApiKeyDisplayStatus(key)
+  if (status === 'active') return '当前活跃，点击直接禁用'
+  if (status === 'expired') return '已过有效期（未手动禁用），点击可直接禁用'
+  return '已手动禁用，点击恢复启用'
+}
+
+const getApiKeyStatusTooltip = (key) => {
+  const status = getApiKeyDisplayStatus(key)
+  if (status === 'active') return '已启用且在有效期内'
+  if (status === 'expired') return '未手动禁用，仅已过有效期；续期后自动恢复活跃'
+  if (isApiKeyExpired(key.expiresAt, key)) return '已手动禁用（且已过有效期）'
+  return '已手动禁用'
 }
 
 // 检查API Key是否即将过期
@@ -4228,27 +4400,28 @@ const openChangeHistoryModal = (apiKey) => {
 }
 
 // 处理快捷调整成功：只 patch 本条，不整表刷新
-// [人工决策-2026-08-11 11:12:34] 当前页本地重排：比较器与后端 apiKeyStore 对齐（空 expiresAt=0、isActive 布尔→0/1）
+// 当前页本地重排：比较器与后端 apiKeyStore 对齐（status 按 活跃 > 已过期 > 已禁用 排序）
 const reorderCurrentPageApiKeys = (fields = []) => {
   const sortBy = apiKeysSortBy.value
-  const effectiveSortBy = sortBy === 'status' ? 'isActive' : sortBy
-  // 仅当变更字段可能影响当前排序键时才重排
   const affectsSort =
-    (effectiveSortBy === 'expiresAt' && fields.includes('expiresAt')) ||
-    (effectiveSortBy === 'isActive' && fields.includes('isActive'))
+    (sortBy === 'expiresAt' && fields.includes('expiresAt')) ||
+    (sortBy === 'isActive' && fields.includes('isActive')) ||
+    (sortBy === 'status' && (fields.includes('isActive') || fields.includes('expiresAt')))
   if (!affectsSort) return
 
   const order = apiKeysSortOrder.value === 'asc' ? 1 : -1
   apiKeys.value = [...apiKeys.value].sort((a, b) => {
-    let aVal = a[effectiveSortBy]
-    let bVal = b[effectiveSortBy]
-    if (effectiveSortBy === 'expiresAt') {
-      // 与后端一致：空 expiresAt 当作 0（升序最前）
-      aVal = aVal ? new Date(aVal).getTime() : 0
-      bVal = bVal ? new Date(bVal).getTime() : 0
-    } else if (effectiveSortBy === 'isActive') {
-      aVal = aVal ? 1 : 0
-      bVal = bVal ? 1 : 0
+    let aVal
+    let bVal
+    if (sortBy === 'status') {
+      aVal = API_KEY_STATUS_RANK[getApiKeyDisplayStatus(a)] ?? 0
+      bVal = API_KEY_STATUS_RANK[getApiKeyDisplayStatus(b)] ?? 0
+    } else if (sortBy === 'expiresAt') {
+      aVal = a.expiresAt ? new Date(a.expiresAt).getTime() : 0
+      bVal = b.expiresAt ? new Date(b.expiresAt).getTime() : 0
+    } else if (sortBy === 'isActive') {
+      aVal = a.isActive ? 1 : 0
+      bVal = b.isActive ? 1 : 0
     }
     if (aVal === bVal) return 0
     return aVal > bVal ? order : -order
@@ -4278,7 +4451,12 @@ const handleQuickAdjustSuccess = (updates = {}) => {
   if (updates.activatedAt !== undefined) {
     localKey.activatedAt = updates.activatedAt
   }
+  localKey.status = getApiKeyDisplayStatus(localKey)
+  localKey.isExpired = isApiKeyExpired(localKey.expiresAt, localKey)
   reorderCurrentPageApiKeys(changedFields)
+  if (selectedStatusFilter.value && localKey.status !== selectedStatusFilter.value) {
+    loadApiKeys(false)
+  }
 }
 
 // 处理创建成功
@@ -4329,18 +4507,37 @@ const handleEditSuccess = () => {
 }
 
 // 处理续期成功
-const handleRenewSuccess = () => {
-  // 关闭由子组件退出动画驱动（requestClose → after-leave → emit('close')）
+const handleRenewSuccess = (payload) => {
+  // 关闭由子组件退出动画驱动（visible=false → after-leave → emit('close')）
+  if (payload && typeof payload === 'object') {
+    const { keyId, expiresAt, isActive } = payload
+    const applyPatch = (target) => {
+      if (!target || target.id !== keyId) return
+      if (expiresAt !== undefined) target.expiresAt = expiresAt
+      if (isActive !== undefined) target.isActive = !!isActive
+      if (expiresAt && target.expirationMode === 'activation' && !target.isActivated) {
+        target.isActivated = true
+      }
+      target.status = getApiKeyDisplayStatus(target)
+      target.isExpired = isApiKeyExpired(target.expiresAt, target)
+    }
+    applyPatch(renewingApiKey.value)
+    applyPatch(apiKeys.value.find((k) => k.id === keyId))
+  }
   showToast('API Key 续期成功', 'success')
   loadApiKeys()
 }
 
-// 切换API Key状态（激活/禁用）
+// 切换API Key状态（手动启用/禁用，与自然过期区分）
 const toggleApiKeyStatus = async (key) => {
+  const expired = isApiKeyExpired(key.expiresAt, key)
   if (key.isActive) {
+    const confirmMsg = expired
+      ? `API Key “${key.name || key.id}” 当前已过期。确定要将其手动禁用吗？手动禁用后即使续期也不会自动恢复启用。`
+      : `确定要直接禁用 API Key “${key.name || key.id}” 吗？禁用后该 Key 将立即无法发起请求（与过期状态区分）。`
     const confirmed = await showConfirm(
-      '禁用 API Key',
-      `确定要禁用 API Key “${key.name || key.id}” 吗？禁用后该 Key 将立即无法发起请求。`,
+      '直接禁用 API Key',
+      confirmMsg,
       '确定禁用',
       '取消',
       'warning'
@@ -4353,11 +4550,21 @@ const toggleApiKeyStatus = async (key) => {
     const data = await httpApis.updateApiKeyApi(key.id, { isActive: nextActive })
 
     if (isOk(data)) {
-      showToast(`API Key 已${nextActive ? '激活' : '禁用'}`, 'success')
+      if (nextActive && expired) {
+        showToast('API Key 已取消禁用，但当前已过有效期，续期后即可使用', 'info')
+      } else {
+        showToast(`API Key 已${nextActive ? '启用' : '直接禁用'}`, 'success')
+      }
       // 更新本地数据
       const localKey = apiKeys.value.find((k) => k.id === key.id)
       if (localKey) {
         localKey.isActive = nextActive
+        localKey.status = getApiKeyDisplayStatus(localKey)
+        localKey.isExpired = isApiKeyExpired(localKey.expiresAt, localKey)
+        reorderCurrentPageApiKeys(['isActive'])
+      }
+      if (selectedStatusFilter.value) {
+        loadApiKeys(false)
       }
     } else {
       showToast(msgOf(data, '操作失败'), 'error')
@@ -4597,46 +4804,61 @@ const closeExpiryEdit = () => {
 }
 
 // 保存过期时间
-const handleSaveExpiry = async ({ keyId, expiresAt, activateNow, closeAfter }) => {
+const handleSaveExpiry = async ({ keyId, expiresAt, activateNow, enableKey = false, closeAfter }) => {
   try {
-    // 使用新的PATCH端点来修改过期时间
-    const data = await httpApis.updateApiKeyExpirationApi(keyId, {
+    // 使用PATCH端点来修改过期时间（默认不隐式改写手动禁用状态，仅显式传 enableKey 时恢复启用）
+    const requestPayload = {
       expiresAt: expiresAt || null,
       activateNow: activateNow || false
-    })
+    }
+    if (enableKey) {
+      requestPayload.enableKey = true
+    }
+    const data = await httpApis.updateApiKeyExpirationApi(keyId, requestPayload)
 
     if (isOk(data)) {
       showToast(activateNow ? 'API Key已激活' : '过期时间已更新', 'success')
-      // 更新本地数据
-      const key = apiKeys.value.find((k) => k.id === keyId)
-      if (key) {
-        // 管理信封：updates 在 data 内
-        const updates = (data.data && data.data.updates) || data.updates || {}
+      // 更新本地数据（含保持打开中的 editingExpiryKey，避免不关闭弹窗时继续展示过期/禁用旧态）
+      const updates = (data.data && data.data.updates) || data.updates || {}
+      const applyExpiryPatch = (target) => {
+        if (!target) return []
         const changedFields = []
         if (activateNow && updates.expiresAt) {
-          key.isActivated = true
-          key.activatedAt = updates.activatedAt
-          key.expiresAt = updates.expiresAt
+          target.isActivated = true
+          target.activatedAt = updates.activatedAt
+          target.expiresAt = updates.expiresAt
           changedFields.push('expiresAt')
         } else {
-          key.expiresAt = expiresAt || null
+          target.expiresAt = expiresAt || null
           changedFields.push('expiresAt')
-          if (expiresAt && !key.isActivated) {
-            key.isActivated = true
+          if (expiresAt && !target.isActivated) {
+            target.isActivated = true
           }
           if (updates.activatedAt) {
-            key.activatedAt = updates.activatedAt
+            target.activatedAt = updates.activatedAt
           }
         }
-        // PATCH 现已对齐恢复 isActive（未来/永久过期）
         if (updates.isActive !== undefined) {
-          key.isActive = updates.isActive === true || updates.isActive === 'true'
+          target.isActive = updates.isActive === true || updates.isActive === 'true'
           changedFields.push('isActive')
         }
         if (updates.isActivated !== undefined) {
-          key.isActivated = updates.isActivated === true || updates.isActivated === 'true'
+          target.isActivated = updates.isActivated === true || updates.isActivated === 'true'
         }
+        target.status = getApiKeyDisplayStatus(target)
+        target.isExpired = isApiKeyExpired(target.expiresAt, target)
+        return changedFields
+      }
+      const key = apiKeys.value.find((k) => k.id === keyId)
+      if (key) {
+        const changedFields = applyExpiryPatch(key)
         reorderCurrentPageApiKeys(changedFields)
+        if (selectedStatusFilter.value && key.status !== selectedStatusFilter.value) {
+          loadApiKeys(false)
+        }
+      }
+      if (editingExpiryKey.value && editingExpiryKey.value.id === keyId && editingExpiryKey.value !== key) {
+        applyExpiryPatch(editingExpiryKey.value)
       }
       if (closeAfter) closeExpiryEdit()
       else expiryEditModalRef.value?.resetSaving()
@@ -4914,8 +5136,61 @@ const isLastUsageDeleted = (apiKey) => {
 
 // 清除搜索
 const clearSearch = () => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
   searchKeyword.value = ''
+  exactKeyMatch.value = null
   currentPage.value = 1
+}
+
+// 回车立即触发搜索（取消防抖等待）
+const applyImmediateSearch = () => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+  currentPage.value = 1
+  loadApiKeys(false)
+}
+
+// 清空状态/标签/模型筛选（保留精确 Key 搜索词，单次触发查询）
+const clearNonSearchFilters = () => {
+  selectedStatusFilter.value = ''
+  selectedTagFilter.value = ''
+  selectedModels.value = []
+  currentPage.value = 1
+}
+
+// 重置全部筛选和搜索
+const resetAllFilters = () => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+  const hadNonSearchFilter =
+    Boolean(selectedStatusFilter.value) ||
+    Boolean(selectedTagFilter.value) ||
+    selectedModels.value.length > 0
+  const hadKeyword = Boolean(searchKeyword.value)
+  searchKeyword.value = ''
+  selectedStatusFilter.value = ''
+  selectedTagFilter.value = ''
+  selectedModels.value = []
+  exactKeyMatch.value = null
+  currentPage.value = 1
+  if (!hadNonSearchFilter && !hadKeyword) {
+    loadApiKeys(false)
+  }
+}
+
+// 精确搜索命中已删除 Key 时，一键跳转到已删除列表并带入搜索词
+const jumpToDeletedExactKey = () => {
+  deletedSearchKeyword.value = searchKeyword.value.trim()
+  deletedSearchApplied.value = deletedSearchKeyword.value
+  deletedCurrentPage.value = 1
+  loadDeletedApiKeys()
 }
 
 // 导出数据到Excel
@@ -4935,7 +5210,7 @@ const exportToExcel = () => {
         ID: key.id || '',
         名称: key.name || '',
         描述: key.description || '',
-        状态: key.isActive ? '启用' : '禁用',
+        状态: getApiKeyStatusLabel(getApiKeyDisplayStatus(key)),
         API密钥: key.apiKey || '',
 
         // 过期配置
@@ -5217,7 +5492,7 @@ const exportToExcel = () => {
 
 // 监听筛选条件变化，重置页码和选中状态
 // 监听筛选条件变化（不包括搜索），清空选中状态
-watch([selectedTagFilter, apiKeyStatsTimeRange], () => {
+watch([selectedStatusFilter, selectedTagFilter, apiKeyStatsTimeRange], () => {
   currentPage.value = 1
   // 清空选中状态
   selectedApiKeys.value = []
@@ -5240,20 +5515,12 @@ watch(searchKeyword, () => {
   }, 300)
 })
 
-// 监听搜索模式变化，重新加载数据
-watch(searchMode, () => {
-  currentPage.value = 1
-  loadApiKeys(false)
-})
-
-// 监听标签筛选变化，重新加载数据
-watch(selectedTagFilter, () => {
-  currentPage.value = 1
-  loadApiKeys(false)
-})
-
-// 监听模型筛选变化
-watch(selectedModels, () => {
+// 状态/标签/模型/搜索模式同一轮变更时合并为单次列表请求
+watch([selectedStatusFilter, selectedTagFilter, selectedModels, searchMode], () => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
   currentPage.value = 1
   loadApiKeys(false)
 })
@@ -5319,6 +5586,10 @@ onUnmounted(() => {
   if (costSortStatusTimer) {
     clearTimeout(costSortStatusTimer)
     costSortStatusTimer = null
+  }
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
   }
 })
 </script>

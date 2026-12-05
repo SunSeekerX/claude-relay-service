@@ -480,7 +480,7 @@
               </label>
             </div>
             <p class="mb-4 text-sm text-gray-500 dark:text-gray-400">
-              取消勾选将禁用此 API Key，暂停所有请求，客户端返回 401 错误
+              取消勾选将手动禁用此 API Key（与有效期过期状态区分），暂停所有请求，客户端返回 401 错误
             </p>
           </div>
 

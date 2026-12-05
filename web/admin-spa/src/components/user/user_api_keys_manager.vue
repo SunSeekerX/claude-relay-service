@@ -61,9 +61,11 @@
                     'h-2 w-2 rounded-full',
                     isKeyDeleted(apiKey)
                       ? 'bg-gray-400'
-                      : apiKey.isActive
-                        ? 'bg-green-500'
-                        : 'bg-amber-500'
+                      : !apiKey.isActive
+                        ? 'bg-red-500'
+                        : isKeyExpired(apiKey)
+                          ? 'bg-amber-500'
+                          : 'bg-green-500'
                   ]"
                 ></div>
               </div>
@@ -80,9 +82,15 @@
                   </span>
                   <span
                     v-else-if="!apiKey.isActive"
+                    class="inline-flex items-center rounded-full bg-red-100 px-2.5 py-0.5 text-sm font-medium text-red-800 dark:bg-red-900/30 dark:text-red-300"
+                  >
+                    已禁用
+                  </span>
+                  <span
+                    v-else-if="isKeyExpired(apiKey)"
                     class="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-sm font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
                   >
-                    已停用
+                    已过期
                   </span>
                 </div>
                 <div class="mt-1">
@@ -236,6 +244,15 @@ const selectedApiKey = ref(null)
 
 const isKeyDeleted = (key) =>
   key?.isDeleted === true || key?.isDeleted === 'true' || Boolean(key?.deletedAt)
+
+const isKeyExpired = (key) => {
+  if (!key) return false
+  if (key.isExpired === true) return true
+  if (key.expirationMode === 'activation' && !key.isActivated && !key.expiresAt) return false
+  if (!key.expiresAt) return false
+  const ts = Date.parse(key.expiresAt)
+  return Number.isFinite(ts) && ts <= Date.now()
+}
 
 const sortedApiKeys = computed(() => {
   return [...apiKeys.value].sort((a, b) => {

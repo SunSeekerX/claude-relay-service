@@ -11,8 +11,8 @@
     ]"
     :disabled="disabled"
     role="switch"
-    type="button"
     :title="title"
+    type="button"
     @click="onToggle"
   >
     <span class="app-switch__thumb" />
@@ -24,11 +24,11 @@ import { computed } from 'vue'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
-  // green=状态开闭（API Key 活跃）；blue=设置项
+  // green=状态开闭（API Key 活跃）；amber=未手动禁用但已过期；blue=设置项
   color: {
     type: String,
     default: 'blue',
-    validator: (value) => ['blue', 'green'].includes(value)
+    validator: (value) => ['blue', 'green', 'amber'].includes(value)
   },
   size: {
     type: String,
@@ -90,6 +90,10 @@ const onToggle = () => {
   background-color: #3b82f6;
 }
 
+.app-switch.is-on.is-amber {
+  background-color: #f59e0b;
+}
+
 .app-switch__thumb {
   display: block;
   border-radius: 9999px;
@@ -133,6 +137,11 @@ html.dark .app-switch.is-on.is-green {
 .dark .app-switch.is-on.is-blue,
 html.dark .app-switch.is-on.is-blue {
   background-color: #3b82f6;
+}
+
+.dark .app-switch.is-on.is-amber,
+html.dark .app-switch.is-on.is-amber {
+  background-color: #f59e0b;
 }
 
 .dark .app-switch__thumb,

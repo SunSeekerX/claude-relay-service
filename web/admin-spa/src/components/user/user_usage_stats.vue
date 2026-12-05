@@ -229,12 +229,22 @@
                       'inline-flex items-center rounded-full px-2.5 py-0.5 text-sm font-medium',
                       isKeyDeleted(apiKey)
                         ? 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300'
-                        : apiKey.isActive
-                          ? 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300'
-                          : 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300'
+                        : !apiKey.isActive
+                          ? 'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300'
+                          : isKeyExpired(apiKey)
+                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300'
+                            : 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300'
                     ]"
                   >
-                    {{ isKeyDeleted(apiKey) ? '已删除' : apiKey.isActive ? '正常' : '已停用' }}
+                    {{
+                      isKeyDeleted(apiKey)
+                        ? '已删除'
+                        : !apiKey.isActive
+                          ? '已禁用'
+                          : isKeyExpired(apiKey)
+                            ? '已过期'
+                            : '正常'
+                    }}
                   </span>
                 </td>
               </tr>
@@ -284,6 +294,15 @@ let loadSeq = 0
 
 const isKeyDeleted = (key) =>
   key?.isDeleted === true || key?.isDeleted === 'true' || Boolean(key?.deletedAt)
+
+const isKeyExpired = (key) => {
+  if (!key) return false
+  if (key.isExpired === true) return true
+  if (key.expirationMode === 'activation' && !key.isActivated && !key.expiresAt) return false
+  if (!key.expiresAt) return false
+  const ts = Date.parse(key.expiresAt)
+  return Number.isFinite(ts) && ts <= Date.now()
+}
 
 const loadUsageStats = async () => {
   const seq = ++loadSeq

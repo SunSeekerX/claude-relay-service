@@ -136,6 +136,24 @@
               </p>
             </div>
           </div>
+
+          <div
+            v-if="!currentIsActive"
+            class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200"
+          >
+            <p class="font-medium">
+              <i class="i-lucide-triangle-alert mr-1" />
+              当前 Key 处于手动禁用状态，仅调整额度或有效期不会自动恢复启用。
+            </p>
+            <label class="mt-2 flex cursor-pointer items-center gap-2">
+              <input
+                v-model="form.enableKey"
+                class="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 dark:border-gray-600 dark:bg-gray-700"
+                type="checkbox"
+              />
+              <span>保存时同时恢复启用此 Key</span>
+            </label>
+          </div>
         </div>
 
         <div class="flex shrink-0 items-center gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
@@ -222,12 +240,14 @@ const extendUnitOptions = [
 const form = reactive({
   addCostLimit: '',
   extendAmount: '',
-  extendUnit: 'days'
+  extendUnit: 'days',
+  enableKey: false
 })
 
 // 当前值用本地 ref 跟踪，保存成功后就地更新（dialog 不关闭）
 const currentTotalCostLimit = ref(parseFloat(props.apiKey.totalCostLimit || 0))
 const currentExpiresAt = ref(props.apiKey.expiresAt || '')
+const currentIsActive = ref(props.apiKey.isActive === true || props.apiKey.isActive === 'true')
 
 // 预付费 key 不能改额度上限
 const isPrepaid = computed(() => props.apiKey.billingMode === 'prepaid')
@@ -285,21 +305,30 @@ const applyExtendPreset = (days) => {
 const formatExpireDate = (dateString) => formatDateTime(dateString) || ''
 
 // 保存额度：成功后就地更新当前值、清空输入，不关闭 dialog；只回传本条变更给父级就地 patch
-const saveCost = async () => {
+const saveCost = async (enableKey = false) => {
   if (!canSaveCost.value) return
   try {
-    const result = await httpApis.quickAdjustApiKeyApi(props.apiKey.id, {
+    const body = {
       addCostLimit: parseFloat(form.addCostLimit)
-    })
+    }
+    if (enableKey) {
+      body.enableKey = true
+    }
+    const result = await httpApis.quickAdjustApiKeyApi(props.apiKey.id, body)
     if (isOk(result)) {
       // 管理信封 data 在 result.data，禁止读顶层 newXxx
       const payload = dataOf(result, {}) || {}
       currentTotalCostLimit.value = payload.newTotalCostLimit
       form.addCostLimit = ''
+      if (payload.isActive === true) {
+        currentIsActive.value = true
+        form.enableKey = false
+      }
       showToast('额度已增加', 'success')
       emit('success', {
         keyId: props.apiKey.id,
-        totalCostLimit: payload.newTotalCostLimit
+        totalCostLimit: payload.newTotalCostLimit,
+        isActive: payload.isActive
       })
       return true
     } else {
@@ -312,17 +341,25 @@ const saveCost = async () => {
 }
 
 // 保存有效期：成功后就地更新当前值、重置选择，不关闭 dialog；只回传本条变更给父级就地 patch
-const saveExpiry = async () => {
+const saveExpiry = async (enableKey = false) => {
   if (!canSaveExpiry.value) return
   try {
-    const result = await httpApis.quickAdjustApiKeyApi(props.apiKey.id, {
+    const body = {
       extendAmount: extendResolved.value.amount,
       extendUnit: extendResolved.value.unit
-    })
+    }
+    if (enableKey) {
+      body.enableKey = true
+    }
+    const result = await httpApis.quickAdjustApiKeyApi(props.apiKey.id, body)
     if (isOk(result)) {
       const payload = dataOf(result, {}) || {}
       currentExpiresAt.value = payload.newExpiresAt
       form.extendAmount = ''
+      if (payload.isActive === true) {
+        currentIsActive.value = true
+        form.enableKey = false
+      }
       showToast('有效期已延长', 'success')
       emit('success', {
         keyId: props.apiKey.id,
@@ -348,9 +385,10 @@ const save = async (closeAfter = false) => {
   }
   saving.value = true
   try {
-    if (canSaveCost.value && !(await saveCost())) return
-    if (canSaveExpiry.value && !(await saveExpiry())) return
-    if (closeAfter) requestClose()
+    const shouldEnable = !currentIsActive.value && form.enableKey
+    if (canSaveCost.value && !(await saveCost(shouldEnable && !canSaveExpiry.value))) return
+    if (canSaveExpiry.value && !(await saveExpiry(shouldEnable))) return
+    if (closeAfter) visible.value = false
   } finally {
     saving.value = false
   }

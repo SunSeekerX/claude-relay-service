@@ -17,6 +17,14 @@ import { asyncRoute } from '../../common/route_handler.js'
 import { ok, badRequest, notFound, HttpError, conflict } from '../../common/http_result.js'
 import { parseObjectBody } from '../../common/parse_body.js'
 import { queryCredentialHistory } from './apikey_credential_history.js'
+import {
+  getApiKeyStatus,
+  isApiKeyDeleted,
+  isApiKeyExpired,
+  matchesApiKeyStatusFilter,
+  normalizeStatusFilter,
+} from './apikey_status.js'
+import { looksLikeApiKeySecret, resolveApiKeyBySecret } from './apikey_lookup.js'
 export const router = express.Router()
 
 router.get(
@@ -191,6 +199,19 @@ router.get(
   }),
 )
 
+// 从请求头 X-Api-Key-Search（优先，避免完整凭据进入 URL 与代理/错误日志）或 query.search 读取搜索词
+const extractSearchFromRequest = (req) => {
+  const headerValue = req.headers?.['x-api-key-search']
+  if (typeof headerValue === 'string' && headerValue.length > 0) {
+    try {
+      return decodeURIComponent(headerValue)
+    } catch {
+      return headerValue
+    }
+  }
+  return typeof req.query?.search === 'string' ? req.query.search : ''
+}
+
 // 获取所有API Keys
 router.get(
   '/api-keys',
@@ -202,10 +223,10 @@ router.get(
       pageSize = 20,
       // 搜索参数
       searchMode = 'apiKey',
-      search = '',
       // 筛选参数
       tag = '',
       isActive = '',
+      status = '',
       models = '', // 模型筛选（逗号分隔）
       // 排序参数
       sortBy = 'createdAt',
@@ -220,6 +241,10 @@ router.get(
 
     // 解析模型筛选参数
     const modelFilter = models ? models.split(',').filter((m) => m.trim()) : []
+    const rawSearch = extractSearchFromRequest(req)
+    const trimmedSearch = rawSearch.trim()
+    const effectiveSearchMode = ['apiKey', 'exactKey', 'bindingAccount'].includes(searchMode) ? searchMode : 'apiKey'
+    const normalizedStatus = normalizeStatusFilter(status)
 
     // 验证分页参数
     const pageNum = Math.max(1, parseInt(page) || 1)
@@ -230,18 +255,35 @@ router.get(
     const validSortBy = validSortFields.includes(sortBy) ? sortBy : 'createdAt'
     const validSortOrder = ['asc', 'desc'].includes(sortOrder) ? sortOrder : 'desc'
 
-    // 获取用户服务来补充owner信息
+    // 精确 Key 查表（exactKey 模式直接走 O(1) 哈希查表；默认 apiKey 模式下若粘贴完整 Key 也自动尝试精确命中）
+    let exactResolved = null
+    if (
+      trimmedSearch &&
+      (effectiveSearchMode === 'exactKey' || (effectiveSearchMode === 'apiKey' && looksLikeApiKeySecret(trimmedSearch)))
+    ) {
+      exactResolved = await resolveApiKeyBySecret(trimmedSearch, { scanDeletedFallback: true })
+    }
 
     // 如果是绑定账号搜索模式，先刷新账户名称缓存
-    if (searchMode === 'bindingAccount' && search) {
+    if (effectiveSearchMode === 'bindingAccount' && trimmedSearch) {
       await accountNameCacheService.refreshIfNeeded()
     }
 
     let result
     let costSortStatus = null
+    let exactKeyMatch = null
 
-    // 如果是费用排序
-    if (validSortBy === 'cost') {
+    if (effectiveSearchMode === 'exactKey' && trimmedSearch) {
+      result = await getApiKeyByExactMatch({
+        resolved: exactResolved,
+        pageSize: pageSizeNum,
+        tag,
+        status: normalizedStatus,
+        isActive,
+        modelFilter,
+      })
+      ;({ exactKeyMatch } = result)
+    } else if (validSortBy === 'cost') {
       // 验证费用排序的时间范围
       const validCostTimeRanges = ['today', '7days', '30days', 'all', 'custom']
       const effectiveCostTimeRange = validCostTimeRanges.includes(costTimeRange) ? costTimeRange : '7days'
@@ -278,10 +320,12 @@ router.get(
           sortOrder: validSortOrder,
           startDate: costStartDate,
           endDate: costEndDate,
-          search,
-          searchMode,
+          search: trimmedSearch,
+          searchMode: effectiveSearchMode,
+          exactKeyId: exactResolved?.keyId || null,
           tag,
           isActive,
+          status: normalizedStatus,
           modelFilter,
         })
 
@@ -311,10 +355,12 @@ router.get(
           pageSize: pageSizeNum,
           sortOrder: validSortOrder,
           costTimeRange: effectiveCostTimeRange,
-          search,
-          searchMode,
+          search: trimmedSearch,
+          searchMode: effectiveSearchMode,
+          exactKeyId: exactResolved?.keyId || null,
           tag,
           isActive,
+          status: normalizedStatus,
           modelFilter,
         })
 
@@ -325,14 +371,34 @@ router.get(
       result = await redis.getApiKeysPaginated({
         page: pageNum,
         pageSize: pageSizeNum,
-        searchMode,
-        search,
+        searchMode: effectiveSearchMode,
+        search: trimmedSearch,
+        exactKeyId: exactResolved?.keyId || null,
         tag,
         isActive,
+        status: normalizedStatus,
         sortBy: validSortBy,
         sortOrder: validSortOrder,
         modelFilter,
       })
+    }
+
+    if (!exactKeyMatch && exactResolved?.keyId) {
+      const [matchedKey] = await redis.batchGetApiKeys([exactResolved.keyId])
+      if (matchedKey) {
+        const nowMs = Date.now()
+        const deleted = isApiKeyDeleted(matchedKey)
+        const inItems = result.items.some((item) => item.id === matchedKey.id)
+        exactKeyMatch = {
+          found: true,
+          keyId: matchedKey.id,
+          keyName: matchedKey.name || '',
+          matchedBy: exactResolved.matchedBy,
+          isDeleted: deleted,
+          status: getApiKeyStatus(matchedKey, nowMs),
+          filteredOut: !deleted && !inItems,
+        }
+      }
     }
 
     // 为每个API Key添加owner的displayName（批量获取优化）
@@ -349,6 +415,7 @@ router.get(
       })
     }
 
+    const statusNowMs = Date.now()
     for (const apiKey of result.items) {
       if (apiKey.userId && userMap.has(apiKey.userId)) {
         const user = userMap.get(apiKey.userId)
@@ -358,6 +425,9 @@ router.get(
       } else {
         apiKey.ownerDisplayName = apiKey.createdBy === 'admin' ? 'Admin' : apiKey.createdBy || 'Admin'
       }
+
+      apiKey.status = getApiKeyStatus(apiKey, statusNowMs)
+      apiKey.isExpired = isApiKeyExpired(apiKey, statusNowMs)
 
       // 初始化空的 usage 对象（费用通过 batch-stats 接口获取）
       if (!apiKey.usage) {
@@ -374,6 +444,10 @@ router.get(
       timeRange,
     }
 
+    if (exactKeyMatch) {
+      responseData.exactKeyMatch = exactKeyMatch
+    }
+
     // 如果是费用排序，附加排序状态
     if (costSortStatus) {
       responseData.costSortStatus = costSortStatus
@@ -384,10 +458,80 @@ router.get(
 )
 
 /**
+ * 精确 Key 哈希查找（O(1)，无需全量扫描，同时返回已删除/被筛选/历史旧 Key 命中提示）
+ */
+const getApiKeyByExactMatch = async ({ resolved, pageSize, tag, status, isActive, modelFilter = [] }) => {
+  const availableTags = await redis.scanAllApiKeyTags().catch(() => [])
+  if (!resolved?.keyId) {
+    return {
+      items: [],
+      pagination: { page: 1, pageSize, total: 0, totalPages: 1 },
+      availableTags,
+      exactKeyMatch: { found: false },
+    }
+  }
+
+  const [matchedKey] = await redis.batchGetApiKeys([resolved.keyId])
+  if (!matchedKey) {
+    return {
+      items: [],
+      pagination: { page: 1, pageSize, total: 0, totalPages: 1 },
+      availableTags,
+      exactKeyMatch: { found: false },
+    }
+  }
+
+  const nowMs = Date.now()
+  const keyDeleted = isApiKeyDeleted(matchedKey)
+  const keyStatus = getApiKeyStatus(matchedKey, nowMs)
+  let items = keyDeleted ? [] : [matchedKey]
+
+  if (items.length > 0 && (status || (isActive !== '' && isActive !== undefined && isActive !== null))) {
+    items = items.filter((k) => matchesApiKeyStatusFilter(k, status, isActive, nowMs))
+  }
+
+  if (items.length > 0 && tag) {
+    items = items.filter((k) => (Array.isArray(k.tags) ? k.tags : []).includes(tag))
+  }
+
+  if (items.length > 0 && modelFilter.length > 0) {
+    const keyIdsWithModels = await redis.getKeyIdsWithModels([matchedKey.id], modelFilter)
+    items = items.filter((k) => keyIdsWithModels.has(k.id))
+  }
+
+  return {
+    items,
+    pagination: { page: 1, pageSize, total: items.length, totalPages: 1 },
+    availableTags,
+    exactKeyMatch: {
+      found: true,
+      keyId: matchedKey.id,
+      keyName: matchedKey.name || '',
+      matchedBy: resolved.matchedBy,
+      isDeleted: keyDeleted,
+      status: keyStatus,
+      filteredOut: !keyDeleted && items.length === 0,
+    },
+  }
+}
+
+/**
  * 使用预计算索引进行费用排序的分页查询
  */
 const getApiKeysSortedByCostPrecomputed = async (options) => {
-  const { page, pageSize, sortOrder, costTimeRange, search, searchMode, tag, isActive, modelFilter = [] } = options
+  const {
+    page,
+    pageSize,
+    sortOrder,
+    costTimeRange,
+    search,
+    searchMode,
+    exactKeyId = null,
+    tag,
+    isActive,
+    status = '',
+    modelFilter = [],
+  } = options
 
   // 1. 获取排序后的全量 keyId 列表
   const rankedKeyIds = await costRankService.getSortedKeyIds(costTimeRange, sortOrder)
@@ -406,12 +550,12 @@ const getApiKeysSortedByCostPrecomputed = async (options) => {
   // 3. 保持排序顺序（使用 Map 优化查找）
   const keyMap = new Map(allKeys.map((k) => [k.id, k]))
   let orderedKeys = rankedKeyIds.map((id) => keyMap.get(id)).filter((k) => k && !k.isDeleted)
+  const nowMs = Date.now()
 
   // 4. 应用筛选条件
-  // 状态筛选
-  if (isActive !== '' && isActive !== undefined && isActive !== null) {
-    const activeValue = isActive === 'true' || isActive === true
-    orderedKeys = orderedKeys.filter((k) => k.isActive === activeValue)
+  // 状态筛选（支持 active / expired / disabled，兼容旧 isActive）
+  if (status || (isActive !== '' && isActive !== undefined && isActive !== null)) {
+    orderedKeys = orderedKeys.filter((k) => matchesApiKeyStatusFilter(k, status, isActive, nowMs))
   }
 
   // 标签筛选
@@ -425,8 +569,12 @@ const getApiKeysSortedByCostPrecomputed = async (options) => {
   // 搜索筛选
   if (search) {
     const lowerSearch = search.toLowerCase().trim()
-    if (searchMode === 'apiKey') {
-      orderedKeys = orderedKeys.filter((k) => k.name && k.name.toLowerCase().includes(lowerSearch))
+    if (searchMode === 'exactKey') {
+      orderedKeys = exactKeyId ? orderedKeys.filter((k) => k.id === exactKeyId) : []
+    } else if (searchMode === 'apiKey') {
+      orderedKeys = orderedKeys.filter(
+        (k) => (exactKeyId && k.id === exactKeyId) || (k.name && k.name.toLowerCase().includes(lowerSearch)),
+      )
     } else if (searchMode === 'bindingAccount') {
       orderedKeys = accountNameCacheService.searchByBindingAccount(orderedKeys, lowerSearch)
     }
@@ -483,7 +631,20 @@ const getApiKeysSortedByCostPrecomputed = async (options) => {
  * 使用实时计算进行 custom 时间范围的费用排序
  */
 const getApiKeysSortedByCostCustom = async (options) => {
-  const { page, pageSize, sortOrder, startDate, endDate, search, searchMode, tag, isActive, modelFilter = [] } = options
+  const {
+    page,
+    pageSize,
+    sortOrder,
+    startDate,
+    endDate,
+    search,
+    searchMode,
+    exactKeyId = null,
+    tag,
+    isActive,
+    status = '',
+    modelFilter = [],
+  } = options
 
   // 1. 实时计算所有 Keys 的费用
   const costs = await costRankService.calculateCustomRangeCosts(startDate, endDate)
@@ -506,12 +667,12 @@ const getApiKeysSortedByCostCustom = async (options) => {
   // 4. 保持排序顺序
   const keyMap = new Map(allKeys.map((k) => [k.id, k]))
   let orderedKeys = rankedKeyIds.map((id) => keyMap.get(id)).filter((k) => k && !k.isDeleted)
+  const nowMs = Date.now()
 
   // 5. 应用筛选条件
-  // 状态筛选
-  if (isActive !== '' && isActive !== undefined && isActive !== null) {
-    const activeValue = isActive === 'true' || isActive === true
-    orderedKeys = orderedKeys.filter((k) => k.isActive === activeValue)
+  // 状态筛选（支持 active / expired / disabled，兼容旧 isActive）
+  if (status || (isActive !== '' && isActive !== undefined && isActive !== null)) {
+    orderedKeys = orderedKeys.filter((k) => matchesApiKeyStatusFilter(k, status, isActive, nowMs))
   }
 
   // 标签筛选
@@ -525,8 +686,12 @@ const getApiKeysSortedByCostCustom = async (options) => {
   // 搜索筛选
   if (search) {
     const lowerSearch = search.toLowerCase().trim()
-    if (searchMode === 'apiKey') {
-      orderedKeys = orderedKeys.filter((k) => k.name && k.name.toLowerCase().includes(lowerSearch))
+    if (searchMode === 'exactKey') {
+      orderedKeys = exactKeyId ? orderedKeys.filter((k) => k.id === exactKeyId) : []
+    } else if (searchMode === 'apiKey') {
+      orderedKeys = orderedKeys.filter(
+        (k) => (exactKeyId && k.id === exactKeyId) || (k.name && k.name.toLowerCase().includes(lowerSearch)),
+      )
     } else if (searchMode === 'bindingAccount') {
       orderedKeys = accountNameCacheService.searchByBindingAccount(orderedKeys, lowerSearch)
     }
@@ -2138,20 +2303,18 @@ router.put(
         updates.allowedClients = allowedClients
       }
 
-      // 处理过期时间字段
+      // 处理过期时间字段（与手动禁用解耦：仅更新 expiresAt，不隐式改写 isActive）
       if (expiresAt !== undefined) {
         if (expiresAt === null) {
           // null 表示永不过期
           updates.expiresAt = null
-          updates.isActive = true
         } else {
           // 验证日期格式
           const expireDate = new Date(expiresAt)
           if (isNaN(expireDate.getTime())) {
             throw badRequest('过期时间格式无效')
           }
-          updates.expiresAt = expiresAt
-          updates.isActive = expireDate > new Date() // 如果过期时间在当前时间之后，则设置为激活状态
+          updates.expiresAt = expireDate.toISOString()
         }
       }
 
@@ -2327,7 +2490,11 @@ router.patch(
   asyncRoute('Failed to update API key expiration', async (req) => {
     try {
       const { keyId } = req.params
-      const { expiresAt, activateNow } = parseObjectBody(req.body, '更新 API Key 过期')
+      const { expiresAt, activateNow, enableKey } = parseObjectBody(req.body, '更新 API Key 过期')
+
+      if (enableKey !== undefined && typeof enableKey !== 'boolean') {
+        throw badRequest('enableKey 必须为布尔值')
+      }
 
       // 获取当前API Key信息
       const keyData = await redis.getApiKey(keyId)
@@ -2339,18 +2506,16 @@ router.patch(
 
       // 如果是激活操作（用于未激活的key）
       if (activateNow === true) {
-        if (keyData.expirationMode === 'activation' && keyData.isActivated !== 'true') {
-          const now = new Date()
-          const activationDays = parseInt(keyData.activationDays || 30)
-          const newExpiresAt = new Date(now.getTime() + activationDays * 24 * 60 * 60 * 1000)
-
-          updates.isActivated = 'true'
-          updates.activatedAt = now.toISOString()
-          updates.expiresAt = newExpiresAt.toISOString()
-          // 成功日志移到 updateApiKey 成功之后再记，避免已删除 key 被 409 拒绝后仍留下"已激活"的假审计记录
-        } else {
+        if (keyData.expirationMode !== 'activation' || keyData.isActivated === 'true' || keyData.expiresAt) {
           throw badRequest('该 API Key 已激活，或不属于首次激活模式')
         }
+        const result = await apiKeyService.activatePendingApiKey(keyId, {
+          admin: true,
+          enableKey: enableKey === true,
+          operator: req.admin?.username || 'admin',
+        })
+        logger.success(`API key manually activated by admin: ${keyId} (${keyData.name})`)
+        return ok({ updates: result.updates }, 'API key expiration updated successfully')
       }
 
       // 如果提供了新的过期时间（但不是激活操作）
@@ -2360,7 +2525,7 @@ router.patch(
           throw badRequest('过期时间格式无效')
         }
 
-        // 如果设置了过期时间，确保key是激活状态
+        // 如果设置了过期时间，确保key是激活状态（不改写手动禁用状态 isActive）
         if (expiresAt) {
           const expireDate = new Date(expiresAt)
           updates.expiresAt = expireDate.toISOString()
@@ -2369,18 +2534,14 @@ router.patch(
             updates.isActivated = 'true'
             updates.activatedAt = new Date().toISOString()
           }
-          // [人工决策-2026-08-11 11:12:34] 过期编辑与续期 PUT 对齐：未来过期则恢复 isActive，过去则保持禁用语义
-          updates.isActive = expireDate > new Date()
         } else {
           // 清除过期时间（永不过期）
           updates.expiresAt = ''
-          // [人工决策-2026-08-11 11:12:34] 永不过期与续期 PUT null 路径对齐，恢复启用
-          updates.isActive = true
         }
       }
 
-      // activateNow 路径：首次激活后过期时间已在未来，同步恢复 isActive
-      if (activateNow === true && updates.expiresAt) {
+      // 仅当管理员显式要求恢复启用时，才解除手动禁用状态
+      if (enableKey === true) {
         updates.isActive = true
       }
 
@@ -2392,8 +2553,8 @@ router.patch(
       await apiKeyService.updateApiKey(keyId, updates, {
         operator: req.admin?.username || 'admin',
         operatorType: 'admin',
-        // 本路由只改过期/首次激活字段，不记禁用激活流水
-        recordIsActiveHistory: false,
+        // 仅显式要求解除禁用时记启用流水；单纯改过期时间不触碰 isActive
+        recordIsActiveHistory: enableKey === true,
       })
 
       // 更新成功后再记审计日志（区分手动激活 / 仅改过期时间）——失败时不会留下假成功记录
@@ -2421,12 +2582,16 @@ router.post(
   asyncRoute('Failed to quick-adjust API key', async (req) => {
     try {
       const { keyId } = req.params
-      const { addCostLimit, extendAmount, extendUnit } = parseObjectBody(req.body, '快捷调整 API Key')
+      const { addCostLimit, extendAmount, extendUnit, enableKey } = parseObjectBody(req.body, '快捷调整 API Key')
+      if (enableKey !== undefined && typeof enableKey !== 'boolean') {
+        throw badRequest('enableKey 必须为布尔值')
+      }
       const operator = req.admin?.username || 'admin'
       const historyOptions = {
         recordHistory: true,
-        // 管理员快捷调整专属：恢复启用 + activation 立即激活；核销等旁路不传
-        restoreActiveOnExtend: true,
+        // 延长有效期默认不解除手动禁用；仅显式传 enableKey=true 时恢复启用
+        activateIfUnactivated: true,
+        restoreActiveOnExtend: enableKey === true,
         operator,
         operatorType: 'admin',
       }
@@ -2470,6 +2635,13 @@ router.post(
         result.isActive = r.isActive
         result.isActivated = r.isActivated
         result.activatedAt = r.activatedAt
+      } else if (enableKey === true && keyData.isActive !== 'true') {
+        await apiKeyService.updateApiKey(
+          keyId,
+          { isActive: true },
+          { operator, operatorType: 'admin', recordIsActiveHistory: true },
+        )
+        result.isActive = true
       }
 
       logger.success(`Quick-adjusted API key: ${keyId} (${keyData.name}) by ${operator}`)
@@ -2607,7 +2779,7 @@ router.get(
   asyncRoute('Failed to get deleted API keys', async (req) => {
     const pageNum = Math.max(1, parseInt(req.query.page) || 1)
     const pageSizeNum = [10, 20, 50, 100].includes(parseInt(req.query.pageSize)) ? parseInt(req.query.pageSize) : 20
-    const search = typeof req.query.search === 'string' ? req.query.search : ''
+    const search = extractSearchFromRequest(req)
 
     const { items, pagination } = await apiKeyService.getDeletedApiKeysPaginated({
       page: pageNum,

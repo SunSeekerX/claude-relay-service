@@ -3,6 +3,12 @@ import { logger } from '../common/logger.js'
 import { RedisKeys, TTL } from './redis_key.js'
 import { RedisLua } from './redis_lua.js'
 import { resolveKeyIdByHash } from '../common/compat_api_key_hash.js'
+import {
+  API_KEY_STATUS_RANK,
+  getApiKeyStatus,
+  matchesApiKeyStatusFilter,
+  normalizeStatusFilter,
+} from '../modules/apikey/apikey_status.js'
 
 // 懒加载业务 service，打断 ESM 环：redis → api_key_store → accountNameCache/account services → redis
 const require = createRequire(import.meta.url)
@@ -341,6 +347,7 @@ export const attach = (redisClient) => {
     // 布尔字段
     const boolFields = [
       'isActive',
+      'isActivated',
       'enableModelRestriction',
       'enableClientRestriction',
       'enableOpenAIResponsesCodexAdaptation',
@@ -415,13 +422,17 @@ export const attach = (redisClient) => {
       pageSize = 20,
       searchMode = 'apiKey',
       search = '',
+      exactKeyId = null,
       tag = '',
       isActive = '',
+      status = '',
       sortBy = 'createdAt',
       sortOrder = 'desc',
       excludeDeleted = true, // 默认排除已删除的 API Keys
       modelFilter = [],
     } = options
+
+    const normalizedStatus = normalizeStatusFilter(status)
 
     // 尝试使用索引查询（性能优化）
     const indexReady = await getApiKeyIndexService().isIndexReady()
@@ -431,22 +442,32 @@ export const attach = (redisClient) => {
     // - 非 bindingAccount 搜索模式（索引不支持）
     // - 非 status/expiresAt 排序（索引不支持）
     // - 无搜索关键词（索引只搜 name，旧逻辑搜 name+owner，不一致）
+    // - status=active/expired 依赖 expiresAt 与当前时间对比，走扫描路径；status=disabled 与 isActive=false 等价可走索引
     const canUseIndex =
       indexReady &&
       modelFilter.length === 0 &&
       searchMode !== 'bindingAccount' &&
       !['status', 'expiresAt'].includes(sortBy) &&
-      !search
+      !search &&
+      !exactKeyId &&
+      normalizedStatus !== 'active' &&
+      normalizedStatus !== 'expired'
 
     if (canUseIndex) {
       // 使用索引查询
       try {
+        const indexIsActive =
+          normalizedStatus === 'disabled'
+            ? false
+            : isActive === ''
+              ? undefined
+              : isActive === 'true' || isActive === true
         return await getApiKeyIndexService().queryWithIndex({
           page,
           pageSize,
           sortBy,
           sortOrder,
-          isActive: isActive === '' ? undefined : isActive === 'true' || isActive === true,
+          isActive: indexIsActive,
           tag,
           excludeDeleted,
         })
@@ -454,6 +475,8 @@ export const attach = (redisClient) => {
         logger.warn('索引查询失败，降级到全量扫描:', error.message)
       }
     }
+
+    const nowMs = Date.now()
 
     // 降级：使用 SCAN 获取所有 apikey:* 的 ID 列表（避免阻塞）
     const keyIds = await this.scanApiKeyIdsFromHashes()
@@ -469,10 +492,9 @@ export const attach = (redisClient) => {
       filteredKeys = filteredKeys.filter((k) => !k.isDeleted)
     }
 
-    // 状态筛选
-    if (isActive !== '' && isActive !== undefined && isActive !== null) {
-      const activeValue = isActive === 'true' || isActive === true
-      filteredKeys = filteredKeys.filter((k) => k.isActive === activeValue)
+    // 状态筛选（支持 active / expired / disabled，并兼容旧 isActive 参数）
+    if (normalizedStatus || (isActive !== '' && isActive !== undefined && isActive !== null)) {
+      filteredKeys = filteredKeys.filter((k) => matchesApiKeyStatusFilter(k, normalizedStatus, isActive, nowMs))
     }
 
     // 标签筛选
@@ -486,10 +508,13 @@ export const attach = (redisClient) => {
     // 搜索
     if (search) {
       const lowerSearch = search.toLowerCase().trim()
-      if (searchMode === 'apiKey') {
-        // apiKey 模式：搜索名称和拥有者
+      if (searchMode === 'exactKey') {
+        filteredKeys = exactKeyId ? filteredKeys.filter((k) => k.id === exactKeyId) : []
+      } else if (searchMode === 'apiKey') {
+        // apiKey 模式：搜索名称、拥有者，或精确命中完整 Key
         filteredKeys = filteredKeys.filter(
           (k) =>
+            (exactKeyId && k.id === exactKeyId) ||
             (k.name && k.name.toLowerCase().includes(lowerSearch)) ||
             (k.ownerDisplayName && k.ownerDisplayName.toLowerCase().includes(lowerSearch)),
         )
@@ -510,8 +535,19 @@ export const attach = (redisClient) => {
 
     // 4. 排序
     filteredKeys.sort((a, b) => {
-      // status 排序实际上使用 isActive 字段（API Key 没有 status 字段）
-      const effectiveSortBy = sortBy === 'status' ? 'isActive' : sortBy
+      if (sortBy === 'status') {
+        const aRank = API_KEY_STATUS_RANK[getApiKeyStatus(a, nowMs)] ?? 0
+        const bRank = API_KEY_STATUS_RANK[getApiKeyStatus(b, nowMs)] ?? 0
+        if (aRank < bRank) {
+          return sortOrder === 'asc' ? -1 : 1
+        }
+        if (aRank > bRank) {
+          return sortOrder === 'asc' ? 1 : -1
+        }
+        return 0
+      }
+
+      const effectiveSortBy = sortBy
       let aVal = a[effectiveSortBy]
       let bVal = b[effectiveSortBy]
 

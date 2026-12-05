@@ -172,8 +172,27 @@ export const regenerateUserKeyApi = (keyId, requestId) => request({ url: `/users
 export const regenerateSelfKeyApi = (apiKey, requestId) => request({ url: '/apiStats/api/regenerate-key', method: 'POST', data: { apiKey, requestId } })
 export const getUserKeyCredentialHistoryApi = (keyId, params) => request({ url: `/users/api-keys/${keyId}/credential-history`, method: 'GET', headers: { 'x-user-token': localStorage.getItem('userToken') ?? '' }, params })
 export const getSelfKeyCredentialHistoryApi = (apiKey, params) => request({ url: '/apiStats/api/key-credential-history', method: 'POST', data: { apiKey, ...params } })
-export const getApiKeysWithParamsApi = (params) =>
-  request({ url: `/admin/api-keys?${params}`, method: 'GET' })
+const requestApiKeyList = (url, params, config = {}) => {
+  const query = new URLSearchParams(
+    typeof params === 'string'
+      ? params
+      : Object.entries(params ?? {}).filter(([, value]) => value !== undefined && value !== null)
+  )
+  const search = query.get('search')?.trim()
+  query.delete('search')
+  return request({
+    url: query.size ? `${url}?${query}` : url,
+    method: 'GET',
+    ...config,
+    headers: {
+      ...config.headers,
+      ...(search ? { 'X-Api-Key-Search': encodeURIComponent(search) } : {})
+    }
+  })
+}
+
+export const getApiKeysWithParamsApi = (params, config = {}) =>
+  requestApiKeyList('/admin/api-keys', params, config)
 export const createApiKeyApi = (data) => request({ url: '/admin/api-keys', method: 'POST', data })
 export const updateApiKeyApi = (id, data) =>
   request({ url: `/admin/api-keys/${id}`, method: 'PUT', data })
@@ -203,8 +222,8 @@ export const getApiKeysBatchStatsApi = (data) =>
   request({ url: '/admin/api-keys/batch-stats', method: 'POST', data })
 export const getApiKeysBatchLastUsageApi = (data) =>
   request({ url: '/admin/api-keys/batch-last-usage', method: 'POST', data })
-export const getDeletedApiKeysApi = (params) =>
-  request({ url: '/admin/api-keys/deleted', method: 'GET', params })
+export const getDeletedApiKeysApi = (params, config = {}) =>
+  requestApiKeyList('/admin/api-keys/deleted', params, config)
 export const getApiKeysCostSortStatusApi = () =>
   request({ url: '/admin/api-keys/cost-sort-status', method: 'GET' })
 export const restoreApiKeyApi = (id) =>

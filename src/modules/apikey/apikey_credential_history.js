@@ -5,6 +5,8 @@ import { redis } from '../../infra/redis.js'
 import { RedisKeys, TTL, LIMITS } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
 import { badRequest, forbidden, conflict, tooManyRequests } from '../../common/http_result.js'
+import { isApiKeyExpired } from './apikey_status.js'
+import { computeApiKeyCandidateHashes } from './apikey_lookup.js'
 
 const hashKey = (value) => crypto.createHash('sha256').update(value).digest('hex')
 const secretFor = (keyId, oldHash, requestId) =>
@@ -104,6 +106,9 @@ export const rotateCredential = async ({ keyId, apiKey, requestId, actor }) => {
   if (!data?.id || (suppliedHash && data.apiKey !== suppliedHash)) {
     throw forbidden('Key 不存在或已更换')
   }
+  if (actor.kind !== 'admin' && data.isDeleted !== 'true' && data.isActive === 'true' && isApiKeyExpired(data)) {
+    throw forbidden('已过期 Key 不能自助更换,请联系管理员')
+  }
   keyId = data.id
   const newKey = secretFor(keyId, data.apiKey, requestId),
     newHash = hashKey(newKey)
@@ -163,10 +168,17 @@ export const queryCredentialHistory = async ({
   }
   const client = redis.getClientSafe()
   if (apiKey) {
-    const hash = hashKey(apiKey)
-    keyId = await client.get(RedisKeys.apiKeyHistory.byHash(hash))
-    if (!keyId) {
-      keyId = (await redis.findApiKeyByHash(hash))?.id
+    const hashes = computeApiKeyCandidateHashes(apiKey)
+    keyId = ''
+    for (const hash of hashes) {
+      keyId = (await client.get(RedisKeys.apiKeyHistory.byHash(hash))) || ''
+      if (keyId) {
+        break
+      }
+      keyId = (await redis.findApiKeyByHash(hash))?.id || ''
+      if (keyId) {
+        break
+      }
     }
     if (!keyId) {
       return { rows: [], total: 0, target: null }
@@ -216,9 +228,12 @@ export const queryCustomerCredentialHistory = async ({ keyId, apiKey, userId, ip
   if (!byKey && (typeof userId !== 'string' || !userId || typeof keyId !== 'string' || !keyId || keyId.length > 100)) throw forbidden('Key 不存在或无权查看')
   const suppliedHash = byKey ? hashKey(apiKey) : null
   const current = byKey ? await redis.findApiKeyByHash(suppliedHash) : await redis.getApiKey(keyId)
-  const authorized = (key) => key?.id && key.isDeleted !== 'true' && (byKey
-    ? key.apiKey === suppliedHash && !key.userId && key.isActive === 'true'
-    : key.userId === userId)
+  const authorized = (key) =>
+    key?.id &&
+    key.isDeleted !== 'true' &&
+    (byKey
+      ? key.apiKey === suppliedHash && !key.userId && key.isActive === 'true' && !isApiKeyExpired(key)
+      : key.userId === userId)
   if (!authorized(current)) throw forbidden('Key 不存在或无权查看')
   const result = await queryCredentialHistory({ keyId: current.id, page, pageSize, sortOrder })
   // 查询期间凭据被换掉、转移或删除时,不再向旧身份返回记录.

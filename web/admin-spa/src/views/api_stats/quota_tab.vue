@@ -126,6 +126,9 @@
                         }}</span
                       >
                     </p>
+                    <p v-if="redeemResult.data.deferredActivation" class="mt-1">
+                      已累计到未激活时长，首次使用后开始计时。
+                    </p>
                   </div>
                 </div>
               </div>
