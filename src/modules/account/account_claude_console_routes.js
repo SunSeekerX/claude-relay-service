@@ -1,3 +1,4 @@
+import { readSchedulableTarget, resolveSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 
 import { claudeConsoleAccountService } from './account_claude_console_service.js'
@@ -340,7 +341,10 @@ router.put(
       throw notFound('Account not found')
     }
 
-    const newSchedulable = !account.schedulable
+    const newSchedulable = resolveSchedulableTarget(account.schedulable, readSchedulableTarget(req.body))
+    if (newSchedulable === account.schedulable) {
+      return { schedulable: newSchedulable }
+    }
     await claudeConsoleAccountService.updateAccount(accountId, { schedulable: newSchedulable })
 
     // 如果账号被禁用，发送webhook通知

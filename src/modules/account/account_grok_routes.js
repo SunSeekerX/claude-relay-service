@@ -1,3 +1,4 @@
+import { readSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 import { markAccountModelIdentityUpdate } from './account_model_identity.js'
 import axios from 'axios'
@@ -235,7 +236,7 @@ router.put(
   authenticateAdmin,
   asyncRoute('Failed to toggle Grok schedulable', async (req) => {
     try {
-      return await grokAccountService.toggleSchedulable(req.params.id)
+      return await grokAccountService.toggleSchedulable(req.params.id, readSchedulableTarget(req.body))
     } catch (error) {
       throw badRequest(error.message)
     }

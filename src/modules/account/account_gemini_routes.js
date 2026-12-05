@@ -1,3 +1,4 @@
+import { readSchedulableTarget, resolveSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 import { markAccountModelIdentityUpdate } from './account_model_identity.js'
 import axios from 'axios'
@@ -408,7 +409,10 @@ router.put(
     }
 
     // 现在 account.schedulable 已经是布尔值了，直接取反即可
-    const newSchedulable = !account.schedulable
+    const newSchedulable = resolveSchedulableTarget(account.schedulable, readSchedulableTarget(req.body))
+    if (newSchedulable === account.schedulable) {
+      return { schedulable: newSchedulable }
+    }
 
     await geminiAccountService.updateAccount(accountId, { schedulable: String(newSchedulable) })
 

@@ -240,6 +240,36 @@ return 1
 `,
   },
   apiKey: {
+    // KEYS: Key hash, per-Key history, global index/items, followed by derived index keys.
+    // ARGV: queued writes JSON, history records JSON, nowMs, history TTL, per-Key cap, global cap, minTime.
+    updateWithHistory: `${changeHistoryLua}
+local commands = cjson.decode(ARGV[1])
+local records = cjson.decode(ARGV[2])
+local types = {hset='hash', hdel='hash', zadd='zset', zrem='zset', sadd='set', srem='set', incr='string'}
+for _, command in ipairs(commands) do
+  local name = command[1]
+  local key = KEYS[command[2]]
+  if types[name] then
+    assertType(key, types[name])
+  elseif name ~= 'expire' then
+    error('Unsupported API Key update command: ' .. name)
+  end
+  if name == 'zadd' and not tonumber(command[3]) then error('Invalid index score') end
+  if name == 'incr' then
+    local value = redis.call('GET', key)
+    if value and not string.match(value, '^%-?%d+$') then error('Invalid index revision') end
+  end
+end
+if #records > 0 then assertHistoryTypes(KEYS[2], KEYS[3], KEYS[4]) end
+for _, command in ipairs(commands) do
+  redis.call(command[1], KEYS[command[2]], unpack(command, 3))
+end
+for _, record in ipairs(records) do
+  appendHistory(record, KEYS[2], KEYS[3], KEYS[4], tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6]), ARGV[7])
+end
+return 1
+`,
+
     touchLastUsed: `
 if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('HGET', KEYS[1], 'isDeleted') == 'true' then return 0 end
 local indexType = redis.call('TYPE', KEYS[2]).ok

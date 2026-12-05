@@ -1,3 +1,4 @@
+import { readUserRestoreSessions, prepareUserRestore, queueUserRestore } from '../user/user_backup.js'
 import { redis } from '../../infra/redis.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
@@ -43,6 +44,7 @@ export const importWebBackup = async (archive, { forceOverwrite = false, skipCon
   const jobs = []
   const stats = { imported: 0, skipped: 0, errors: 0, completed: [] }
   const skippedKeys = new Set()
+  const restoredKeys = new Set()
   const plan = async (name, exists, build) => {
     if (exists && !forceOverwrite && (skipConflicts || !(await confirmFn?.(`${name} 已存在，是否覆盖？`)))) {
       stats.skipped++
@@ -63,6 +65,17 @@ export const importWebBackup = async (archive, { forceOverwrite = false, skipCon
     await build(queue)
     jobs.push({ name, commands })
     return true
+  }
+  const users = data.users ?? []
+  const sessions = await readUserRestoreSessions(
+    client,
+    users.map((user) => user.id),
+  )
+  for (const user of users) {
+    const state = await prepareUserRestore(client, user)
+    await plan(`用户 ${user.username} (${user.id})`, Boolean(state.previous), (queue) => {
+      queueUserRestore(queue, user, state, sessions.get(user.id))
+    })
   }
   const existingAccounting = new Map()
   for (const pattern of [RedisKeys.usage.costPattern, RedisKeys.usage.opusPattern]) {
@@ -151,6 +164,8 @@ export const importWebBackup = async (archive, { forceOverwrite = false, skipCon
     })
     if (!accepted) {
       skippedKeys.add(id)
+    } else {
+      restoredKeys.add(id)
     }
   }
   for (const spec of ACCOUNT_PLATFORMS) {
@@ -321,7 +336,7 @@ export const importWebBackup = async (archive, { forceOverwrite = false, skipCon
     }
     await plan(
       `额度历史 ${entry.id}`,
-      Boolean(await client.hget(RedisKeys.apiKey.changeHistoryItems, entry.id)),
+      !restoredKeys.has(entry.keyId) && Boolean(await client.hget(RedisKeys.apiKey.changeHistoryItems, entry.id)),
       (queue) => {
         const record = createChangeHistoryRecord(entry.keyId, entry)
         queue.eval(
@@ -332,6 +347,17 @@ export const importWebBackup = async (archive, { forceOverwrite = false, skipCon
           RedisKeys.apiKey.changeHistoryItems,
           ...changeHistoryWriteArgs(record),
         )
+        queue.hdel(RedisKeys.apiKey.changeHistoryRevoked, entry.id)
+        queue.del(RedisKeys.apiKey.changeHistoryRevokeResult(entry.id))
+        const receipt = data.changeHistoryRevokeResults?.[entry.id]
+        if (receipt) {
+          queue.set(
+            RedisKeys.apiKey.changeHistoryRevokeResult(entry.id),
+            typeof receipt === 'string' ? receipt : JSON.stringify(receipt),
+            'EX',
+            TTL.apiKeyChangeHistory,
+          )
+        }
         const revokedBy = data.changeHistoryRevoked[entry.id]
         if (revokedBy) {
           queue.hset(RedisKeys.apiKey.changeHistoryRevoked, entry.id, revokedBy)

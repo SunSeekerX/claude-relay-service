@@ -1,3 +1,4 @@
+import { readSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 import axios from 'axios'
 
@@ -268,14 +269,14 @@ router.put(
   asyncRoute('Failed to toggle OpenAI-Responses account schedulable status', async (req) => {
     const { id } = req.params
 
-    const result = await openaiResponsesAccountService.toggleSchedulable(id)
+    const result = await openaiResponsesAccountService.toggleSchedulable(id, readSchedulableTarget(req.body))
 
     if (!result.success) {
       throw badRequest(result.error || result.message || 'Failed to toggle schedulable')
     }
 
     // 仅在停止调度时发送通知
-    if (!result.schedulable) {
+    if (result.changed !== false && !result.schedulable) {
       await webhookNotifier.sendAccountEvent('account.status_changed', {
         accountId: id,
         platform: 'openai-responses',

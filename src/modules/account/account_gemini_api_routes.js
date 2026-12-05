@@ -1,3 +1,4 @@
+import { readSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 import axios from 'axios'
 
@@ -286,14 +287,14 @@ router.put(
   asyncRoute('Failed to toggle Gemini-API account schedulable status', async (req) => {
     const { id } = req.params
 
-    const result = await geminiApiAccountService.toggleSchedulable(id)
+    const result = await geminiApiAccountService.toggleSchedulable(id, readSchedulableTarget(req.body))
 
     if (!result.success) {
       throw badRequest(result.error || result.message || 'Toggle schedulable failed')
     }
 
     // 仅在停止调度时发送通知
-    if (!result.schedulable) {
+    if (result.changed !== false && !result.schedulable) {
       await webhookNotifier.sendAccountEvent('account.status_changed', {
         accountId: id,
         platform: 'gemini-api',

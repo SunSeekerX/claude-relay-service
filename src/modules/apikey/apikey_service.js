@@ -1471,252 +1471,290 @@ class ApiKeyService {
   // 更新API Key
   async updateApiKey(keyId, updates, options = {}) {
     try {
-      const keyData = await redis.getApiKey(keyId)
-      if (!keyData || Object.keys(keyData).length === 0) {
-        throw new Error('API key not found')
-      }
-
-      // 已删除的 Key 不允许走普通更新：否则会把它重新写回 hash_map 认证映射，等于绕过恢复接口复活。
-      // 复活必须走专门的 restoreApiKey（受控状态机）。
-      if (keyData.isDeleted === 'true' || keyData.isDeleted === true) {
-        throw new Error('Cannot update a deleted API key; restore it first')
-      }
-
-      // 允许更新的字段
-      const allowedUpdates = [
-        'name',
-        'description',
-        'tokenLimit',
-        'concurrencyLimit',
-        'rateLimitWindow',
-        'rateLimitRequests',
-        'rateLimitCost', // 新增：速率限制费用字段
-        'isActive',
-        'claudeAccountId',
-        'claudeConsoleAccountId',
-        'geminiAccountId',
-        'openaiAccountId',
-        'azureOpenaiAccountId',
-        'bedrockAccountId', // 添加 Bedrock 账号ID
-        'droidAccountId',
-        'grokAccountId',
-        'permissions',
-        'expiresAt',
-        'activationDays', // 新增：激活后有效天数
-        'activationUnit', // 新增：激活时间单位
-        'expirationMode', // 新增：过期模式
-        'isActivated', // 新增：是否已激活
-        'activatedAt', // 新增：激活时间
-        'enableModelRestriction',
-        'restrictedModels',
-        'enableClientRestriction',
-        'allowedClients',
-        'dailyCostLimit',
-        'totalCostLimit',
-        'weeklyOpusCostLimit',
-        'tags',
-        'userId', // 新增：用户ID（所有者变更）
-        'userUsername', // 新增：用户名（所有者变更）
-        'createdBy', // 新增：创建者（所有者变更）
-        'serviceRates', // API Key 级别服务倍率
-        'weeklyResetDay', // 周费用重置日 (1-7)
-        'weeklyResetHour', // 周费用重置时 (0-23)
-        'enableOpenAIResponsesCodexAdaptation',
-        'enableOpenAIResponsesPayloadRules',
-        'openaiResponsesPayloadRules',
-      ]
-      const updatedData = {}
-      if (updates.relayRouting !== undefined) {
-        updatedData.relayRouting = JSON.stringify(await validateKeyRouting(updates.relayRouting))
-      }
-
-      // 禁用/激活变更：写前对比，写后记流水
-      let isActiveChange = null
-      if (Object.prototype.hasOwnProperty.call(updates, 'isActive')) {
-        const prevActive = keyData.isActive === 'true' || keyData.isActive === true
-        const nextActive = updates.isActive === true || updates.isActive === 'true'
-        if (prevActive !== nextActive) {
-          isActiveChange = { prevActive, nextActive }
+      const tagsToPrune = await withRedisTransaction([RedisKeys.apiKey.byId(keyId)], async (client) => {
+        const keyData = await client.hgetall(RedisKeys.apiKey.byId(keyId))
+        if (!keyData || Object.keys(keyData).length === 0) {
+          throw new Error('API key not found')
         }
-      }
 
-      // 额度限制变更（总额度 / 日额度 / Claude 周额度）：写前对比，仅记录实际变化的字段
-      let costLimitChange = null
-      if (options.recordCostLimitHistory !== false) {
-        const costBefore = {}
-        const costAfter = {}
-        const costDelta = {}
-        for (const field of ['totalCostLimit', 'dailyCostLimit', 'weeklyOpusCostLimit']) {
-          if (!Object.prototype.hasOwnProperty.call(updates, field)) {
-            continue
+        // 已删除的 Key 不允许走普通更新：否则会把它重新写回 hash_map 认证映射，等于绕过恢复接口复活。
+        // 复活必须走专门的 restoreApiKey（受控状态机）。
+        if (keyData.isDeleted === 'true' || keyData.isDeleted === true) {
+          throw new Error('Cannot update a deleted API key; restore it first')
+        }
+
+        // 允许更新的字段
+        const allowedUpdates = [
+          'name',
+          'description',
+          'tokenLimit',
+          'concurrencyLimit',
+          'rateLimitWindow',
+          'rateLimitRequests',
+          'rateLimitCost', // 新增：速率限制费用字段
+          'isActive',
+          'claudeAccountId',
+          'claudeConsoleAccountId',
+          'geminiAccountId',
+          'openaiAccountId',
+          'azureOpenaiAccountId',
+          'bedrockAccountId', // 添加 Bedrock 账号ID
+          'droidAccountId',
+          'grokAccountId',
+          'permissions',
+          'expiresAt',
+          'activationDays', // 新增：激活后有效天数
+          'activationUnit', // 新增：激活时间单位
+          'expirationMode', // 新增：过期模式
+          'isActivated', // 新增：是否已激活
+          'activatedAt', // 新增：激活时间
+          'enableModelRestriction',
+          'restrictedModels',
+          'enableClientRestriction',
+          'allowedClients',
+          'dailyCostLimit',
+          'totalCostLimit',
+          'weeklyOpusCostLimit',
+          'tags',
+          'userId', // 新增：用户ID（所有者变更）
+          'userUsername', // 新增：用户名（所有者变更）
+          'createdBy', // 新增：创建者（所有者变更）
+          'serviceRates', // API Key 级别服务倍率
+          'weeklyResetDay', // 周费用重置日 (1-7)
+          'weeklyResetHour', // 周费用重置时 (0-23)
+          'enableOpenAIResponsesCodexAdaptation',
+          'enableOpenAIResponsesPayloadRules',
+          'openaiResponsesPayloadRules',
+        ]
+        const updatedData = {}
+        if (updates.relayRouting !== undefined) {
+          updatedData.relayRouting = JSON.stringify(await validateKeyRouting(updates.relayRouting))
+        }
+
+        // 禁用/激活变更：写前对比，写后记流水
+        let isActiveChange = null
+        if (Object.prototype.hasOwnProperty.call(updates, 'isActive')) {
+          const prevActive = keyData.isActive === 'true' || keyData.isActive === true
+          const nextActive = updates.isActive === true || updates.isActive === 'true'
+          if (prevActive !== nextActive) {
+            isActiveChange = { prevActive, nextActive }
           }
-          const prevVal = parseFloat(keyData[field] || 0) || 0
-          const nextVal = parseFloat(updates[field] || 0) || 0
-          if (prevVal !== nextVal) {
-            costBefore[field] = prevVal
-            costAfter[field] = nextVal
-            if (prevVal > 0 && nextVal > 0) {
-              const diff = Math.round((nextVal - prevVal) * 1e6) / 1e6
-              costDelta[field] = diff
-              if (field === 'totalCostLimit') {
-                costDelta.amount = diff
+        }
+
+        // 额度限制变更（总额度 / 日额度 / Claude 周额度）：写前对比，仅记录实际变化的字段
+        let costLimitChange = null
+        if (options.recordCostLimitHistory !== false) {
+          const costBefore = {}
+          const costAfter = {}
+          const costDelta = {}
+          for (const field of ['totalCostLimit', 'dailyCostLimit', 'weeklyOpusCostLimit']) {
+            if (!Object.prototype.hasOwnProperty.call(updates, field)) {
+              continue
+            }
+            const prevVal = parseFloat(keyData[field] || 0) || 0
+            const nextVal = parseFloat(updates[field] || 0) || 0
+            if (prevVal !== nextVal) {
+              costBefore[field] = prevVal
+              costAfter[field] = nextVal
+              if (prevVal > 0 && nextVal > 0) {
+                const diff = Math.round((nextVal - prevVal) * 1e6) / 1e6
+                costDelta[field] = diff
+                if (field === 'totalCostLimit') {
+                  costDelta.amount = diff
+                }
               }
             }
           }
-        }
-        if (Object.keys(costAfter).length > 0) {
-          costLimitChange = {
-            before: costBefore,
-            after: costAfter,
-            delta: Object.keys(costDelta).length > 0 ? costDelta : null,
-          }
-        }
-      }
-
-      // 过期时间变更（编辑 / 续期 / 修改过期时间显式开启 recordExpiryHistory 时记录，extendExpiry 单独记 extend_expiry）
-      let expiryChange = null
-      if (options.recordExpiryHistory === true && Object.prototype.hasOwnProperty.call(updates, 'expiresAt')) {
-        const prevExpiry = keyData.expiresAt || null
-        const nextExpiry = updates.expiresAt || null
-        const prevMs = prevExpiry ? Date.parse(prevExpiry) : null
-        const nextMs = nextExpiry ? Date.parse(nextExpiry) : null
-        if (prevExpiry !== nextExpiry && (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || prevMs !== nextMs)) {
-          expiryChange = { prevExpiry, nextExpiry }
-        }
-      }
-
-      for (const [field, value] of Object.entries(updates)) {
-        if (allowedUpdates.includes(field)) {
-          if (
-            field === 'restrictedModels' ||
-            field === 'allowedClients' ||
-            field === 'tags' ||
-            field === 'serviceRates' ||
-            field === 'openaiResponsesPayloadRules'
-          ) {
-            // 特殊处理数组/对象字段
-            updatedData[field] = JSON.stringify(value || (field === 'serviceRates' ? {} : []))
-          } else if (field === 'permissions') {
-            // 权限字段：规范化后JSON序列化，与createApiKey保持一致
-            updatedData[field] = JSON.stringify(normalizePermissions(value))
-          } else if (
-            field === 'enableModelRestriction' ||
-            field === 'enableClientRestriction' ||
-            field === 'isActivated' ||
-            field === 'enableOpenAIResponsesCodexAdaptation' ||
-            field === 'enableOpenAIResponsesPayloadRules'
-          ) {
-            // 布尔值转字符串
-            updatedData[field] = String(value)
-          } else if (field === 'expiresAt' || field === 'activatedAt') {
-            // 日期字段保持原样，不要toString()
-            updatedData[field] = value || ''
-          } else {
-            updatedData[field] = (value !== null && value !== undefined ? value : '').toString()
-          }
-        }
-      }
-
-      // 对未激活的 activation 模式 Key 显式设置过期时间时，同步标记已激活，
-      // 避免首次认证按 activationDays 重新拉长过期时间或跳过已过期校验
-      if (
-        updatedData.expiresAt &&
-        keyData.expirationMode === 'activation' &&
-        keyData.isActivated !== 'true' &&
-        updates.isActivated === undefined
-      ) {
-        updatedData.isActivated = 'true'
-        if (!updatedData.activatedAt && !keyData.activatedAt) {
-          updatedData.activatedAt = new Date().toISOString()
-        }
-      }
-
-      updatedData.updatedAt = new Date().toISOString()
-
-      // hash + hash_map + 主列表索引随更新并入同一 MULTI 写入，取代事务外 best-effort（避免"改名/启用禁用/标签更新后索引与 hash 不一致"）。
-      // MULTI 非回滚,残留漂移由启动检测 + 重建愈合。
-      // keyData.apiKey 存的就是 hashedKey（见 generateApiKey）
-      const client = redis.getClientSafe()
-      const redisKey = RedisKeys.apiKey.byId(keyId)
-      const multi = client.multi()
-      multi.hset(redisKey, updatedData)
-      multi.expire(redisKey, 86400 * 365)
-      const removedTags = await apiKeyIndexService.updateIndex(
-        keyId,
-        updates,
-        {
-          name: keyData.name,
-          isActive: keyData.isActive === 'true',
-          isDeleted: keyData.isDeleted === 'true',
-          tags: parseTagsSafe(keyData.tags),
-        },
-        multi,
-      )
-      await execMultiOrThrow(multi)
-
-      // tags:all 空集合清理（事务提交后 best-effort）：被移除的标签若已无 key 引用，从可选标签列表剔除
-      if (Array.isArray(removedTags) && removedTags.length > 0) {
-        for (const tag of removedTags) {
-          try {
-            const count = await client.scard(RedisKeys.apiKey.tag(tag))
-            if (count === 0) {
-              await client.srem(apiKeyIndexService.INDEX_KEYS.TAGS_ALL, tag)
+          if (Object.keys(costAfter).length > 0) {
+            costLimitChange = {
+              before: costBefore,
+              after: costAfter,
+              delta: Object.keys(costDelta).length > 0 ? costDelta : null,
             }
-          } catch (err) {
-            logger.warn(`Failed to prune empty tag ${tag} from tags:all:`, err)
           }
         }
-      }
 
-      const historyOperator = options.operator || 'system'
-      const historyOperatorType = options.operatorType || (options.operator ? 'admin' : 'system')
-      const historySource = options.source || 'edit_key'
-      const historyMeta = options.meta || null
+        // 过期时间变更（编辑 / 续期 / 修改过期时间显式开启 recordExpiryHistory 时记录，extendExpiry 单独记 extend_expiry）
+        let expiryChange = null
+        if (options.recordExpiryHistory === true && Object.prototype.hasOwnProperty.call(updates, 'expiresAt')) {
+          const prevExpiry = keyData.expiresAt || null
+          const nextExpiry = updates.expiresAt || null
+          const prevMs = prevExpiry ? Date.parse(prevExpiry) : null
+          const nextMs = nextExpiry ? Date.parse(nextExpiry) : null
+          if (
+            prevExpiry !== nextExpiry &&
+            (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || prevMs !== nextMs)
+          ) {
+            expiryChange = { prevExpiry, nextExpiry }
+          }
+        }
 
-      // 额度限制变更流水：主写成功后追加，失败只记日志不回滚主写
-      if (costLimitChange) {
-        await this.appendChangeHistory(keyId, {
-          action: 'update_cost_limit',
-          source: historySource,
-          operator: historyOperator,
-          operatorType: historyOperatorType,
-          keySnapshot: keyData,
-          before: costLimitChange.before,
-          after: costLimitChange.after,
-          delta: costLimitChange.delta,
-          meta: historyMeta,
+        for (const [field, value] of Object.entries(updates)) {
+          if (allowedUpdates.includes(field)) {
+            if (
+              field === 'restrictedModels' ||
+              field === 'allowedClients' ||
+              field === 'tags' ||
+              field === 'serviceRates' ||
+              field === 'openaiResponsesPayloadRules'
+            ) {
+              // 特殊处理数组/对象字段
+              updatedData[field] = JSON.stringify(value || (field === 'serviceRates' ? {} : []))
+            } else if (field === 'permissions') {
+              // 权限字段：规范化后JSON序列化，与createApiKey保持一致
+              updatedData[field] = JSON.stringify(normalizePermissions(value))
+            } else if (
+              field === 'enableModelRestriction' ||
+              field === 'enableClientRestriction' ||
+              field === 'isActivated' ||
+              field === 'enableOpenAIResponsesCodexAdaptation' ||
+              field === 'enableOpenAIResponsesPayloadRules'
+            ) {
+              // 布尔值转字符串
+              updatedData[field] = String(value)
+            } else if (field === 'expiresAt' || field === 'activatedAt') {
+              // 日期字段保持原样，不要toString()
+              updatedData[field] = value || ''
+            } else {
+              updatedData[field] = (value !== null && value !== undefined ? value : '').toString()
+            }
+          }
+        }
+
+        // 对未激活的 activation 模式 Key 显式设置过期时间时，同步标记已激活，
+        // 避免首次认证按 activationDays 重新拉长过期时间或跳过已过期校验
+        if (
+          updatedData.expiresAt &&
+          keyData.expirationMode === 'activation' &&
+          keyData.isActivated !== 'true' &&
+          updates.isActivated === undefined
+        ) {
+          updatedData.isActivated = 'true'
+          if (!updatedData.activatedAt && !keyData.activatedAt) {
+            updatedData.activatedAt = new Date().toISOString()
+          }
+        }
+
+        updatedData.updatedAt = new Date().toISOString()
+
+        const redisKey = RedisKeys.apiKey.byId(keyId)
+        const commands = [
+          ['hset', redisKey, ...Object.entries(updatedData).flat()],
+          ['expire', redisKey, TTL.apiKeyData],
+        ]
+        const queue = new Proxy(
+          {},
+          {
+            get:
+              (_target, method) =>
+              (...args) => {
+                commands.push([method, ...args])
+                return queue
+              },
+          },
+        )
+        const removedTags = await apiKeyIndexService.updateIndex(
+          keyId,
+          updates,
+          {
+            name: keyData.name,
+            isActive: keyData.isActive === 'true',
+            isDeleted: keyData.isDeleted === 'true',
+            tags: parseTagsSafe(keyData.tags),
+          },
+          queue,
+        )
+        const historyRecords = []
+        const historyOperator = options.operator || 'system'
+        const historyOperatorType = options.operatorType || (options.operator ? 'admin' : 'system')
+        const historySource = options.source || 'edit_key'
+        const historyMeta = options.meta || null
+
+        // 字段和对应历史随同一个原子写入提交。
+        if (costLimitChange) {
+          historyRecords.push(
+            createChangeHistoryRecord(keyId, {
+              action: 'update_cost_limit',
+              source: historySource,
+              operator: historyOperator,
+              operatorType: historyOperatorType,
+              keySnapshot: keyData,
+              before: costLimitChange.before,
+              after: costLimitChange.after,
+              delta: costLimitChange.delta,
+              meta: historyMeta,
+            }),
+          )
+        }
+
+        // 过期时间变更流水
+        if (expiryChange) {
+          historyRecords.push(
+            createChangeHistoryRecord(keyId, {
+              action: 'update_expiry',
+              source: historySource,
+              operator: historyOperator,
+              operatorType: historyOperatorType,
+              keySnapshot: keyData,
+              before: { expiresAt: expiryChange.prevExpiry },
+              after: { expiresAt: expiryChange.nextExpiry },
+              meta: historyMeta,
+            }),
+          )
+        }
+
+        // 禁用/激活流水
+        // recordIsActiveHistory=false 用于「改过期时间顺带改 isActive」等非显式禁用/激活路径，避免污染流水
+        if (isActiveChange && options.recordIsActiveHistory !== false) {
+          historyRecords.push(
+            createChangeHistoryRecord(keyId, {
+              action: isActiveChange.nextActive ? 'enable' : 'disable',
+              source: historySource,
+              operator: historyOperator,
+              operatorType: historyOperatorType,
+              keySnapshot: keyData,
+              before: { isActive: isActiveChange.prevActive },
+              after: { isActive: isActiveChange.nextActive },
+              meta: historyMeta,
+            }),
+          )
+        }
+
+        const keys = [
+          redisKey,
+          RedisKeys.apiKey.changeHistory(keyId),
+          RedisKeys.apiKey.changeHistoryIndex,
+          RedisKeys.apiKey.changeHistoryItems,
+        ]
+        const keyIndexes = new Map(keys.map((key, index) => [key, index + 1]))
+        const writes = commands.map(([name, key, ...args]) => {
+          if (!keyIndexes.has(key)) {
+            keys.push(key)
+            keyIndexes.set(key, keys.length)
+          }
+          return [name, keyIndexes.get(key), ...args]
         })
+        const transaction = client.multi()
+        transaction.eval(
+          RedisLua.apiKey.updateWithHistory,
+          keys.length,
+          ...keys,
+          JSON.stringify(writes),
+          JSON.stringify(historyRecords),
+          ...changeHistoryWriteArgs(null).slice(1),
+        )
+        return { transaction, value: removedTags }
+      })
+      const client = redis.getClientSafe()
+      for (const tag of tagsToPrune ?? []) {
+        try {
+          if ((await client.scard(RedisKeys.apiKey.tag(tag))) === 0) {
+            await client.srem(apiKeyIndexService.INDEX_KEYS.TAGS_ALL, tag)
+          }
+        } catch (error) {
+          logger.warn(`Failed to prune empty tag ${tag} from tags:all:`, error)
+        }
       }
-
-      // 过期时间变更流水
-      if (expiryChange) {
-        await this.appendChangeHistory(keyId, {
-          action: 'update_expiry',
-          source: historySource,
-          operator: historyOperator,
-          operatorType: historyOperatorType,
-          keySnapshot: keyData,
-          before: { expiresAt: expiryChange.prevExpiry },
-          after: { expiresAt: expiryChange.nextExpiry },
-          meta: historyMeta,
-        })
-      }
-
-      // 禁用/激活流水：主写成功后追加，失败只记日志不回滚主写
-      // recordIsActiveHistory=false 用于「改过期时间顺带改 isActive」等非显式禁用/激活路径，避免污染流水
-      if (isActiveChange && options.recordIsActiveHistory !== false) {
-        await this.appendChangeHistory(keyId, {
-          action: isActiveChange.nextActive ? 'enable' : 'disable',
-          source: historySource,
-          operator: historyOperator,
-          operatorType: historyOperatorType,
-          keySnapshot: keyData,
-          before: { isActive: isActiveChange.prevActive },
-          after: { isActive: isActiveChange.nextActive },
-          meta: historyMeta,
-        })
-      }
-
       logger.success(`Updated API key: ${keyId}, hashMap updated`)
 
       return { success: true }

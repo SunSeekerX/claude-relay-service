@@ -181,6 +181,10 @@ const createInMemoryRedisFixture = () => {
     pipeline: () => {
       const ops = []
       const pipe = {
+        eval: (...args) => {
+          ops.push(() => client.eval(...args))
+          return pipe
+        },
         get: (k) => {
           ops.push(() => client.get(k))
           return pipe
@@ -259,6 +263,10 @@ const createInMemoryRedisFixture = () => {
       return pipe
     },
     multi: () => client.pipeline(),
+    duplicate: () => client,
+    connect: async () => {},
+    disconnect: () => {},
+    watch: async () => {},
   }
 
   return { client: installFinancialLuaFake(client), hashes, strings, sets, zsets }

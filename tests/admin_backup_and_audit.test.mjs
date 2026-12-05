@@ -852,7 +852,7 @@ describe('数据备份、脱敏安全与全站审计回归验证 (#6 #7 #8 #9 #1
 
     // 4. 完整备份符合 CLI 兼容结构 + 完整资金账本
     const fullArchive = await adminBackupService.buildBackupArchive({ mode: 'full', operator: 'ssx' })
-    assert.equal(fullArchive.metadata.version, '1.2')
+    assert.equal(fullArchive.metadata.version, '1.3')
     assert.equal(fullArchive.metadata.format, 'admin-web-backup')
     assert.equal(fullArchive.metadata.sanitized, false)
     assert.equal(fullArchive.metadata.decrypted, false)

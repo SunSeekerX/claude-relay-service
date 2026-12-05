@@ -939,14 +939,6 @@ const loadTestModelDefaults = async () => {
 
 const executeSchedulableForAccount = async (account) => {
   const target = schedulableAction.value === 'enable'
-  if (isAccountSchedulable(account) === target) {
-    return {
-      status: 'skipped',
-      changed: false,
-      message: target ? '当前已启用调度，无需变更' : '当前已暂停调度，无需变更'
-    }
-  }
-
   const endpointBuilder = TOGGLE_SCHEDULABLE_ENDPOINT_MAP[account.platform]
   if (!endpointBuilder) {
     return {
@@ -956,7 +948,7 @@ const executeSchedulableForAccount = async (account) => {
     }
   }
 
-  const res = await httpApis.toggleAccountStatusApi(endpointBuilder(account.id))
+  const res = await httpApis.toggleAccountStatusApi(endpointBuilder(account.id), { schedulable: target })
   if (!isOk(res)) {
     return {
       status: 'failed',
@@ -966,6 +958,9 @@ const executeSchedulableForAccount = async (account) => {
   }
   const payload = dataOf(res)
   const actual = payload?.schedulable
+  if (actual !== target) {
+    return { status: 'failed', changed: false, message: '服务器返回的调度状态与目标不一致，请刷新后重试' }
+  }
   return {
     status: 'success',
     changed: true,

@@ -1,3 +1,4 @@
+import { readUserBackup, collectUserBackupIds } from '../user/user_backup.js'
 import { redis } from '../../infra/redis.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { badRequest } from '../../common/http_result.js'
@@ -614,6 +615,7 @@ export const getBackupSummary = async () => {
 
   return {
     apiKeys: apiKeyKeys.length,
+    users: (await collectUserBackupIds(client)).length,
     accounts,
     accountsByPlatform,
     accountGroups,
@@ -662,6 +664,8 @@ const buildBackupArchiveData = async ({ mode = 'sanitized', operator = 'admin', 
     apiKeyKeys.map((key) => ({ id: key.slice(RedisKeys.apiKey.idPrefix.length), key })),
   )
   const apiKeys = isSanitized ? rawApiKeys.map((item) => sanitizeDeep(item)) : rawApiKeys
+  const rawUsers = await readUserBackup(client, rawApiKeys.map((key) => key.userId).filter(Boolean))
+  const users = isSanitized ? rawUsers.map((user) => sanitizeDeep(user)) : rawUsers
 
   // 2. 各平台账户
   const accounts = {}
@@ -823,6 +827,17 @@ const buildBackupArchiveData = async ({ mode = 'sanitized', operator = 'admin', 
   }
 
   const changeHistoryRevoked = await client.hgetall(RedisKeys.apiKey.changeHistoryRevoked)
+  const changeHistoryRevokeResults = {}
+  for (let offset = 0; offset < changeHistory.length; offset += PIPELINE_CHUNK) {
+    const batch = changeHistory.slice(offset, offset + PIPELINE_CHUNK)
+    const values = await client.mget(...batch.map((entry) => RedisKeys.apiKey.changeHistoryRevokeResult(entry.id)))
+    values.forEach((raw, index) => {
+      if (raw !== null) {
+        const result = /^(pending|done):.+$/.test(raw) ? raw : parseJsonOrRaw(raw)
+        changeHistoryRevokeResults[batch[index].id] = isSanitized ? sanitizeDeep(result) : result
+      }
+    })
+  }
 
   // 9. 系统配置项
   const systemConfigs = await readSystemConfigs(client, isSanitized)
@@ -831,9 +846,9 @@ const buildBackupArchiveData = async ({ mode = 'sanitized', operator = 'admin', 
   const timestamp = Date.now()
 
   const archive = {
-    version: '1.2',
+    version: '1.3',
     metadata: {
-      version: '1.2',
+      version: '1.3',
       exportDate: exportedAt,
       timestamp,
       sanitized: isSanitized,
@@ -847,6 +862,7 @@ const buildBackupArchiveData = async ({ mode = 'sanitized', operator = 'admin', 
     exportedBy: operator,
     counts: {
       apiKeys: apiKeys.length,
+      users: users.length,
       accounts: totalAccounts,
       accountGroups: accountGroups.length,
       proxyConfigs: proxyConfigs.length,
@@ -862,6 +878,7 @@ const buildBackupArchiveData = async ({ mode = 'sanitized', operator = 'admin', 
     },
     data: {
       apiKeys,
+      users,
       claudeAccounts: accounts.claude || [],
       geminiAccounts: accounts.gemini || [],
       accounts,
@@ -878,6 +895,7 @@ const buildBackupArchiveData = async ({ mode = 'sanitized', operator = 'admin', 
       apiKeyAccounting,
       changeHistory,
       changeHistoryRevoked,
+      changeHistoryRevokeResults,
       systemConfigs,
     },
   }
@@ -891,6 +909,7 @@ export const buildBackupArchive = async (options = {}) =>
   withRedisReadSnapshot(
     [
       RedisKeys.apiKey.idx.all,
+      RedisKeys.user.index,
       RedisKeys.quotaCard.all,
       RedisKeys.redemption.all,
       RedisKeys.accountGroup.groups,

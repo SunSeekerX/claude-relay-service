@@ -1,3 +1,4 @@
+import { readSchedulableTarget, resolveSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 
 import { bedrockAccountService } from './account_bedrock_service.js'
@@ -276,7 +277,10 @@ router.put(
       throw notFound('Account not found')
     }
 
-    const newSchedulable = !accountResult.data.schedulable
+    const newSchedulable = resolveSchedulableTarget(accountResult.data.schedulable, readSchedulableTarget(req.body))
+    if (newSchedulable === accountResult.data.schedulable) {
+      return { schedulable: newSchedulable }
+    }
     const updateResult = await bedrockAccountService.updateAccount(accountId, {
       schedulable: newSchedulable,
     })

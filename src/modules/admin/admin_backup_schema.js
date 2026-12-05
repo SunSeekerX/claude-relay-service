@@ -1,3 +1,4 @@
+import { validateUserSnapshot } from '../user/user_backup.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 
 export const accountingKeyOwner = (key) => {
@@ -102,11 +103,27 @@ export const validateWebBackup = (archive) => {
   if (archive.metadata.sanitized !== false) {
     throw new Error('脱敏快照不能用于完整恢复，请使用密码确认导出的完整备份')
   }
-  if (archive.metadata.version !== '1.2') {
-    throw new Error('旧网页快照缺少完整计费或幂等数据，不能保证无损恢复；请重新导出 1.2 格式完整备份')
+  if (archive.metadata.version !== '1.3') {
+    throw new Error('旧网页快照缺少完整用户或撤回幂等数据，不能保证无损恢复；请重新导出 1.3 格式完整备份')
   }
   const { data } = archive
   const keyIds = requireRows(data.apiKeys, 'id', 'apiKeys')
+  const { users } = data
+  const userIds = requireRows(users, 'id', 'users')
+  const userNames = new Set()
+  for (const user of users) {
+    validateUserSnapshot(user)
+    if (userNames.has(user.username)) {
+      throw new Error('备份预检失败：存在重复用户名')
+    }
+    userNames.add(user.username)
+  }
+  for (const key of data.apiKeys) {
+    if (key.userId && !userIds.has(key.userId)) {
+      throw new Error(`备份预检失败：Key ${key.id} 缺少所属用户 ${key.userId}，请重新导出包含用户档案的完整备份`)
+    }
+  }
+
   const ledgerIds = requireRows(data.paymentBalanceLedger, 'keyId', 'paymentBalanceLedger')
   requireRows(data.apiKeyAccounting, 'key', 'apiKeyAccounting')
   for (const item of data.apiKeyAccounting) {
@@ -180,6 +197,24 @@ export const validateWebBackup = (archive) => {
     }
   }
   validateHash(data.changeHistoryRevoked, 'changeHistoryRevoked')
+  const revokeResults = data.changeHistoryRevokeResults
+  requireObject(revokeResults, 'changeHistoryRevokeResults')
+  const historyById = new Map(data.changeHistory.map((entry) => [entry.id, entry]))
+  for (const [id, result] of Object.entries(revokeResults)) {
+    if (historyById.has(id) && typeof result === 'string' && /^(pending|done):.+$/.test(result)) {
+      continue
+    }
+    if (
+      !object(result) ||
+      result.status !== 'OK' ||
+      result.entryId !== id ||
+      result.keyId !== historyById.get(id)?.keyId ||
+      data.changeHistoryRevoked[id] !== result.revokeEntryId
+    ) {
+      throw new Error(`备份预检失败：撤回回执与额度历史不一致 ${id}`)
+    }
+  }
+
   requireObject(data.systemConfigs, 'systemConfigs')
   for (const spec of SYSTEM_CONFIG_SPECS) {
     if (!Object.hasOwn(data.systemConfigs, spec.name)) {

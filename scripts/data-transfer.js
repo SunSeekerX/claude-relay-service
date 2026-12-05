@@ -821,6 +821,9 @@ async function importData(params) {
     if (Array.isArray(importDataObj.data.accountGroups) && importDataObj.data.accountGroups.length > 0) {
       console.log(`账户分组: ${importDataObj.data.accountGroups.length}`)
     }
+    if (Array.isArray(importDataObj.data.users)) {
+      console.log(`用户档案: ${importDataObj.data.users.length}（恢复后须重新登录）`)
+    }
     if (Array.isArray(importDataObj.data.paymentBalanceLedger) && importDataObj.data.paymentBalanceLedger.length > 0) {
       console.log(`预付费资金账本: ${importDataObj.data.paymentBalanceLedger.length}`)
     }

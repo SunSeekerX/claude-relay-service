@@ -1,3 +1,4 @@
+import { resolveSchedulableTarget } from './account_schedulable.js'
 import axios from 'axios'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
@@ -882,12 +883,17 @@ class GrokAccountService {
     return clearExpiredRateLimitHash(RedisKeys.accounts.grok(accountId))
   }
 
-  async toggleSchedulable(accountId) {
+  async toggleSchedulable(accountId, requested) {
     const account = await this.getAccount(accountId, { decryptSecrets: false })
     if (!account) {
       throw new Error('Account not found')
     }
-    const next = account.schedulable === true || account.schedulable === 'true' ? 'false' : 'true'
+    const currentSchedulable = account.schedulable === true || account.schedulable === 'true'
+    const target = resolveSchedulableTarget(currentSchedulable, requested)
+    if (target === currentSchedulable) {
+      return { success: true, id: accountId, schedulable: target, changed: false }
+    }
+    const next = String(target)
     await this.updateAccount(accountId, { schedulable: next })
     return { schedulable: next === 'true' }
   }

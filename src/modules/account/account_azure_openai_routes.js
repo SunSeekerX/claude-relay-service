@@ -1,3 +1,4 @@
+import { readSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 import { buildAzureOpenAIRequest } from '../relay/relay_azure_openai_request.js'
 import axios from 'axios'
@@ -284,10 +285,10 @@ router.put(
   asyncRoute('切换 Azure OpenAI 账户调度状态失败', async (req) => {
     const { accountId } = req.params
 
-    const result = await azureOpenaiAccountService.toggleSchedulable(accountId)
+    const result = await azureOpenaiAccountService.toggleSchedulable(accountId, readSchedulableTarget(req.body))
 
     // 如果账号被禁用,发送webhook通知
-    if (!result.schedulable) {
+    if (result.changed !== false && !result.schedulable) {
       // 获取账号信息
       const account = await azureOpenaiAccountService.getAccount(accountId)
       if (account) {

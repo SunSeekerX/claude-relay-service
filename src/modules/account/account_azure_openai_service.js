@@ -1,3 +1,4 @@
+import { resolveSchedulableTarget } from './account_schedulable.js'
 import { normalizeAccountApiKeyUpdate } from './account_api_key_update.js'
 import { redis as redisClient } from '../../infra/redis.js'
 import crypto from 'node:crypto'
@@ -386,9 +387,13 @@ export const _isAccountAvailable = async (accountId, accountType, requestedModel
     return false
   }
   const account = await getAccount(accountId)
-  if (!account || String(account.isActive) !== 'true' || String(account.schedulable) !== 'true' ||
-    isSubscriptionExpired(account) || (account.authType === 'entra' && account.tokenExpiresAt &&
-      Date.parse(account.tokenExpiresAt) <= Date.now())) {
+  if (
+    !account ||
+    String(account.isActive) !== 'true' ||
+    String(account.schedulable) !== 'true' ||
+    isSubscriptionExpired(account) ||
+    (account.authType === 'entra' && account.tokenExpiresAt && Date.parse(account.tokenExpiresAt) <= Date.now())
+  ) {
     return false
   }
   const model = requestedModel?.replace(/^azure\//, '')
@@ -400,7 +405,7 @@ export const _isAccountAvailable = async (accountId, accountType, requestedModel
 }
 
 export const selectAvailableAccount = async (sessionId = null, boundAccountId = null, requestedModel = null) => {
-  if (boundAccountId && await _isAccountAvailable(boundAccountId, 'azure-openai', requestedModel)) {
+  if (boundAccountId && (await _isAccountAvailable(boundAccountId, 'azure-openai', requestedModel))) {
     return getAccount(boundAccountId)
   }
   if (sessionId) {
@@ -501,13 +506,18 @@ export const performHealthChecks = async () => {
 }
 
 // 切换账户的可调度状态
-export const toggleSchedulable = async (accountId) => {
+export const toggleSchedulable = async (accountId, requested) => {
   const account = await getAccount(accountId)
   if (!account) {
     throw new Error('Account not found')
   }
 
-  const newSchedulable = account.schedulable === 'true' ? 'false' : 'true'
+  const currentSchedulable = account.schedulable === 'true'
+  const target = resolveSchedulableTarget(currentSchedulable, requested)
+  if (target === currentSchedulable) {
+    return { success: true, id: accountId, schedulable: target, changed: false }
+  }
+  const newSchedulable = String(target)
   await updateAccount(accountId, { schedulable: newSchedulable })
 
   return {

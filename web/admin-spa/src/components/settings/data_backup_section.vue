@@ -201,7 +201,7 @@
         >
           <i class="i-lucide-terminal mt-0.5 shrink-0 text-base" />
           <p class="leading-relaxed">
-            执行恢复前请先停止中转服务，并确认冲突策略（<code class="font-mono">--skip-conflicts</code> 或 <code class="font-mono">--force</code>），并核对目标环境的 <code class="font-mono">ENCRYPTION_KEY</code> 与导出环境一致（跨密钥迁移请使用增强导出工具）。恢复会先预检，写入错误时立即停止并报告已完成项；修复后可在停机状态使用同一完整备份和 --force 重跑。
+            执行恢复前请先停止中转服务，并确认冲突策略（<code class="font-mono">--skip-conflicts</code> 或 <code class="font-mono">--force</code>），并核对目标环境的 <code class="font-mono">ENCRYPTION_KEY</code> 与导出环境一致（跨密钥迁移请使用增强导出工具）。用户资料、角色及启停状态一并恢复，被恢复用户须重新登录；用户名冲突或缺少 Key 所属用户资料时拒绝恢复。恢复会先预检，写入错误时立即停止并报告已完成项；修复后可在停机状态使用同一完整备份和 --force 重跑。
           </p>
         </div>
 
@@ -248,6 +248,7 @@ const showPassword = ref(false)
 
 const summary = reactive({
   apiKeys: 0,
+  users: 0,
   accounts: 0,
   accountGroups: 0,
   proxyConfigs: 0,
@@ -264,6 +265,7 @@ const summary = reactive({
 })
 
 const summaryMetrics = computed(() => [
+  { key: 'users', label: '用户档案', value: summary.users, icon: 'i-lucide-user-round', tone: 'text-slate-500' },
   { key: 'apiKeys', label: 'API Keys', value: summary.apiKeys, icon: 'i-lucide-key-round', tone: 'text-blue-500' },
   { key: 'accounts', label: '上游账户', value: summary.accounts, icon: 'i-lucide-users', tone: 'text-indigo-500' },
   { key: 'accountGroups', label: '账户分组', value: summary.accountGroups, icon: 'i-lucide-folder-tree', tone: 'text-violet-500' },
@@ -305,6 +307,7 @@ const loadSummary = async () => {
     }
     const data = response.data || {}
     summary.apiKeys = Number(data.apiKeys) || 0
+    summary.users = Number(data.users) || 0
     summary.accounts = Number(data.accounts) || 0
     summary.accountGroups = Number(data.accountGroups) || 0
     summary.proxyConfigs = Number(data.proxyConfigs) || 0

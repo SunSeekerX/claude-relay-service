@@ -1,3 +1,4 @@
+import { readSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 import { markAccountModelIdentityUpdate } from './account_model_identity.js'
 import crypto from 'node:crypto'
@@ -691,10 +692,10 @@ router.put(
   asyncRoute('切换 OpenAI 账户调度状态失败', async (req) => {
     const { accountId } = req.params
 
-    const result = await openaiAccountService.toggleSchedulable(accountId)
+    const result = await openaiAccountService.toggleSchedulable(accountId, readSchedulableTarget(req.body))
 
     // 如果账号被禁用，发送webhook通知
-    if (!result.schedulable) {
+    if (result.changed !== false && !result.schedulable) {
       // 获取账号信息
       const account = await redis.getOpenAiAccount(accountId)
       if (account) {

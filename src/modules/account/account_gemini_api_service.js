@@ -1,3 +1,4 @@
+import { resolveSchedulableTarget } from './account_schedulable.js'
 import { normalizeAccountApiKeyUpdate } from './account_api_key_update.js'
 import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
@@ -395,13 +396,18 @@ class GeminiApiAccountService {
   }
 
   // 切换调度状态
-  async toggleSchedulable(accountId) {
+  async toggleSchedulable(accountId, requested) {
     const account = await this.getAccount(accountId)
     if (!account) {
       throw new Error('Account not found')
     }
 
-    const newSchedulableStatus = account.schedulable === 'true' ? 'false' : 'true'
+    const currentSchedulable = account.schedulable === 'true'
+    const target = resolveSchedulableTarget(currentSchedulable, requested)
+    if (target === currentSchedulable) {
+      return { success: true, id: accountId, schedulable: target, changed: false }
+    }
+    const newSchedulableStatus = String(target)
     await this.updateAccount(accountId, {
       schedulable: newSchedulableStatus,
     })

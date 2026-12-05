@@ -1,3 +1,4 @@
+import { readSchedulableTarget, resolveSchedulableTarget } from './account_schedulable.js'
 import express from 'express'
 import crypto from 'node:crypto'
 import axios from 'axios'
@@ -444,7 +445,10 @@ router.put(
     }
 
     const currentSchedulable = account.schedulable === true || account.schedulable === 'true'
-    const newSchedulable = !currentSchedulable
+    const newSchedulable = resolveSchedulableTarget(currentSchedulable, readSchedulableTarget(req.body))
+    if (newSchedulable === currentSchedulable) {
+      return { schedulable: newSchedulable }
+    }
 
     await droidAccountService.updateAccount(id, { schedulable: newSchedulable ? 'true' : 'false' })
 

@@ -1,3 +1,4 @@
+import { resolveSchedulableTarget } from './account_schedulable.js'
 import { normalizeAccountModelRange } from './account_model_policy.js'
 import { redis as redisClient } from '../../infra/redis.js'
 import axios from 'axios'
@@ -1116,14 +1117,19 @@ export const resetAccountStatus = async (accountId) => {
 }
 
 // 切换账户调度状态
-export const toggleSchedulable = async (accountId) => {
+export const toggleSchedulable = async (accountId, requested) => {
   const account = await getAccount(accountId)
   if (!account) {
     throw new Error('Account not found')
   }
 
   // 切换调度状态
-  const newSchedulable = account.schedulable === 'false' ? 'true' : 'false'
+  const currentSchedulable = account.schedulable !== 'false'
+  const target = resolveSchedulableTarget(currentSchedulable, requested)
+  if (target === currentSchedulable) {
+    return { success: true, id: accountId, schedulable: target, changed: false }
+  }
+  const newSchedulable = String(target)
 
   await updateAccount(accountId, {
     schedulable: newSchedulable,

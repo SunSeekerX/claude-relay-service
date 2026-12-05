@@ -44,6 +44,23 @@ export const installFinancialLuaFake = (client) => {
   const execute = async (script, count, values) => {
     const keys = values.slice(0, count)
     const args = values.slice(count)
+    if (script === RedisLua.apiKey.updateWithHistory) {
+      for (const [name, keyIndex, ...commandArgs] of JSON.parse(args[0])) {
+        if (name === 'hset') {
+          const fields = {}
+          for (let i = 0; i < commandArgs.length; i += 2) {
+            fields[commandArgs[i]] = commandArgs[i + 1]
+          }
+          await client.hset(keys[keyIndex - 1], fields)
+        } else {
+          await client[name](keys[keyIndex - 1], ...commandArgs)
+        }
+      }
+      for (const record of JSON.parse(args[1])) {
+        await append(record, keys.slice(1, 4), args.slice(2))
+      }
+      return 1
+    }
     if (script === RedisLua.apiKey.appendChangeHistory) {
       await append(JSON.parse(args[0]), keys, args.slice(1))
       return 1
@@ -187,6 +204,7 @@ export const installFinancialLuaFake = (client) => {
     return JSON.stringify(receipt)
   }
   const handled = new Set([
+    RedisLua.apiKey.updateWithHistory,
     RedisLua.apiKey.appendChangeHistory,
     RedisLua.apiKey.addTotalCostLimit,
     RedisLua.apiKey.deductTotalCostLimit,

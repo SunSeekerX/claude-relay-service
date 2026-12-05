@@ -522,6 +522,8 @@ export const RedisKeys = {
 
   // === 用户(用户管理) ===
   user: {
+    allPattern: 'user:*',
+    sessionPattern: 'user_session:*',
     byId: (id) => `user:${id}`,
     index: 'user:index',
     session: (token) => `user_session:${token}`,

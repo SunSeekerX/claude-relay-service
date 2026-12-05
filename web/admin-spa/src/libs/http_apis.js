@@ -399,7 +399,7 @@ export const updateCcrAccountApi = (id, data) =>
   request({ url: `/admin/ccr-accounts/${id}`, method: 'PUT', data })
 
 // 账户通用操作
-export const toggleAccountStatusApi = (endpoint) => request({ url: endpoint, method: 'PUT' })
+export const toggleAccountStatusApi = (endpoint, data) => request({ url: endpoint, method: 'PUT', data })
 export const deleteAccountByEndpointApi = (endpoint) => request({ url: endpoint, method: 'DELETE' })
 export const testAccountByEndpointApi = (endpoint) => request({ url: endpoint, method: 'POST' })
 export const updateAccountByEndpointApi = (endpoint, data) =>
