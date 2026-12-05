@@ -99,8 +99,14 @@ export const RedisKeys = {
     tagsPrefix: 'apikey:tags:',
     indexPrefix: 'apikey:index:',
     idPrefix: 'apikey:', // apikey:<uuid> 主数据前缀,scan 剥 id 用
-    // List: 快捷调整/禁用激活 变更流水（有界 + TTL）
+    // List: 单 Key 变更流水（有界 + TTL）
     changeHistory: (id) => `apikey:change_history:${id}`,
+    changeHistoryPattern: 'apikey:change_history:*',
+    // 全局变更流水索引（ZSet: score=timeMs, member=id）与内容表（Hash: id -> JSON），有界 + TTL
+    changeHistoryIndex: 'apikey:change_history_all:index',
+    changeHistoryItems: 'apikey:change_history_all:items',
+    changeHistoryRevoked: 'apikey:change_history_all:revoked',
+    changeHistoryRevokeResult: (id) => `apikey:change_history_all:revoked:lock:${id}`,
   },
   apiKeyHistory: {
     hashPrefix: 'apikey_history:hash:',
@@ -155,6 +161,7 @@ export const RedisKeys = {
     costReservation: (keyId, reservationId) => `usage:cost:reservation:${keyId}:${reservationId}`,
     costReservationIndex: (keyId) => `usage:cost:reservation:index:${keyId}`,
     costPattern: 'usage:cost:*', // scan
+    opusPattern: 'usage:opus:*',
     // Opus 周费用
     opusWeekly: (keyId, period) => `usage:opus:weekly:${keyId}:${period}`,
     opusTotal: (keyId) => `usage:opus:total:${keyId}`,
@@ -418,6 +425,22 @@ export const RedisKeys = {
     tempUnavailablePattern: 'temp_unavailable:*',
     errorHistory: (accountType, accountId) => `error_history:${accountType}:${accountId}`,
     errorHistoryPrefix: 'error_history',
+    errorHistoryPattern: 'error_history:*',
+    errorHistoryAllIndex: 'error_history_all:index',
+    errorHistoryAllItems: 'error_history_all:items',
+  },
+
+  // === 全站管理操作审计 ===
+  adminAudit: {
+    index: 'admin_audit:index',
+    items: 'admin_audit:items',
+  },
+
+  // === Webhook 告警去重与冷却 ===
+  webhook: {
+    alertCooldown: (key) => `webhook:alert_cooldown:${key}`,
+    quotaWarningSent: (keyId, period, threshold) => `webhook:quota_warn:${keyId}:${period}:${threshold}`,
+    expiryWarningSent: (keyId, bucket) => `webhook:expiry_warn:${keyId}:${bucket}`,
   },
 
   // === 支付 ===
@@ -436,6 +459,7 @@ export const RedisKeys = {
     balanceCredit: (keyId) => `payment:balance:credit:${keyId}`, // 充值累计入账额度
     balanceRefunded: (keyId) => `payment:balance:refunded:${keyId}`, // 退款回收累计额度
     balanceBaseline: (keyId) => `payment:balance:baseline:${keyId}`, // 转 prepaid 时的 usage:cost:total 基线
+    balanceOperations: (keyId) => `payment:balance:operations:${keyId}`, // 幂等交易结果及历史快照，与资金账本同寿命
     order: (id) => `payment:order:${id}`,
     orderApikey: (apiKeyId) => `payment:order:apikey:${apiKeyId}`,
     orderOuttrade: (outTradeNo) => `payment:order:outtrade:${outTradeNo}`,
@@ -524,6 +548,7 @@ export const RedisKeys = {
 
   // === 派生后缀 helper ===
   emptyMarker: (indexKey) => `${indexKey}:empty`,
+  indexRebuildTemp: (indexKey, token) => `__idx_rebuild:${indexKey}:${token}`,
 }
 
 // ===
@@ -590,12 +615,20 @@ export const TTL = {
   paymentAudit: DAY * 180,
   // API Key 变更流水（快捷调整/禁用激活），有界 List + TTL
   apiKeyChangeHistory: DAY * 180,
+  // DEC_20261205_163303 全站操作审计保留 180 天、最多 10000 条
+  adminAudit: DAY * 180,
+  // Webhook 告警冷却与配额/到期去重窗口
+  webhookCooldown: 600,
+  webhookQuotaWarnDaily: DAY * 2,
+  webhookQuotaWarnTotal: DAY * 30,
+  webhookExpiryWarn: DAY * 7,
   dailyRecharge: DAY * 2, // 当日累计充值金额(dailyLimit 用),原硬编码 86400*2
   providerDailyReservation: DAY * 3, // 渠道实例当日预留(兼容对账窗口)
   redeemCardWindow: 3600, // 兑换码防爆破窗口 1 小时
   adminLoginWindow: 900,
   // —— 杂项 ——
   emptyMarker: 3600, // 索引空标记 1 小时
+  indexRebuildTemp: 60, // 索引重建临时键保底过期 1 分钟
   upstreamRateLimit: 300, // 429: 5 分钟(不可配,硬编码)
   requestDetailQuerySnapshot: 30,
   systemUpdateReleasesCache: 600, // GitHub Releases 列表缓存 10 分钟
@@ -680,6 +713,9 @@ export const LIMITS = {
   waitTimesGlobal: 2000,
   billingEventsStream: 100000,
   apiKeyChangeHistory: 200,
+  apiKeyChangeHistoryAll: 5000,
+  adminAudit: 10000,
+  errorHistoryAll: 5000,
   // 导入模型目录条目上限(单 Hash 不得无界增长)。上游全量定价约 226 个模型,1000 留足余量
   importedModels: 1000,
 }

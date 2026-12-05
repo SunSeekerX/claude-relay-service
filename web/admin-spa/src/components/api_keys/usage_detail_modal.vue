@@ -417,7 +417,12 @@ watch(
   () => props.show,
   (visible) => {
     if (visible) {
-      if (!releaseEsc) releaseEsc = registerModalEscape(close)
+      if (!releaseEsc) {
+        releaseEsc = registerModalEscape(() => {
+          close()
+          return true
+        })
+      }
     } else if (releaseEsc) {
       releaseEsc()
       releaseEsc = null

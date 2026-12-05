@@ -14,6 +14,7 @@ import { calculateWaitTimeStats } from '../common/stats_helper.js'
 import { isClaudeFamilyModel } from '../modules/relay/relay_model_helper.js'
 import { assertModelAccess, getRequestModels, modelAccessErrorBody } from '../modules/relay/relay_model_access.js'
 import { RedisKeys, TTL } from './redis_key.js'
+import { RedisLua } from './redis_lua.js'
 import { balanceLedger } from '../modules/payment/payment_balance_ledger.js'
 import * as groupPolicy from '../modules/account/account_group_policy.js'
 import crypto from 'node:crypto'
@@ -69,6 +70,46 @@ export const isManagementJsonPath = (req) => {
 
 // 工具函数
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// 缓存动态路由分发模块 Promise，避免每次路由请求重复 await import
+let _routingDispatchPromise = null
+const getRoutingDispatch = () => {
+  if (!_routingDispatchPromise) {
+    _routingDispatchPromise = import('../modules/relay/relay_routing_dispatch.js')
+  }
+  return _routingDispatchPromise
+}
+
+// 预编译 SSE 错误摘要探测字节串，避免正常流式块全量 UTF-8 解码
+const SSE_ERR_NEEDLE_ERROR = Buffer.from('"error"')
+const SSE_ERR_NEEDLE_EVENT = Buffer.from('event: error')
+const SSE_ERR_NEEDLE_OVERLOADED = Buffer.from('server_is_overloaded')
+const SSE_ERR_NEEDLE_BLOCKED = Buffer.from('session_blocked')
+const SSE_ERR_NEEDLE_PERM = Buffer.from('permission_error')
+const SSE_ERR_NEEDLE_MESSAGE = Buffer.from('"message"')
+
+const bufferHasErrorNeedle = (buf, checkMessage) =>
+  buf.indexOf(SSE_ERR_NEEDLE_ERROR) !== -1 ||
+  buf.indexOf(SSE_ERR_NEEDLE_EVENT) !== -1 ||
+  buf.indexOf(SSE_ERR_NEEDLE_OVERLOADED) !== -1 ||
+  buf.indexOf(SSE_ERR_NEEDLE_BLOCKED) !== -1 ||
+  buf.indexOf(SSE_ERR_NEEDLE_PERM) !== -1 ||
+  (checkMessage && buf.indexOf(SSE_ERR_NEEDLE_MESSAGE) !== -1)
+
+const rateLimitCmdClients = new WeakSet()
+const ensureRateLimitLuaCommand = (client) => {
+  if (!client || typeof client.defineCommand !== 'function') {
+    return false
+  }
+  if (!rateLimitCmdClients.has(client)) {
+    client.defineCommand('crsRateLimitCheckAndIncr', {
+      numberOfKeys: 4,
+      lua: RedisLua.rateLimit.checkAndIncr,
+    })
+    rateLimitCmdClients.add(client)
+  }
+  return true
+}
 
 /**
  * 检查排队是否过载，决定是否应该快速失败
@@ -548,6 +589,7 @@ export const authenticateApiKey = async (req, res, next) => {
     }
 
     // 检查客户端限制（使用新的验证器）
+    let alreadyValidatedClaudeCode = false
     if (
       !skipKeyRestrictions &&
       validation.keyData.enableClientRestriction &&
@@ -567,6 +609,10 @@ export const authenticateApiKey = async (req, res, next) => {
           allowedClients: validation.keyData.allowedClients,
           userAgent: validationResult.userAgent,
         })
+      }
+
+      if (validationResult.matchedClient === 'claude_code') {
+        alreadyValidatedClaudeCode = true
       }
 
       // 验证通过
@@ -597,7 +643,7 @@ export const authenticateApiKey = async (req, res, next) => {
 
           // OR 逻辑：全局开启 或 API Key 级别限制为仅 claude_code
           if (globalClaudeCodeOnly || keyClaudeCodeOnly) {
-            const isClaudeCode = ClaudeCodeValidator.validate(req)
+            const isClaudeCode = alreadyValidatedClaudeCode || ClaudeCodeValidator.validate(req)
 
             if (!isClaudeCode) {
               const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
@@ -1096,38 +1142,89 @@ export const authenticateApiKey = async (req, res, next) => {
 
       const now = Date.now()
       const windowDuration = TTL.rateLimitWindowMs(rateLimitWindow) //转换为毫秒
+      const tokenLimit = parseInt(validation.keyData.tokenLimit)
+      const effectiveTokenLimit = Number.isFinite(tokenLimit) && tokenLimit > 0 ? tokenLimit : 0
 
-      // 获取窗口开始时间
-      let windowStart = await redis.getClient().get(windowStartKey)
+      const rlClient = redis.getClient()
+      let windowStart
+      let currentRequests
+      let currentTokens
+      let currentCost
+      let limitStatus = 0 // 0=ok, 1=requests, 2=tokens, 3=cost
+      let incrementedByLua = false
 
-      if (!windowStart) {
-        // 第一次请求，设置窗口开始时间
-        await redis.getClient().set(windowStartKey, now, 'PX', windowDuration)
-        await redis.getClient().set(requestCountKey, 0, 'PX', windowDuration)
-        await redis.getClient().set(tokenCountKey, 0, 'PX', windowDuration)
-        await redis.getClient().set(costCountKey, 0, 'PX', windowDuration) //新增：重置费用
-        windowStart = now
+      if (ensureRateLimitLuaCommand(rlClient)) {
+        const luaRes = await rlClient.crsRateLimitCheckAndIncr(
+          windowStartKey,
+          requestCountKey,
+          tokenCountKey,
+          costCountKey,
+          String(now),
+          String(windowDuration),
+          String(rateLimitRequests),
+          String(effectiveTokenLimit),
+          String(rateLimitCost),
+        )
+        limitStatus = Number(luaRes[0])
+        windowStart = parseInt(luaRes[1], 10)
+        currentRequests = parseInt(luaRes[2], 10)
+        currentTokens = parseInt(luaRes[3], 10)
+        currentCost = parseFloat(luaRes[4])
+        incrementedByLua = limitStatus === 0
+      } else if (typeof rlClient.eval === 'function') {
+        const luaRes = await rlClient.eval(
+          RedisLua.rateLimit.checkAndIncr,
+          4,
+          windowStartKey,
+          requestCountKey,
+          tokenCountKey,
+          costCountKey,
+          String(now),
+          String(windowDuration),
+          String(rateLimitRequests),
+          String(effectiveTokenLimit),
+          String(rateLimitCost),
+        )
+        limitStatus = Number(luaRes[0])
+        windowStart = parseInt(luaRes[1], 10)
+        currentRequests = parseInt(luaRes[2], 10)
+        currentTokens = parseInt(luaRes[3], 10)
+        currentCost = parseFloat(luaRes[4])
+        incrementedByLua = limitStatus === 0
       } else {
-        windowStart = parseInt(windowStart)
-
-        // 检查窗口是否已过期
-        if (now - windowStart >= windowDuration) {
-          // 窗口已过期，重置
-          await redis.getClient().set(windowStartKey, now, 'PX', windowDuration)
-          await redis.getClient().set(requestCountKey, 0, 'PX', windowDuration)
-          await redis.getClient().set(tokenCountKey, 0, 'PX', windowDuration)
-          await redis.getClient().set(costCountKey, 0, 'PX', windowDuration) //新增：重置费用
+        // 兼容仅实现 get/set/incr 的测试桩
+        windowStart = await rlClient.get(windowStartKey)
+        if (!windowStart) {
+          await rlClient.set(windowStartKey, now, 'PX', windowDuration)
+          await rlClient.set(requestCountKey, 0, 'PX', windowDuration)
+          await rlClient.set(tokenCountKey, 0, 'PX', windowDuration)
+          await rlClient.set(costCountKey, 0, 'PX', windowDuration)
           windowStart = now
+        } else {
+          windowStart = parseInt(windowStart)
+          if (now - windowStart >= windowDuration) {
+            await rlClient.set(windowStartKey, now, 'PX', windowDuration)
+            await rlClient.set(requestCountKey, 0, 'PX', windowDuration)
+            await rlClient.set(tokenCountKey, 0, 'PX', windowDuration)
+            await rlClient.set(costCountKey, 0, 'PX', windowDuration)
+            windowStart = now
+          }
+        }
+        currentRequests = parseInt((await rlClient.get(requestCountKey)) || '0')
+        currentTokens = parseInt((await rlClient.get(tokenCountKey)) || '0')
+        currentCost = parseFloat((await rlClient.get(costCountKey)) || '0')
+        if (rateLimitRequests > 0 && currentRequests >= rateLimitRequests) {
+          limitStatus = 1
+        } else if (effectiveTokenLimit > 0) {
+          if (currentTokens >= effectiveTokenLimit) {
+            limitStatus = 2
+          }
+        } else if (rateLimitCost > 0 && currentCost >= rateLimitCost) {
+          limitStatus = 3
         }
       }
 
-      // 获取当前计数
-      const currentRequests = parseInt((await redis.getClient().get(requestCountKey)) || '0')
-      const currentTokens = parseInt((await redis.getClient().get(tokenCountKey)) || '0')
-      const currentCost = parseFloat((await redis.getClient().get(costCountKey)) || '0') //新增：当前费用
-
-      // 检查请求次数限制
-      if (rateLimitRequests > 0 && currentRequests >= rateLimitRequests) {
+      if (limitStatus === 1) {
         const resetTime = new Date(windowStart + windowDuration)
         const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
@@ -1145,52 +1242,48 @@ export const authenticateApiKey = async (req, res, next) => {
         })
       }
 
-      // 兼容性检查：优先使用Token限制（历史数据），否则使用费用限制
-      const tokenLimit = parseInt(validation.keyData.tokenLimit)
-      if (tokenLimit > 0) {
-        // 使用Token限制（向后兼容）
-        if (currentTokens >= tokenLimit) {
-          const resetTime = new Date(windowStart + windowDuration)
-          const remainingMinutes = Math.ceil((resetTime - now) / 60000)
+      if (limitStatus === 2) {
+        const resetTime = new Date(windowStart + windowDuration)
+        const remainingMinutes = Math.ceil((resetTime - now) / 60000)
 
-          logger.security(
-            `Rate limit exceeded (tokens) for key: ${validation.keyData.id} (${validation.keyData.name}), tokens: ${currentTokens}/${tokenLimit}`,
-          )
+        logger.security(
+          `Rate limit exceeded (tokens) for key: ${validation.keyData.id} (${validation.keyData.name}), tokens: ${currentTokens}/${tokenLimit}`,
+        )
 
-          return res.status(429).json({
-            error: 'Rate limit exceeded',
-            message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在 ${remainingMinutes} 分钟后重置`,
-            currentTokens,
-            tokenLimit,
-            resetAt: resetTime.toISOString(),
-            remainingMinutes,
-          })
-        }
-      } else if (rateLimitCost > 0) {
-        // 使用费用限制（新功能）
-        if (currentCost >= rateLimitCost) {
-          const resetTime = new Date(windowStart + windowDuration)
-          const remainingMinutes = Math.ceil((resetTime - now) / 60000)
-
-          logger.security(
-            `Rate limit exceeded (cost) for key: ${validation.keyData.id} (${
-              validation.keyData.name
-            }), cost: $${currentCost.toFixed(2)}/$${rateLimitCost}`,
-          )
-
-          return res.status(429).json({
-            error: 'Rate limit exceeded',
-            message: `已达到费用限制 ($${rateLimitCost})，将在 ${remainingMinutes} 分钟后重置`,
-            currentCost,
-            costLimit: rateLimitCost,
-            resetAt: resetTime.toISOString(),
-            remainingMinutes,
-          })
-        }
+        return res.status(429).json({
+          error: 'Rate limit exceeded',
+          message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在 ${remainingMinutes} 分钟后重置`,
+          currentTokens,
+          tokenLimit,
+          resetAt: resetTime.toISOString(),
+          remainingMinutes,
+        })
       }
 
-      // 增加请求计数
-      await redis.getClient().incr(requestCountKey)
+      if (limitStatus === 3) {
+        const resetTime = new Date(windowStart + windowDuration)
+        const remainingMinutes = Math.ceil((resetTime - now) / 60000)
+
+        logger.security(
+          `Rate limit exceeded (cost) for key: ${validation.keyData.id} (${
+            validation.keyData.name
+          }), cost: $${currentCost.toFixed(2)}/$${rateLimitCost}`,
+        )
+
+        return res.status(429).json({
+          error: 'Rate limit exceeded',
+          message: `已达到费用限制 ($${rateLimitCost})，将在 ${remainingMinutes} 分钟后重置`,
+          currentCost,
+          costLimit: rateLimitCost,
+          resetAt: resetTime.toISOString(),
+          remainingMinutes,
+        })
+      }
+
+      // 增加请求计数（Lua 路径已原子 INCR）
+      if (!incrementedByLua) {
+        await rlClient.incr(requestCountKey)
+      }
 
       // 存储限流信息到请求对象
       req.rateLimitInfo = {
@@ -1412,7 +1505,7 @@ export const authenticateApiKey = async (req, res, next) => {
       return sendModelDiscovery(req, res, [...models.values()], req.path.includes('v1beta'))
     }
     if (relayRoute) {
-      const { dispatchRoutedRequest } = await import('../modules/relay/relay_routing_dispatch.js')
+      const { dispatchRoutedRequest } = await getRoutingDispatch()
       return await runWithRelayRoute(req.apiKey, () => dispatchRoutedRequest(req, res, routeFormat))
     }
     return next()
@@ -1826,27 +1919,44 @@ export const requestLogger = (req, res, next) => {
       return true
     }
     res.write = (chunk, encoding, callback) => {
-      const text = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : ''
-      const contentText =
-        !text && chunk && typeof chunk === 'object' && typeof chunk.length === 'number'
-          ? Buffer.from(chunk).toString('utf8')
-          : text
-      if (req.firstTokenAt === null && looksLikeContentText(contentText)) {
-        req.firstTokenAt = Date.now()
-        req.firstTokenMs = Math.max(0, req.firstTokenAt - start)
+      const isString = typeof chunk === 'string'
+      const isBuf = !isString && Buffer.isBuffer(chunk)
+      const checkMessageNeedle = res.statusCode >= 400 || Boolean(res._responseBody)
+      let text = isString ? chunk : ''
+
+      if (req.firstTokenAt === null) {
+        if (isBuf) {
+          text = chunk.toString('utf8')
+        }
+        const contentText =
+          !text && chunk && typeof chunk === 'object' && typeof chunk.length === 'number'
+            ? Buffer.from(chunk).toString('utf8')
+            : text
+        if (looksLikeContentText(contentText)) {
+          req.firstTokenAt = Date.now()
+          req.firstTokenMs = Math.max(0, req.firstTokenAt - start)
+        }
       }
+
       // 流式失败摘要：截获含 error 的 SSE；优先保留带 message/details 的更完整片段
       // DEC_20260905_100000 避免只截到 event: error 头
       try {
-        if (
-          text &&
-          (text.includes('"error"') ||
+        let maybeError = false
+        if (isBuf) {
+          maybeError = bufferHasErrorNeedle(chunk, checkMessageNeedle)
+          if (maybeError && !text) {
+            text = chunk.toString('utf8')
+          }
+        } else if (text) {
+          maybeError =
+            text.includes('"error"') ||
             text.includes('event: error') ||
             text.includes('server_is_overloaded') ||
             text.includes('session_blocked') ||
             text.includes('permission_error') ||
-            text.includes('"message"'))
-        ) {
+            (checkMessageNeedle && text.includes('"message"'))
+        }
+        if (maybeError && text) {
           const prev = res._responseBody
           const prevText = typeof prev === 'string' ? prev : prev ? JSON.stringify(prev) : ''
           const richer = text.includes('"message"') || text.includes('details') || text.includes('data: ')
@@ -1872,7 +1982,7 @@ export const requestLogger = (req, res, next) => {
   const referer = req.get('Referer') || 'none'
 
   const isDebugRoute = req.originalUrl.includes('event_logging')
-  if (req.originalUrl !== '/health') {
+  if (req.originalUrl !== '/health' && logger.isDebugEnabled?.()) {
     logger.debug(`> [${requestId}] ${req.method} ${httpAccessLog.sanitizeUrlForLog(req.originalUrl)}`, {
       ip: clientIP,
       // 入口 debug 也摘要，避免 body 刷屏
@@ -1923,6 +2033,7 @@ export const requestLogger = (req, res, next) => {
       requestBody: req.method !== 'GET' && req.body && Object.keys(req.body).length > 0 ? req.body : undefined,
       responseBody: res._responseBody,
       query,
+      includeConsoleDetails: (logger.consoleLogFormat ?? 'compact') !== 'compact' || status >= 400,
     })
     const usage = req._crsUsageSummary
     const result = req._crsRelayResult

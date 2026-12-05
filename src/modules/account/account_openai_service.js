@@ -15,14 +15,14 @@ import crypto from 'node:crypto'
 export const encryptor = createEncryptor('openai-account-salt')
 const { encrypt, decrypt } = encryptor
 
-// 定期清理缓存（每10分钟）
+// 定期清理过期缓存（每10分钟，仅清理 TTL 过期项避免整表清空引起解密风暴）
 setInterval(
   () => {
-    encryptor.clearCache()
+    encryptor.cleanupCache()
     logger.info('OpenAI decrypt cache cleanup completed', encryptor.getStats())
   },
   10 * 60 * 1000,
-)
+).unref?.()
 
 const toNumberOrNull = (value) => {
   if (value === undefined || value === null || value === '') {
@@ -245,12 +245,13 @@ const refreshAccessToken = async (refreshToken, proxy = null) => {
   }
 }
 
-// 检查 token 是否过期
+// 检查 token 是否过期（兼容 getAllAccounts 返回的 tokenExpiresAt 字段）
 export const isTokenExpired = (account) => {
-  if (!account.expiresAt) {
+  const tokenExpiry = Object.hasOwn(account, 'tokenExpiresAt') ? account.tokenExpiresAt : account.expiresAt
+  if (!tokenExpiry) {
     return false
   }
-  return new Date(account.expiresAt) <= new Date()
+  return new Date(tokenExpiry) <= new Date()
 }
 
 /**
@@ -1142,24 +1143,38 @@ export const getAccountRateLimitInfo = async (accountId) => {
   return buildRateLimitInfoFromAccount(account)
 }
 
-// 更新账户使用统计（tokens参数可选，默认为0，仅更新最后使用时间）
+// 更新账户使用统计（tokens参数可选，默认为0，仅更新最后使用时间；直写避免全量解密回写且保持同优先级轮转）
 export const updateAccountUsage = async (accountId, tokens = 0) => {
-  const account = await getAccount(accountId)
-  if (!account) {
+  const key = RedisKeys.accounts.openai(accountId)
+  const client = redisClient.getClientSafe()
+  const exists = await client.exists(key)
+  if (!exists) {
     return
   }
 
-  const updates = {
-    lastUsedAt: new Date().toISOString(),
+  const nowIso = new Date(Date.now()).toISOString()
+  if (!tokens || tokens <= 0) {
+    await client.hset(key, 'lastUsedAt', nowIso)
+    return
   }
 
-  // 如果有 tokens 参数且大于0，同时更新使用统计
-  if (tokens > 0) {
-    const totalUsage = parseInt(account.totalUsage || 0) + tokens
-    updates.totalUsage = totalUsage.toString()
+  if (typeof client.pipeline === 'function') {
+    const pipeline = client.pipeline()
+    pipeline.hset(key, 'lastUsedAt', nowIso)
+    pipeline.hincrby(key, 'totalUsage', Math.trunc(tokens))
+    const results = await pipeline.exec()
+    if (!Array.isArray(results)) {
+      throw new Error('Redis pipeline 未执行（EXEC 返回空）')
+    }
+    for (const [err] of results) {
+      if (err) {
+        throw err
+      }
+    }
+  } else {
+    await client.hset(key, 'lastUsedAt', nowIso)
+    await client.hincrby(key, 'totalUsage', Math.trunc(tokens))
   }
-
-  await updateAccount(accountId, updates)
 }
 
 // 兼容保留 recordUsage 作为 updateAccountUsage 别名

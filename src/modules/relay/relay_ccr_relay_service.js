@@ -7,6 +7,7 @@ import { config } from '../../../config/config.js'
 import { parseVendorPrefixedModel } from './relay_model_helper.js'
 import { userMessageQueueService } from '../user/user_message_queue_service.js'
 import { isStreamWritable } from '../../common/stream_helper.js'
+import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { RedisKeys } from '../../infra/redis_key.js'
@@ -183,13 +184,17 @@ class CcrRelayService {
         apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
       }
 
-      logger.debug(`Final API endpoint: ${apiEndpoint}`)
-      logger.debug(`[DEBUG] Options passed to relayRequest: ${JSON.stringify(options)}`)
-      logger.debug(`[DEBUG] Client headers received: ${JSON.stringify(clientHeaders)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`Final API endpoint: ${apiEndpoint}`)
+        logger.debug(`[DEBUG] Options passed to relayRequest: ${JSON.stringify(options)}`)
+        logger.debug(`[DEBUG] Client headers received: ${JSON.stringify(clientHeaders)}`)
+      }
 
       // 过滤客户端请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
-      logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      }
 
       // 决定使用的 User-Agent：优先使用账户自定义的，否则透传客户端的，最后才使用默认值
       const userAgent =
@@ -215,6 +220,8 @@ class CcrRelayService {
         requestConfig.httpAgent = proxyAgent
         requestConfig.httpsAgent = proxyAgent
         requestConfig.proxy = false
+      } else {
+        requestConfig.httpsAgent = getHttpsAgentForNonStream()
       }
 
       // 根据 API Key 格式选择认证方式
@@ -228,7 +235,9 @@ class CcrRelayService {
         logger.debug('[DEBUG] Using Authorization Bearer authentication')
       }
 
-      logger.debug(`[DEBUG] Initial headers before beta: ${JSON.stringify(requestConfig.headers, null, 2)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`[DEBUG] Initial headers before beta: ${JSON.stringify(requestConfig.headers, null, 2)}`)
+      }
 
       // 添加beta header如果需要
       if (options.betaHeader) {
@@ -239,7 +248,9 @@ class CcrRelayService {
       }
 
       // 发送请求
-      logger.debug('Sending request to CCR API with headers:', JSON.stringify(requestConfig.headers, null, 2))
+      if (logger.isDebugEnabled?.()) {
+        logger.debug('Sending request to CCR API with headers:', JSON.stringify(requestConfig.headers, null, 2))
+      }
       const response = await axios(requestConfig)
 
       // 请求已发送成功，立即释放队列锁（无需等待响应处理完成）
@@ -262,15 +273,17 @@ class CcrRelayService {
       // 移除监听器（请求成功完成）
       detachClientDisconnect()
 
-      logger.debug(`CCR API response: ${response.status}`)
-      logger.debug(`[DEBUG] Response headers: ${JSON.stringify(response.headers)}`)
-      logger.debug(`[DEBUG] Response data type: ${typeof response.data}`)
-      logger.debug(
-        `[DEBUG] Response data length: ${response.data ? (typeof response.data === 'string' ? response.data.length : JSON.stringify(response.data).length) : 0}`,
-      )
-      logger.debug(
-        `[DEBUG] Response data preview: ${typeof response.data === 'string' ? response.data.substring(0, 200) : JSON.stringify(response.data).substring(0, 200)}`,
-      )
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`CCR API response: ${response.status}`)
+        logger.debug(`[DEBUG] Response headers: ${JSON.stringify(response.headers)}`)
+        logger.debug(`[DEBUG] Response data type: ${typeof response.data}`)
+        logger.debug(
+          `[DEBUG] Response data length: ${response.data ? (typeof response.data === 'string' ? response.data.length : JSON.stringify(response.data).length) : 0}`,
+        )
+        logger.debug(
+          `[DEBUG] Response data preview: ${typeof response.data === 'string' ? response.data.substring(0, 200) : JSON.stringify(response.data).substring(0, 200)}`,
+        )
+      }
 
       // 检查错误状态并相应处理
       const errorContext =
@@ -627,7 +640,9 @@ class CcrRelayService {
 
       // 过滤客户端请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
-      logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      }
 
       // 决定使用的 User-Agent：优先使用账户自定义的，否则透传客户端的，最后才使用默认值
       const userAgent =
@@ -653,6 +668,8 @@ class CcrRelayService {
         requestConfig.httpAgent = proxyAgent
         requestConfig.httpsAgent = proxyAgent
         requestConfig.proxy = false
+      } else {
+        requestConfig.httpsAgent = getHttpsAgentForStream()
       }
 
       // 根据 API Key 格式选择认证方式

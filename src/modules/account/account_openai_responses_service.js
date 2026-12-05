@@ -22,7 +22,7 @@ class OpenAIResponsesAccountService {
     this._encryptionKeyCache = null
 
     // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(500)
+    this._decryptCache = new LRUCache(4096)
 
     // 定期清理缓存（每10分钟）
     setInterval(
@@ -31,7 +31,7 @@ class OpenAIResponsesAccountService {
         logger.info('OpenAI-Responses decrypt cache cleanup completed', this._decryptCache.getStats())
       },
       10 * 60 * 1000,
-    )
+    ).unref?.()
   }
 
   // 创建账户
@@ -617,8 +617,8 @@ class OpenAIResponsesAccountService {
       return ''
     }
 
-    // 检查缓存
-    const cacheKey = crypto.createHash('sha256').update(text).digest('hex')
+    // 检查缓存（密文含随机 IV，直接作为键，跳过每次热路径 SHA-256）
+    const cacheKey = text
     const cached = this._decryptCache.get(cacheKey)
     if (cached !== undefined) {
       return cached

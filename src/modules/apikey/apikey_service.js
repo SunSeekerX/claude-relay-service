@@ -18,9 +18,17 @@ import { validateKeyRouting } from '../relay/relay_routing_service.js'
 import { getRelayRouteContext } from '../relay/relay_route_context.js'
 import { normalizePermissions, hasPermission } from '../../common/compat_permissions.js'
 import * as groupPolicy from '../account/account_group_policy.js'
-import { RedisKeys, TTL, LIMITS } from '../../infra/redis_key.js'
+import { RedisKeys, TTL } from '../../infra/redis_key.js'
+import { RedisLua } from '../../infra/redis_lua.js'
 import { apiKeyIndexService } from './apikey_index_service.js'
 import { appendCredentialSnapshot, rotateCredential } from './apikey_credential_history.js'
+import {
+  appendChangeHistory as appendChangeHistoryRecord,
+  getKeyChangeHistory,
+  createChangeHistoryRecord,
+  changeHistoryWriteArgs,
+} from './apikey_change_history_service.js'
+import { checkAndNotifyKeyQuota } from '../webhook/webhook_alert_service.js'
 import { isApiKeyExpired, getApiKeyStatus } from './apikey_status.js'
 import { computeApiKeyCandidateHashes, resolveApiKeyBySecret } from './apikey_lookup.js'
 import { getActivationDurationMs, isPendingApiKeyActivation } from './apikey_expiry.js'
@@ -29,6 +37,8 @@ import { costRankService } from '../pricing/pricing_cost_rank_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { buildBillingAudit } from '../pricing/pricing_billing_audit.js'
 import { billingEventPublisher } from '../payment/payment_billing_event_publisher.js'
+import { balanceLedger } from '../payment/payment_balance_ledger.js'
+import { badRequest, conflict, notFound } from '../../common/http_result.js'
 import { grokMediaPricingOverlayService } from '../pricing/pricing_grok_media_overlay_service.js'
 import {
   GROK_TOOL_PRICING_MODEL,
@@ -251,8 +261,10 @@ class ApiKeyService {
     if (admin && enableKey && !result.previousActive) {
       await this.appendChangeHistory(keyId, {
         action: 'enable',
+        source: 'expiration',
         operator,
         operatorType: 'admin',
+        keySnapshot: result.keyData,
         before: { isActive: false },
         after: { isActive: true },
       })
@@ -1528,6 +1540,51 @@ class ApiKeyService {
         }
       }
 
+      // 额度限制变更（总额度 / 日额度 / Claude 周额度）：写前对比，仅记录实际变化的字段
+      let costLimitChange = null
+      if (options.recordCostLimitHistory !== false) {
+        const costBefore = {}
+        const costAfter = {}
+        const costDelta = {}
+        for (const field of ['totalCostLimit', 'dailyCostLimit', 'weeklyOpusCostLimit']) {
+          if (!Object.prototype.hasOwnProperty.call(updates, field)) {
+            continue
+          }
+          const prevVal = parseFloat(keyData[field] || 0) || 0
+          const nextVal = parseFloat(updates[field] || 0) || 0
+          if (prevVal !== nextVal) {
+            costBefore[field] = prevVal
+            costAfter[field] = nextVal
+            if (prevVal > 0 && nextVal > 0) {
+              const diff = Math.round((nextVal - prevVal) * 1e6) / 1e6
+              costDelta[field] = diff
+              if (field === 'totalCostLimit') {
+                costDelta.amount = diff
+              }
+            }
+          }
+        }
+        if (Object.keys(costAfter).length > 0) {
+          costLimitChange = {
+            before: costBefore,
+            after: costAfter,
+            delta: Object.keys(costDelta).length > 0 ? costDelta : null,
+          }
+        }
+      }
+
+      // 过期时间变更（编辑 / 续期 / 修改过期时间显式开启 recordExpiryHistory 时记录，extendExpiry 单独记 extend_expiry）
+      let expiryChange = null
+      if (options.recordExpiryHistory === true && Object.prototype.hasOwnProperty.call(updates, 'expiresAt')) {
+        const prevExpiry = keyData.expiresAt || null
+        const nextExpiry = updates.expiresAt || null
+        const prevMs = prevExpiry ? Date.parse(prevExpiry) : null
+        const nextMs = nextExpiry ? Date.parse(nextExpiry) : null
+        if (prevExpiry !== nextExpiry && (!Number.isFinite(prevMs) || !Number.isFinite(nextMs) || prevMs !== nextMs)) {
+          expiryChange = { prevExpiry, nextExpiry }
+        }
+      }
+
       for (const [field, value] of Object.entries(updates)) {
         if (allowedUpdates.includes(field)) {
           if (
@@ -1611,15 +1668,52 @@ class ApiKeyService {
         }
       }
 
+      const historyOperator = options.operator || 'system'
+      const historyOperatorType = options.operatorType || (options.operator ? 'admin' : 'system')
+      const historySource = options.source || 'edit_key'
+      const historyMeta = options.meta || null
+
+      // 额度限制变更流水：主写成功后追加，失败只记日志不回滚主写
+      if (costLimitChange) {
+        await this.appendChangeHistory(keyId, {
+          action: 'update_cost_limit',
+          source: historySource,
+          operator: historyOperator,
+          operatorType: historyOperatorType,
+          keySnapshot: keyData,
+          before: costLimitChange.before,
+          after: costLimitChange.after,
+          delta: costLimitChange.delta,
+          meta: historyMeta,
+        })
+      }
+
+      // 过期时间变更流水
+      if (expiryChange) {
+        await this.appendChangeHistory(keyId, {
+          action: 'update_expiry',
+          source: historySource,
+          operator: historyOperator,
+          operatorType: historyOperatorType,
+          keySnapshot: keyData,
+          before: { expiresAt: expiryChange.prevExpiry },
+          after: { expiresAt: expiryChange.nextExpiry },
+          meta: historyMeta,
+        })
+      }
+
       // 禁用/激活流水：主写成功后追加，失败只记日志不回滚主写
       // recordIsActiveHistory=false 用于「改过期时间顺带改 isActive」等非显式禁用/激活路径，避免污染流水
       if (isActiveChange && options.recordIsActiveHistory !== false) {
         await this.appendChangeHistory(keyId, {
           action: isActiveChange.nextActive ? 'enable' : 'disable',
-          operator: options.operator || 'system',
-          operatorType: options.operatorType || (options.operator ? 'admin' : 'system'),
+          source: historySource,
+          operator: historyOperator,
+          operatorType: historyOperatorType,
+          keySnapshot: keyData,
           before: { isActive: isActiveChange.prevActive },
           after: { isActive: isActiveChange.nextActive },
+          meta: historyMeta,
         })
       }
 
@@ -2108,6 +2202,7 @@ class ApiKeyService {
           return { realCost, ratedCost, duplicate: true }
         }
         costRecorded = true
+        void checkAndNotifyKeyQuota(keyId).catch(() => {})
         logger.database(
           `Recorded cost for ${keyId}: rated=$${ratedCost.toFixed(6)}, real=$${realCost.toFixed(6)}, model: ${model}`,
         )
@@ -2134,13 +2229,14 @@ class ApiKeyService {
         cacheWriteDetails,
       )
 
+      // 一次性加载 API Key 数据，供 recordOpusCost、touchApiKeyLastUsed 与 _recordBoundGroupCost 复用（3 次 HGETALL -> 1 次）
+      const keyData = await redis.getApiKey(keyId)
+
       // 记录 Opus 周费用（如果适用）
       if (realCost > 0) {
-        await this.recordOpusCost(keyId, ratedCost, realCost, model, accountType)
+        await this.recordOpusCost(keyId, ratedCost, realCost, model, accountType, keyData)
       }
 
-      // 获取API Key数据以确定关联的账户
-      const keyData = await redis.getApiKey(keyId)
       if (keyData && Object.keys(keyData).length > 0) {
         // 仅更新时间和排序索引，避免完整旧快照覆盖并发的管理配置。
         keyData.lastUsedAt = new Date().toISOString()
@@ -2244,6 +2340,7 @@ class ApiKeyService {
         accountType,
         finalizedRequestMeta?.groupCostHoldGroupId || null,
         finalizedRequestMeta?.routeBilling,
+        keyData,
       )
 
       const logParts = [
@@ -2285,7 +2382,7 @@ class ApiKeyService {
   // 记录 Opus 模型费用（仅限 claude 和 claude-console 账户，支持自定义重置周期）
   // ratedCost: 倍率后的成本（用于限额校验）
   // realCost: 真实成本（用于对账），如果不传则等于 ratedCost
-  async recordOpusCost(keyId, ratedCost, realCost, model, accountType) {
+  async recordOpusCost(keyId, ratedCost, realCost, model, accountType, preloadedKeyData = null) {
     try {
       // 判断是否为 Claude 系列模型（包含 Bedrock 格式等）
       if (!isClaudeFamilyModel(model)) {
@@ -2299,8 +2396,8 @@ class ApiKeyService {
         return // 不是 claude 账户，直接返回
       }
 
-      // 获取 key 的重置配置
-      const keyData = await redis.getApiKey(keyId)
+      // 获取 key 的重置配置（复用调用方已拉取的 keyData）
+      const keyData = preloadedKeyData ?? (await redis.getApiKey(keyId))
       const resetDay = parseInt(keyData?.weeklyResetDay || 1)
       const resetHour = parseInt(keyData?.weeklyResetHour || 0)
 
@@ -2443,6 +2540,7 @@ class ApiKeyService {
         // 记录倍率成本和真实成本
         await redis.incrementDailyCost(keyId, ratedCostWithDetails, realCostWithDetails)
         costRecordedWithDetails = true
+        void checkAndNotifyKeyQuota(keyId).catch(() => {})
         logger.database(
           `Recorded cost for ${keyId}: rated=$${ratedCostWithDetails.toFixed(6)}, real=$${realCostWithDetails.toFixed(6)}, model: ${model}`,
         )
@@ -2475,9 +2573,12 @@ class ApiKeyService {
         cacheWriteDetails,
       )
 
+      // 一次性加载 API Key 数据，供 recordOpusCost、touchApiKeyLastUsed 与 _recordBoundGroupCost 复用
+      const keyData = await redis.getApiKey(keyId)
+
       if (realCostWithDetails > 0) {
         // 记录 Opus 周费用（如果适用，也应用倍率）
-        await this.recordOpusCost(keyId, ratedCostWithDetails, realCostWithDetails, model, accountType)
+        await this.recordOpusCost(keyId, ratedCostWithDetails, realCostWithDetails, model, accountType, keyData)
 
         // 记录详细的缓存费用（如果有）
         if (costInfo.ephemeral5mCost > 0 || costInfo.ephemeral1hCost > 0) {
@@ -2487,8 +2588,6 @@ class ApiKeyService {
         }
       }
 
-      // 获取API Key数据以确定关联的账户
-      const keyData = await redis.getApiKey(keyId)
       if (keyData && Object.keys(keyData).length > 0) {
         // 仅更新时间和排序索引，避免完整旧快照覆盖并发的管理配置。
         keyData.lastUsedAt = new Date().toISOString()
@@ -2613,6 +2712,7 @@ class ApiKeyService {
         accountType,
         finalizedRequestMeta?.groupCostHoldGroupId || null,
         finalizedRequestMeta?.routeBilling,
+        keyData,
       )
 
       const logParts = [`Model: ${model}`, `Input: ${inputTokens}`, `Output: ${outputTokens}`]
@@ -2714,7 +2814,14 @@ class ApiKeyService {
 
   // 分组绑定 Key 计费后累加「本次实际调度服务」对应分组的窗口费用
   // 禁止写入 Key 上其它平台的 group 绑定（否则 OpenAI 请求会吃掉 Claude 分组额度）
-  async _recordBoundGroupCost(keyId, ratedCost, accountType = null, selectedGroupId = null, routeBilling = null) {
+  async _recordBoundGroupCost(
+    keyId,
+    ratedCost,
+    accountType = null,
+    selectedGroupId = null,
+    routeBilling = null,
+    preloadedKeyData = null,
+  ) {
     // amount=0 也必须走 record（其内部会 DEL hold），否则选号成功但零费用时 hold 泄漏
     if (!keyId) {
       return
@@ -2722,12 +2829,16 @@ class ApiKeyService {
     const amount = Number(ratedCost)
     const costAmount = Number.isFinite(amount) ? amount : 0
     try {
-      const keyData = await redis.getApiKey(keyId)
       const routing = resolveRouteBilling(keyId, routeBilling)
-      const groupId = routing
-        ? routing.groupId
-        : (typeof selectedGroupId === 'string' && selectedGroupId ? selectedGroupId : null) ||
-          groupPolicy.extractBoundGroupIdForAccountType(keyData || {}, accountType)
+      let groupId = null
+      if (routing) {
+        ;({ groupId } = routing)
+      } else if (typeof selectedGroupId === 'string' && selectedGroupId) {
+        groupId = selectedGroupId
+      } else {
+        const keyData = preloadedKeyData ?? (await redis.getApiKey(keyId))
+        groupId = groupPolicy.extractBoundGroupIdForAccountType(keyData || {}, accountType)
+      }
       if (!groupId) {
         return
       }
@@ -3325,88 +3436,148 @@ class ApiKeyService {
   }
 
   /**
-   * 增加 API Key 费用限制（用于核销额度卡 / 快捷调整）
+   * 增加 API Key 费用限制（用于核销额度卡 / 快捷调整 / 批量编辑）
    * @param {string} keyId - API Key ID
    * @param {number} amount - 要增加的金额（USD）
    * @param {Object} [options]
    * @param {boolean} [options.recordHistory] - 是否记变更流水（快捷调整传 true；核销走自己的 redemption 记录）
+   * @param {boolean} [options.rejectUnlimited] - 为 true 时拒绝把无限制(<=0) Key 改成有限额
    * @param {string} [options.operator]
    * @param {string} [options.operatorType]
-   * @returns {Promise<Object>} { success: boolean, newTotalCostLimit: number }
+   * @returns {Promise<Object>} { success: boolean, previousLimit: number, newTotalCostLimit: number }
    */
-  async addTotalCostLimit(keyId, amount, options = {}) {
-    try {
-      const keyData = await redis.getApiKey(keyId)
-      if (!keyData || Object.keys(keyData).length === 0) {
-        throw new Error('API key not found')
-      }
-      if (keyData.isDeleted === 'true') {
-        throw new Error('Cannot update a deleted API key; restore it first')
-      }
-
-      const currentLimit = parseFloat(keyData.totalCostLimit || 0)
-      const newLimit = currentLimit + amount
-
-      await redis.client.hset(RedisKeys.apiKey.byId(keyId), 'totalCostLimit', String(newLimit))
-
-      if (options.recordHistory) {
-        await this.appendChangeHistory(keyId, {
-          action: 'add_cost_limit',
-          operator: options.operator || 'system',
-          operatorType: options.operatorType || (options.operator ? 'admin' : 'system'),
-          before: { totalCostLimit: currentLimit },
-          after: { totalCostLimit: newLimit },
-          delta: { amount },
-        })
-      }
-
-      logger.success(`Added $${amount} to key ${keyId}, new limit: $${newLimit}`)
-
-      return { success: true, previousLimit: currentLimit, newTotalCostLimit: newLimit }
-    } catch (error) {
-      logger.error('Failed to add total cost limit:', error)
-      throw error
+  async _changeTotalCostLimit(keyId, amount, deduct, options) {
+    const numericAmount = Math.round(Number(amount) * 1e6) / 1e6
+    if (
+      !Number.isFinite(numericAmount) ||
+      numericAmount <= 0 ||
+      !Number.isSafeInteger(Math.round(numericAmount * 1e6))
+    ) {
+      throw badRequest('调整额度必须为大于 0 的有效金额，最多保留 6 位小数')
     }
-  }
-
-  /**
-   * 减少 API Key 费用限制（用于撤销核销）
-   * @param {string} keyId - API Key ID
-   * @param {number} amount - 要减少的金额（USD）
-   * @returns {Promise<Object>} { success: boolean, newTotalCostLimit: number, actualDeducted: number }
-   */
-  async deductTotalCostLimit(keyId, amount) {
-    try {
-      const keyData = await redis.getApiKey(keyId)
-      if (!keyData || Object.keys(keyData).length === 0) {
-        throw new Error('API key not found')
+    const record = options.recordHistory
+      ? createChangeHistoryRecord(keyId, {
+          id: options.historyId,
+          action: deduct ? 'deduct_cost_limit' : 'add_cost_limit',
+          source: options.source ?? 'quick_adjust',
+          operator: options.operator ?? 'system',
+          operatorType: options.operatorType ?? (options.operator ? 'admin' : 'system'),
+          meta: options.meta,
+        })
+      : null
+    const result = JSON.parse(
+      await redis
+        .getClientSafe()
+        .eval(
+          deduct ? RedisLua.apiKey.deductTotalCostLimit : RedisLua.apiKey.addTotalCostLimit,
+          7,
+          RedisKeys.apiKey.byId(keyId),
+          RedisKeys.usage.costTotal(keyId),
+          RedisKeys.apiKey.changeHistoryRevokeResult(options.revokedEntryId ?? ''),
+          RedisKeys.apiKey.changeHistoryRevoked,
+          RedisKeys.apiKey.changeHistory(keyId),
+          RedisKeys.apiKey.changeHistoryIndex,
+          RedisKeys.apiKey.changeHistoryItems,
+          String(numericAmount),
+          !deduct || options.rejectDeleted === true ? '1' : '0',
+          options.rejectUnlimited === true ? '1' : '0',
+          ...changeHistoryWriteArgs(record).map((value, index) => (index === 0 && !record ? '' : value)),
+          options.revokedEntryId ?? '',
+        ),
+    )
+    if (result.status === 'NOT_FOUND') {
+      throw notFound('API Key 不存在')
+    }
+    if (result.status === 'DELETED') {
+      throw conflict('该 API Key 已删除，请先恢复后再编辑')
+    }
+    if (result.status === 'NOT_POSTPAID') {
+      throw badRequest('该 API Key 为预付费模式，不能撤回后付费增额记录')
+    }
+    if (result.status === 'LEGACY_REVOKED') {
+      throw conflict('该记录已撤回或有未决的旧撤回操作，请核对记录')
+    }
+    if (result.status === 'INVALID_AMOUNT') {
+      throw badRequest('调整金额超出有效范围')
+    }
+    if (result.status === 'WOULD_BECOME_UNLIMITED') {
+      throw badRequest('未消费的 API Key 不能扣减至 $0（0 代表无限制）；请保留大于 $0 的限额或直接禁用该 Key')
+    }
+    if (result.status === 'UNLIMITED' || result.status === 'EXHAUSTED') {
+      if (result.status === 'UNLIMITED' && options.rejectUnlimited === true) {
+        throw badRequest('当前 Key 总额度为无限制，无法相对调整，请在编辑中设置具体额度')
       }
-      // 注意：deduct 是「回扣/减少额度」（如撤销核销 revokeRedemption），不会复活已删 key、不授予价值，
-      // 因此对已删除 key 不设守卫——否则会打断「撤销已删 key 上的历史核销」这条合法管理路径。
-      // 「往 key 增额度」的 revive/授予价值方向才需守卫，见 addTotalCostLimit。
-
-      const currentLimit = parseFloat(keyData.totalCostLimit || 0)
-      const costStats = await redis.getCostStats(keyId)
-      const currentUsed = costStats?.total || 0
-
-      // 不能扣到比已使用的还少
-      const minLimit = currentUsed
-      const actualDeducted = Math.min(amount, currentLimit - minLimit)
-      const newLimit = Math.max(currentLimit - amount, minLimit)
-
-      await redis.client.hset(RedisKeys.apiKey.byId(keyId), 'totalCostLimit', String(newLimit))
-
-      logger.success(`Deducted $${actualDeducted} from key ${keyId}, new limit: $${newLimit}`)
-
+      if (result.status === 'EXHAUSTED' && options.rejectZeroDeduct === true) {
+        throw badRequest('当前额度已全部使用，无可扣减空间')
+      }
       return {
         success: true,
-        previousLimit: currentLimit,
-        newTotalCostLimit: newLimit,
-        actualDeducted,
+        previousLimit: result.previousLimit,
+        newTotalCostLimit: result.previousLimit,
+        actualDeducted: 0,
       }
-    } catch (error) {
-      logger.error('Failed to deduct total cost limit:', error)
-      throw error
+    }
+    if (result.status !== 'OK') {
+      throw new Error(`Failed to adjust API Key quota: ${result.status}`)
+    }
+    return { ...result, success: true }
+  }
+
+  async addTotalCostLimit(keyId, amount, options = {}) {
+    return this._changeTotalCostLimit(keyId, amount, false, options)
+  }
+
+  async deductTotalCostLimit(keyId, amount, options = {}) {
+    return this._changeTotalCostLimit(keyId, amount, true, options)
+  }
+
+  async adjustPrepaidBalance(
+    keyId,
+    amount,
+    { operator = 'admin', operatorType = 'admin', reason = '', source = 'quick_adjust', requestId } = {},
+  ) {
+    const numericAmount = Math.round(Number(amount) * 1e6) / 1e6
+    if (
+      !Number.isFinite(numericAmount) ||
+      numericAmount === 0 ||
+      !Number.isSafeInteger(Math.round(numericAmount * 1e6))
+    ) {
+      throw badRequest('调账金额必须为有效的非零金额，最多保留 6 位小数')
+    }
+    const trimmedReason = typeof reason === 'string' ? reason.trim() : ''
+    if (!trimmedReason || trimmedReason.length > 200) {
+      throw badRequest('预付费调账必须填写原因，且不能超过 200 个字符')
+    }
+    if (typeof requestId !== 'string' || !requestId.trim() || requestId.trim().length > 128) {
+      throw badRequest('预付费调账必须提供 1~128 字符的 requestId 或 Idempotency-Key；失败重试请复用原值')
+    }
+    const normalizedRequestId = requestId.trim()
+    const eventId = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([keyId, normalizedRequestId]))
+      .digest('hex')
+    const result = await balanceLedger.applyChange(keyId, numericAmount, `manual:${normalizedRequestId}`, {
+      fingerprint: JSON.stringify({ amount: numericAmount, reason: trimmedReason }),
+      meta: { manual: true, operator, reason: trimmedReason, requestId: normalizedRequestId },
+      history: {
+        id: `manual:${eventId}`,
+        action: numericAmount > 0 ? 'prepaid_manual_credit' : 'prepaid_manual_debit',
+        source,
+        operator,
+        operatorType,
+        meta: { reason: trimmedReason, manual: true, requestId: normalizedRequestId },
+      },
+    })
+    return {
+      success: true,
+      alreadyApplied: result.alreadyApplied,
+      requestId: normalizedRequestId,
+      beforeBalance: result.beforeBalance,
+      newBalance: result.balance,
+      actualAmount: result.actualAmount,
+      ...(result.actualAmount < 0
+        ? { actualDeducted: -result.actualAmount, requestedAmount: -result.requestedAmount }
+        : {}),
     }
   }
 
@@ -3482,11 +3653,14 @@ class ApiKeyService {
       if (options.recordHistory) {
         await this.appendChangeHistory(keyId, {
           action: 'extend_expiry',
+          source: options.source || 'quick_adjust',
           operator: options.operator || 'system',
           operatorType: options.operatorType || (options.operator ? 'admin' : 'system'),
+          keySnapshot: keyData,
           before: { expiresAt: previousExpiresAt || null },
           after: { expiresAt: newExpiresAt },
           delta: { amount, unit },
+          meta: options.meta || null,
         })
       }
 
@@ -3509,72 +3683,14 @@ class ApiKeyService {
     }
   }
 
-  // 追加 API Key 变更流水（有界 List + TTL；写失败只打日志，不抛）
+  // 追加 API Key 变更流水（单 Key 有界 List + 全局统一索引，写失败只打日志，不抛）
   async appendChangeHistory(keyId, entry) {
-    try {
-      const client = redis.getClientSafe()
-      const redisKey = RedisKeys.apiKey.changeHistory(keyId)
-      const maxEntries = LIMITS.apiKeyChangeHistory
-      const payload = JSON.stringify({
-        id: crypto.randomUUID(),
-        time: new Date().toISOString(),
-        action: entry.action,
-        operator: entry.operator || 'system',
-        operatorType: entry.operatorType || 'system',
-        before: entry.before || null,
-        after: entry.after || null,
-        delta: entry.delta || null,
-      })
-      const pipeline = client.pipeline()
-      pipeline.lpush(redisKey, payload)
-      pipeline.ltrim(redisKey, 0, maxEntries - 1)
-      pipeline.expire(redisKey, TTL.apiKeyChangeHistory)
-      // pipeline 命令级错误落在 result[i][0]，不会自动 throw；不逐条检查会静默漏记
-      const results = await pipeline.exec()
-      if (!results) {
-        throw new Error('Redis pipeline 未执行（EXEC 返回空）')
-      }
-      for (const [err] of results) {
-        if (err) {
-          throw err
-        }
-      }
-    } catch (error) {
-      console.error(error)
-      logger.warn(`Failed to append change history for ${keyId}: ${error.message}`)
-    }
+    return appendChangeHistoryRecord(keyId, entry)
   }
 
-  // 分页读 API Key 变更流水（最新在前）
-  async getChangeHistory(keyId, { page = 1, pageSize = 20 } = {}) {
-    const client = redis.getClientSafe()
-    const redisKey = RedisKeys.apiKey.changeHistory(keyId)
-    const safePage = Math.max(1, Math.floor(Number(page) || 1))
-    const safePageSize = Math.min(100, Math.max(1, Math.floor(Number(pageSize) || 20)))
-    const start = (safePage - 1) * safePageSize
-    const end = start + safePageSize - 1
-
-    const [total, list] = await Promise.all([client.llen(redisKey), client.lrange(redisKey, start, end)])
-
-    const items = list
-      .map((item) => {
-        try {
-          return JSON.parse(item)
-        } catch {
-          return null
-        }
-      })
-      .filter((item) => item?.time)
-
-    return {
-      items,
-      pagination: {
-        page: safePage,
-        pageSize: safePageSize,
-        total,
-        totalPages: total === 0 ? 0 : Math.ceil(total / safePageSize),
-      },
-    }
+  // 分页读单 API Key 变更流水（最新在前）
+  async getChangeHistory(keyId, options = {}) {
+    return getKeyChangeHistory(keyId, options)
   }
 }
 

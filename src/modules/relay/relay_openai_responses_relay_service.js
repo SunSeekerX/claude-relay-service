@@ -27,6 +27,7 @@ import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.j
 import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { createStreamBackpressure } from '../../common/stream_helper.js'
+import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
 import { getMappedModelName } from '../../common/common_helper.js'
 import { assertOutboundModelAccess, modelAccessErrorBody } from './relay_model_access.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
@@ -241,7 +242,7 @@ class OpenAIResponsesRelayService {
         signal: abortController.signal,
       }
 
-      // 配置代理（绑定 proxyGroupId 走代理池，否则用账户静态 proxy）
+      // 配置代理（绑定 proxyGroupId 走代理池，否则用账户静态 proxy；无代理复用共享 Keep-Alive Agent）
       proxyResolution = proxyResolver.resolveAgent(fullAccount, 'openai_responses')
       const proxyAgent = proxyResolution.agent
       if (proxyAgent) {
@@ -249,6 +250,9 @@ class OpenAIResponsesRelayService {
         requestOptions.httpsAgent = proxyAgent
         requestOptions.proxy = false
         logger.debug('Using proxy for OpenAI-Responses request')
+      } else {
+        requestOptions.httpsAgent =
+          requestOptions.responseType === 'stream' ? getHttpsAgentForStream() : getHttpsAgentForNonStream()
       }
 
       // 记录请求信息
@@ -652,24 +656,27 @@ class OpenAIResponsesRelayService {
       }
     }
     const backpressure = createStreamBackpressure(response.data, res)
-    const processFrame = async (frame) => {
+    // 同步快速路径：res.write 返回 true 时不创建 Promise/微任务，仅背压时异步等 drain
+    const processFrameSync = (frame) => {
       clientGone ||= Boolean(req?._crsClientGone)
       observeEvents([parseSSEEvent(frame)])
       if (!clientGone && !res.destroyed) {
         const rewritten = rewriteCapacityShedSseFrame(frame)
-        if (!res.write(rewritten)) {
-          clientGone ||= !(await backpressure.waitForDrain())
-        }
+        const writable = res.write(rewritten)
         if (rewritten.includes('"error"') || rewritten.includes('server_error')) {
           res._responseBody = res._responseBody || copyLogSnippet(rewritten)
         }
+        return !writable
       }
+      return false
     }
     try {
       try {
         for await (const chunk of response.data) {
           for (const frame of parser.feedFrames(chunk)) {
-            await processFrame(frame)
+            if (processFrameSync(frame)) {
+              clientGone ||= !(await backpressure.waitForDrain())
+            }
             if (upstreamState.terminalType) {
               break
             }
@@ -680,7 +687,9 @@ class OpenAIResponsesRelayService {
         }
         if (!upstreamState.terminalType) {
           for (const frame of parser.finishFrames()) {
-            await processFrame(frame)
+            if (processFrameSync(frame)) {
+              clientGone ||= !(await backpressure.waitForDrain())
+            }
             if (upstreamState.terminalType) {
               break
             }
@@ -1128,6 +1137,8 @@ class OpenAIResponsesRelayService {
       if (proxyResolution?.agent) {
         axiosConfig.httpAgent = proxyResolution.agent
         axiosConfig.httpsAgent = proxyResolution.agent
+      } else {
+        axiosConfig.httpsAgent = getHttpsAgentForNonStream()
       }
 
       const response = await timedUpstreamRequest(req, () => axios(axiosConfig))
@@ -1342,6 +1353,9 @@ class OpenAIResponsesRelayService {
       if (proxyResolution?.agent) {
         axiosConfig.httpAgent = proxyResolution.agent
         axiosConfig.httpsAgent = proxyResolution.agent
+      } else {
+        axiosConfig.httpsAgent =
+          axiosConfig.responseType === 'stream' ? getHttpsAgentForStream() : getHttpsAgentForNonStream()
       }
 
       const response = await timedUpstreamRequest(req, () => axios(axiosConfig))

@@ -31,7 +31,7 @@ export const createEncryptor = (salt) => {
   }
 
   let keyCache = null
-  const decryptCache = new LRUCache(500)
+  const decryptCache = new LRUCache(4096)
 
   const getKey = () => {
     if (!keyCache) {
@@ -56,25 +56,26 @@ export const createEncryptor = (salt) => {
     if (!text) {
       return ''
     }
-    if (!text.includes(':')) {
+    const colonIdx = text.indexOf(':')
+    if (colonIdx === -1) {
       return text
     }
-    const cacheKey = crypto.createHash('sha256').update(text).digest('hex')
     if (useCache) {
-      const cached = decryptCache.get(cacheKey)
+      const cached = decryptCache.get(text)
       if (cached !== undefined) {
         return cached
       }
     }
     try {
       const key = getKey()
-      const [ivHex, encrypted] = text.split(':')
+      const ivHex = text.slice(0, colonIdx)
+      const encrypted = text.slice(colonIdx + 1)
       const iv = Buffer.from(ivHex, 'hex')
       const decipher = crypto.createDecipheriv(ALGORITHM, key, iv)
       let decrypted = decipher.update(encrypted, 'hex', 'utf8')
       decrypted += decipher.final('utf8')
       if (useCache) {
-        decryptCache.set(cacheKey, decrypted, 5 * 60 * 1000)
+        decryptCache.set(text, decrypted, 5 * 60 * 1000)
       }
       return decrypted
     } catch (e) {
@@ -86,6 +87,7 @@ export const createEncryptor = (salt) => {
     encrypt,
     decrypt,
     getKey,
+    cleanupCache: () => decryptCache.cleanup(),
     clearCache: () => decryptCache.clear(),
     getStats: () => decryptCache.getStats?.() || { size: decryptCache.size },
   }
@@ -305,23 +307,28 @@ export const getMappedModelName = (modelMapping, requestedModel) => {
 export const isAutoProtectionDisabled = (account) =>
   !!account && (account.disableAutoProtection === true || account.disableAutoProtection === 'true')
 
-// 按优先级和最后使用时间排序账户
-export const sortAccountsByPriority = (accounts) =>
-  [...accounts].sort((a, b) => {
-    const priorityA = parseInt(a.priority, 10) || 50
-    const priorityB = parseInt(b.priority, 10) || 50
-    if (priorityA !== priorityB) {
-      return priorityA - priorityB
+// 按优先级和最后使用时间排序账户（预提取排序键避免 O(N log N) 次 Date 构造）
+export const sortAccountsByPriority = (accounts) => {
+  if (!Array.isArray(accounts) || accounts.length <= 1) {
+    return Array.isArray(accounts) ? [...accounts] : []
+  }
+  const keyed = accounts.map((account) => ({
+    account,
+    priority: parseInt(account.priority, 10) || 50,
+    lastUsed: account.lastUsedAt ? Date.parse(account.lastUsedAt) : 0,
+    created: account.createdAt ? Date.parse(account.createdAt) : 0,
+  }))
+  keyed.sort((a, b) => {
+    if (a.priority !== b.priority) {
+      return a.priority - b.priority
     }
-    const lastUsedA = a.lastUsedAt ? new Date(a.lastUsedAt).getTime() : 0
-    const lastUsedB = b.lastUsedAt ? new Date(b.lastUsedAt).getTime() : 0
-    if (lastUsedA !== lastUsedB) {
-      return lastUsedA - lastUsedB
+    if (a.lastUsed !== b.lastUsed) {
+      return a.lastUsed - b.lastUsed
     }
-    const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0
-    const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0
-    return createdA - createdB
+    return a.created - b.created
   })
+  return keyed.map((item) => item.account)
+}
 
 // 生成粘性会话 Key
 export const composeStickySessionKey = (prefix, sessionHash, apiKeyId = null) => {

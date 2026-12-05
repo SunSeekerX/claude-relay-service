@@ -2,7 +2,9 @@ import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
 import { RedisKeys, TTL, LIMITS } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
+import { logger } from '../../common/logger.js'
 import { tooManyRequests } from '../../common/http_result.js'
+import { notifySecurityAlert } from '../webhook/webhook_alert_service.js'
 
 // 在密码哈希校验之前限速，Redis 异常时由管理 API 返回 5xx
 export const assertAdminLoginAllowed = async (req) => {
@@ -32,6 +34,14 @@ export const assertAdminLoginAllowed = async (req) => {
   await redis.getClientSafe().ltrim(RedisKeys.adminLogin.events, 0, 199)
   const retryAfter = Math.max(...waits.map(Number))
   if (retryAfter > 0) {
+    void notifySecurityAlert('admin_login_rate_limited', {
+      ip: client,
+      peer,
+      retryAfter,
+      reason: '管理员登录触发频率限制',
+    }).catch((error) => {
+      logger.warn('Failed to send admin login rate limit alert:', error)
+    })
     throw tooManyRequests('登录尝试过于频繁，请稍后再试', {
       reason: 'admin_login_rate_limited',
       headers: { 'Retry-After': retryAfter },

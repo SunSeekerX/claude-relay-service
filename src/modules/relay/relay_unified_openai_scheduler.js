@@ -71,7 +71,7 @@ class UnifiedOpenAIScheduler {
         return { canUse: false, reason: 'not_schedulable' }
       }
 
-      stillLimited = await this.isAccountRateLimited(accountId)
+      stillLimited = await this.isAccountRateLimited(accountId, account)
       rateLimitChecked = true
       if (stillLimited) {
         return { canUse: false, reason: 'rate_limited' }
@@ -88,7 +88,7 @@ class UnifiedOpenAIScheduler {
 
     if (hasRateLimitFlag) {
       if (!rateLimitChecked) {
-        stillLimited = await this.isAccountRateLimited(accountId)
+        stillLimited = await this.isAccountRateLimited(accountId, account)
         rateLimitChecked = true
       }
       if (stillLimited) {
@@ -115,8 +115,8 @@ class UnifiedOpenAIScheduler {
       }
     }
 
-    if (!rateLimitChecked) {
-      stillLimited = await this.isAccountRateLimited(accountId)
+    if (!rateLimitChecked && this._isRateLimited(account.rateLimitStatus)) {
+      stillLimited = await this.isAccountRateLimited(accountId, account)
       if (stillLimited) {
         return { canUse: false, reason: 'rate_limited' }
       }
@@ -141,7 +141,7 @@ class UnifiedOpenAIScheduler {
   // 模型支持检查：
   // - openai-responses：allowedModels 白名单（空=全开）+ supportedModels 仅做改名不限制
   // - openai：supportedModels 数组白名单（未配置/空=全支持）
-  _isOpenAIModelSupported(account, accountType, requestedModel) {
+  _isOpenAIModelSupported(account, accountType, requestedModel, precomputedCandidates = null) {
     // 统一解析 Redis/JSON 字符串后再判空，避免 "[]".length===2 被当成有限制
     const parseMaybeJsonList = (raw) => {
       if (raw === undefined || raw === null) {
@@ -207,7 +207,7 @@ class UnifiedOpenAIScheduler {
         return true
       }
       // 候选：原始请求名 + 公开别名 + 账户映射目标
-      const candidates = new Set(collectOpenAIModelSelectCandidates(requestedModel))
+      const candidates = new Set(precomputedCandidates || collectOpenAIModelSelectCandidates(requestedModel))
       const mapped = getMappedModelName(account.supportedModels, requestedModel)
       if (mapped) {
         candidates.add(String(mapped))
@@ -257,7 +257,7 @@ class UnifiedOpenAIScheduler {
     if (list.length === 0) {
       return true
     }
-    const candidates = collectOpenAIModelSelectCandidates(requestedModel)
+    const candidates = precomputedCandidates || collectOpenAIModelSelectCandidates(requestedModel)
     for (const candidate of candidates) {
       const lower = String(candidate).toLowerCase()
       if (list.some((m) => String(m).toLowerCase() === lower)) {
@@ -296,7 +296,13 @@ class UnifiedOpenAIScheduler {
           throw new Error('入口与 OpenAI 调度器不匹配')
         }
         if (route.binding.startsWith('group:')) {
-          return await this.selectAccountFromGroup(route.binding.slice(6), sessionHash, requestedModel, apiKeyData, options)
+          return await this.selectAccountFromGroup(
+            route.binding.slice(6),
+            sessionHash,
+            requestedModel,
+            apiKeyData,
+            options,
+          )
         }
         const target = await getRouteAccount(route.provider, route.binding)
         if (!target || !(await this._isAccountAvailable(target.accountId, target.accountType, requestedModel))) {
@@ -552,8 +558,12 @@ class UnifiedOpenAIScheduler {
     // 这里只处理共享池账户
     const exclusiveMemberIds = await groupPolicy.collectExclusiveMemberIds(accountGroupService, 'openai')
 
+    // 预计算一次请求模型候选集，避免在多账号循环内重复生成别名
+    const precomputedCandidates = requestedModel ? collectOpenAIModelSelectCandidates(requestedModel) : null
+
     // 获取所有OpenAI账户（共享池）
     const openaiAccounts = await openaiAccountService.getAllAccounts()
+    const openaiCandidates = []
     for (let account of openaiAccounts) {
       if (exclusiveMemberIds.has(account.id || account.accountId)) {
         continue
@@ -573,8 +583,6 @@ class UnifiedOpenAIScheduler {
         }
         account = freshAccount
 
-        // [人工决策-2026-06-02 23:30:05] 开关 ON：跳过上游错误类自动暂停（限流/temp）；
-        // schedulable(手动停用) 已在上方硬校验；token 刷新与模型校验保留（oauth 仍需有效 token）
         if (!autoOff) {
           const readiness = await this._ensureAccountReadyForScheduling(account, accountId, {
             sanitized: true,
@@ -588,78 +596,76 @@ class UnifiedOpenAIScheduler {
             }
             continue
           }
-
-          const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(accountId, 'openai')
-          if (isTempUnavailable) {
-            logger.debug(`Skipping openai account ${account.name} - temporarily unavailable`)
-            continue
-          }
         }
 
         if (!autoOff && (account.status === 'error' || account.status === 'unauthorized')) {
           continue
         }
 
-        // 检查模型支持（与 _isOpenAIModelSupported 对齐，含公开别名与 Redis 字符串解析）
         if (requestedModel) {
-          const modelSupported = this._isOpenAIModelSupported(account, 'openai', requestedModel)
+          const modelSupported = this._isOpenAIModelSupported(account, 'openai', requestedModel, precomputedCandidates)
           if (!modelSupported) {
             logger.debug(`Skipping OpenAI account ${account.name} - doesn't support model ${requestedModel}`)
             continue
           }
         }
 
-        availableAccounts.push({
-          ...account,
-          accountId: account.id,
-          accountType: 'openai',
-          priority: parseInt(account.priority) || 50,
-          lastUsedAt: account.lastUsedAt || '0',
-        })
+        openaiCandidates.push({ account, accountId, autoOff })
       }
+    }
+
+    const openaiTempMap =
+      openaiCandidates.some(({ autoOff }) => !autoOff) &&
+      typeof upstreamErrorHelper.batchIsTempUnavailable === 'function'
+        ? await upstreamErrorHelper.batchIsTempUnavailable(
+            openaiCandidates
+              .filter(({ autoOff }) => !autoOff)
+              .map(({ accountId }) => ({ accountId, accountType: 'openai' })),
+          )
+        : null
+
+    for (const { account, accountId, autoOff } of openaiCandidates) {
+      if (!autoOff) {
+        const isTempUnavailable = openaiTempMap
+          ? Boolean(openaiTempMap.get(`openai:${accountId}`))
+          : await upstreamErrorHelper.isTempUnavailable(accountId, 'openai')
+        if (isTempUnavailable) {
+          logger.debug(`Skipping openai account ${account.name} - temporarily unavailable`)
+          continue
+        }
+      }
+      availableAccounts.push({
+        ...account,
+        accountId: account.id,
+        accountType: 'openai',
+        priority: parseInt(account.priority) || 50,
+        lastUsedAt: account.lastUsedAt || '0',
+      })
     }
 
     // 获取所有 OpenAI-Responses 账户（共享池）
     const openaiResponsesAccounts = await openaiResponsesAccountService.getAllAccounts()
+    const responsesCandidates = []
     for (const account of openaiResponsesAccounts) {
       if (exclusiveMemberIds.has(account.id || account.accountId)) {
         continue
       }
-      // [人工决策-2026-06-02 23:30:05] apikey 开关 ON：暴力打，跳过上游错误类自动暂停（status error/限流/temp）；
-      // 手动停用(isActive/schedulable)、订阅过期、预算(方案甲)为硬约束仍校验；默认支持所有模型
       if (
         isAutoProtectionDisabled(account) &&
         (account.isActive === true || account.isActive === 'true') &&
         isSchedulable(account.schedulable) &&
         (account.accountType === 'shared' || !account.accountType)
       ) {
-        // 订阅/预算硬门（单一判定，开关不豁免）
         const budgetBlock = this._openaiResponsesBudgetBlocked(account)
         if (budgetBlock) {
           logger.debug(`Skipping OpenAI-Responses account ${account.name} - ${budgetBlock}`)
           continue
         }
-        if (!this._isOpenAIModelSupported(account, 'openai-responses', requestedModel)) {
+        if (!this._isOpenAIModelSupported(account, 'openai-responses', requestedModel, precomputedCandidates)) {
           logger.debug(`Skipping OpenAI-Responses account ${account.name} - model not allowed: ${requestedModel}`)
           continue
         }
-        const maxConcurrentAuto = Number(account.maxConcurrentTasks) || 0
-        if (maxConcurrentAuto > 0) {
-          const currentConcurrency = await redis.getOpenaiResponsesAccountConcurrency(account.id)
-          if (currentConcurrency >= maxConcurrentAuto) {
-            logger.debug(
-              `Skipping OpenAI-Responses account ${account.name} - concurrency full ${currentConcurrency}/${maxConcurrentAuto}`,
-            )
-            continue
-          }
-        }
-        availableAccounts.push({
-          ...account,
-          accountId: account.id,
-          accountType: 'openai-responses',
-          priority: parseInt(account.priority) || 50,
-          lastUsedAt: account.lastUsedAt || '0',
-        })
+        responsesCandidates.push({ account, autoOff: true })
         continue
       }
       if (
@@ -667,7 +673,6 @@ class UnifiedOpenAIScheduler {
         account.status !== 'error' &&
         (account.accountType === 'shared' || !account.accountType)
       ) {
-        // 检查 rateLimitStatus 或 status === 'rateLimited'
         const hasRateLimitFlag = this._hasRateLimitFlag(account.rateLimitStatus) || account.status === 'rateLimited'
         const schedulable = isSchedulable(account.schedulable)
 
@@ -678,12 +683,9 @@ class UnifiedOpenAIScheduler {
 
         let isRateLimitCleared
         if (hasRateLimitFlag) {
-          // 区分正常限流和历史遗留数据
           if (this._hasRateLimitFlag(account.rateLimitStatus)) {
-            // 有 rateLimitStatus，走正常清理逻辑
             isRateLimitCleared = await openaiResponsesAccountService.checkAndClearRateLimit(account.id)
           } else {
-            // 只有 status=rateLimited 但没有 rateLimitStatus，是历史遗留数据，直接清除
             await openaiResponsesAccountService.updateAccount(account.id, {
               status: 'active',
               schedulable: 'true',
@@ -706,42 +708,67 @@ class UnifiedOpenAIScheduler {
           }
         }
 
-        const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(account.id, 'openai-responses')
-        if (isTempUnavailable) {
-          logger.debug(`Skipping openai-responses account ${account.name} - temporarily unavailable`)
-          continue
-        }
-
-        // 订阅/预算硬门（单一判定，开关不豁免）
         const budgetBlock = this._openaiResponsesBudgetBlocked(account)
         if (budgetBlock) {
           logger.debug(`Skipping OpenAI-Responses account ${account.name} - ${budgetBlock}`)
           continue
         }
 
-        if (!this._isOpenAIModelSupported(account, 'openai-responses', requestedModel)) {
+        if (!this._isOpenAIModelSupported(account, 'openai-responses', requestedModel, precomputedCandidates)) {
           logger.debug(`Skipping OpenAI-Responses account ${account.name} - model not allowed: ${requestedModel}`)
           continue
         }
-        const maxConcurrent = Number(account.maxConcurrentTasks) || 0
-        if (maxConcurrent > 0) {
-          const currentConcurrency = await redis.getOpenaiResponsesAccountConcurrency(account.id)
-          if (currentConcurrency >= maxConcurrent) {
-            logger.debug(
-              `Skipping OpenAI-Responses account ${account.name} - concurrency full ${currentConcurrency}/${maxConcurrent}`,
-            )
-            continue
-          }
-        }
-
-        availableAccounts.push({
-          ...account,
-          accountId: account.id,
-          accountType: 'openai-responses',
-          priority: parseInt(account.priority) || 50,
-          lastUsedAt: account.lastUsedAt || '0',
-        })
+        responsesCandidates.push({ account, autoOff: false })
       }
+    }
+
+    const responsesTempMap =
+      responsesCandidates.some(({ autoOff }) => !autoOff) &&
+      typeof upstreamErrorHelper.batchIsTempUnavailable === 'function'
+        ? await upstreamErrorHelper.batchIsTempUnavailable(
+            responsesCandidates
+              .filter(({ autoOff }) => !autoOff)
+              .map(({ account }) => ({ accountId: account.id, accountType: 'openai-responses' })),
+          )
+        : null
+
+    const responsesConcTargets = responsesCandidates
+      .filter(({ account }) => (Number(account.maxConcurrentTasks) || 0) > 0)
+      .map(({ account }) => `openai_responses_account:${account.id}`)
+    const responsesConcMap =
+      responsesConcTargets.length > 0 && typeof redis.batchGetConcurrency === 'function'
+        ? await redis.batchGetConcurrency(responsesConcTargets)
+        : null
+
+    for (const { account, autoOff } of responsesCandidates) {
+      if (!autoOff) {
+        const isTempUnavailable = responsesTempMap
+          ? Boolean(responsesTempMap.get(`openai-responses:${account.id}`))
+          : await upstreamErrorHelper.isTempUnavailable(account.id, 'openai-responses')
+        if (isTempUnavailable) {
+          logger.debug(`Skipping openai-responses account ${account.name} - temporarily unavailable`)
+          continue
+        }
+      }
+      const maxConcurrent = Number(account.maxConcurrentTasks) || 0
+      if (maxConcurrent > 0) {
+        const currentConcurrency = responsesConcMap
+          ? (responsesConcMap.get(`openai_responses_account:${account.id}`) ?? 0)
+          : await redis.getOpenaiResponsesAccountConcurrency(account.id)
+        if (currentConcurrency >= maxConcurrent) {
+          logger.debug(
+            `Skipping OpenAI-Responses account ${account.name} - concurrency full ${currentConcurrency}/${maxConcurrent}`,
+          )
+          continue
+        }
+      }
+      availableAccounts.push({
+        ...account,
+        accountId: account.id,
+        accountType: 'openai-responses',
+        priority: parseInt(account.priority) || 50,
+        lastUsedAt: account.lastUsedAt || '0',
+      })
     }
 
     return availableAccounts
@@ -832,10 +859,12 @@ class UnifiedOpenAIScheduler {
         if (account.status === 'error' || account.status === 'unauthorized') {
           return false
         }
-        // 检查并清除过期的限流状态
-        const isRateLimitCleared = await openaiResponsesAccountService.checkAndClearRateLimit(accountId)
-        if (this._isRateLimited(account.rateLimitStatus) && !isRateLimitCleared) {
-          return false
+        // 仅在账号带限流标记时检查并清除过期的限流状态，避免正常粘性命中多余 Redis 调用
+        if (this._isRateLimited(account.rateLimitStatus) || account.status === 'rateLimited') {
+          const isRateLimitCleared = await openaiResponsesAccountService.checkAndClearRateLimit(accountId)
+          if (this._isRateLimited(account.rateLimitStatus) && !isRateLimitCleared) {
+            return false
+          }
         }
 
         const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(accountId, accountType)
@@ -892,6 +921,12 @@ class UnifiedOpenAIScheduler {
   async _extendSessionMappingTTL(sessionHash) {
     sessionHash = scopeRouteSession(sessionHash)
     try {
+      const ttlHours = appConfig.session.stickyTtlHours
+      const { renewalThresholdMinutes } = appConfig.session
+      if (!renewalThresholdMinutes) {
+        return true
+      }
+
       const client = redis.getClientSafe()
       const key = RedisKeys.session.unifiedOpenaiMapping(sessionHash)
       const remainingTTL = await client.ttl(key)
@@ -900,12 +935,6 @@ class UnifiedOpenAIScheduler {
         return false
       }
       if (remainingTTL === -1) {
-        return true
-      }
-
-      const ttlHours = appConfig.session.stickyTtlHours
-      const { renewalThresholdMinutes } = appConfig.session
-      if (!renewalThresholdMinutes) {
         return true
       }
 
@@ -1011,18 +1040,25 @@ class UnifiedOpenAIScheduler {
     }
   }
 
-  // 检查账户是否处于限流状态
-  async isAccountRateLimited(accountId) {
+  // 检查账户是否处于限流状态（支持传入已加载账户避免重复 HGETALL+解密）
+  async isAccountRateLimited(accountId, preloadedAccount = null) {
     try {
-      const account = await openaiAccountService.getAccount(accountId)
+      const account = preloadedAccount || (await openaiAccountService.getAccount(accountId))
       if (!account) {
         return false
       }
 
       if (this._isRateLimited(account.rateLimitStatus)) {
+        const rateLimitResetAt =
+          account.rateLimitResetAt ||
+          (typeof account.rateLimitStatus === 'object' ? account.rateLimitStatus.rateLimitResetAt : null)
+        const rateLimitedAt =
+          account.rateLimitedAt ||
+          (typeof account.rateLimitStatus === 'object' ? account.rateLimitStatus.rateLimitedAt : null)
+
         // 如果有具体的重置时间，使用它
-        if (account.rateLimitResetAt) {
-          const resetTime = new Date(account.rateLimitResetAt).getTime()
+        if (rateLimitResetAt) {
+          const resetTime = new Date(rateLimitResetAt).getTime()
           const now = Date.now()
           const isStillLimited = now < resetTime
 
@@ -1037,8 +1073,8 @@ class UnifiedOpenAIScheduler {
         }
 
         // 如果没有具体的重置时间，使用默认的1小时
-        if (account.rateLimitedAt) {
-          const limitedAt = new Date(account.rateLimitedAt).getTime()
+        if (rateLimitedAt) {
+          const limitedAt = new Date(rateLimitedAt).getTime()
           const now = Date.now()
           const limitDuration = 60 * 60 * 1000 // 1小时
           return now < limitedAt + limitDuration

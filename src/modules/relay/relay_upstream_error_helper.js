@@ -1,8 +1,10 @@
+import crypto from 'node:crypto'
 import { logger } from '../../common/logger.js'
-import { HttpError } from '../../common/http_result.js'
+import { HttpError, badRequest } from '../../common/http_result.js'
 import { recordAuthFailureAlert } from './relay_auth_failure_alert.js'
 import { normalizeTempUnavailablePolicyFromAccountData } from './relay_temp_unavailable_policy.js'
-import { RedisKeys, TTL } from '../../infra/redis_key.js'
+import { RedisKeys, TTL, LIMITS } from '../../infra/redis_key.js'
+import { RedisLua } from '../../infra/redis_lua.js'
 import { RATE_LIMITED_MODEL_FAMILIES } from './relay_model_helper.js'
 import { createRequire } from 'node:module'
 import { parseRetryAfterMilliseconds } from '../../common/retry_after.js'
@@ -88,6 +90,7 @@ const getRelayConfigService = () => {
 // 账号类型 -> 主数据 key builder（收口到 RedisKeys.accounts，hash 存储，hgetall 可读）
 const ACCOUNT_KEY_BUILDER_BY_TYPE = {
   'claude-official': RedisKeys.accounts.claude,
+  'claude-oauth': RedisKeys.accounts.claude,
   claude: RedisKeys.accounts.claude,
   'claude-console': RedisKeys.accounts.claudeConsole,
   ccr: RedisKeys.accounts.ccr,
@@ -96,7 +99,9 @@ const ACCOUNT_KEY_BUILDER_BY_TYPE = {
   gemini: RedisKeys.accounts.gemini,
   'gemini-api': RedisKeys.accounts.geminiApi,
   'azure-openai': RedisKeys.accounts.azureOpenai,
+  azure_openai: RedisKeys.accounts.azureOpenai,
   droid: RedisKeys.accounts.droid,
+  grok: RedisKeys.accounts.grok,
 }
 
 // JSON 字符串存储（client.get + JSON.parse）的账号类型 key builder
@@ -498,7 +503,463 @@ export const buildErrorContext = (raw) => {
   }
 }
 
-// 记录错误历史到 Redis List
+const GLOBAL_HMGET_BATCH_SIZE = 500
+const ACCOUNT_INFO_BATCH_SIZE = 200
+const PER_ACCOUNT_BACKFILL_LIMIT = 500
+const GLOBAL_CLEAR_BATCH_SIZE = 200
+
+const canonicalizeAccountType = (accountType) => {
+  const normalized = String(accountType || '')
+    .trim()
+    .toLowerCase()
+  if (normalized === 'claude' || normalized === 'claude-oauth') {
+    return 'claude-official'
+  }
+  if (normalized === 'azure_openai') {
+    return 'azure-openai'
+  }
+  return normalized
+}
+
+const matchesAccountType = (entryType, filterType) => {
+  if (!filterType) {
+    return true
+  }
+  return canonicalizeAccountType(entryType) === canonicalizeAccountType(filterType)
+}
+
+const normalizeStatusFilter = (status) => {
+  const raw = String(status ?? '').trim()
+  if (!raw) {
+    return ''
+  }
+  const lower = raw.toLowerCase()
+  if (lower === '4xx' || lower === '5xx') {
+    return lower
+  }
+  if (/^\d{3}$/.test(raw)) {
+    const code = Number(raw)
+    if (code >= 100 && code <= 599) {
+      return String(code)
+    }
+  }
+  throw badRequest('status 参数仅支持三位状态码或 4xx / 5xx')
+}
+
+const matchesStatusFilter = (statusValue, statusFilter) => {
+  if (!statusFilter) {
+    return true
+  }
+  const numeric = Number(statusValue)
+  if (!Number.isFinite(numeric)) {
+    return false
+  }
+  if (statusFilter === '4xx') {
+    return numeric >= 400 && numeric < 500
+  }
+  if (statusFilter === '5xx') {
+    return numeric >= 500 && numeric < 600
+  }
+  return numeric === Number(statusFilter)
+}
+
+const matchesErrorTypeFilter = (entryErrorType, filterErrorType) => {
+  if (!filterErrorType) {
+    return true
+  }
+  const normalizedEntry = String(entryErrorType || '')
+    .trim()
+    .toLowerCase()
+  const normalizedFilter = String(filterErrorType || '')
+    .trim()
+    .toLowerCase()
+  if (normalizedFilter === 'unauthorized' || normalizedFilter === 'auth_error') {
+    return normalizedEntry === 'auth_error' || normalizedEntry === 'unauthorized'
+  }
+  return normalizedEntry === normalizedFilter
+}
+
+const normalizeGlobalErrorRecord = (raw, fallbackAccountType = '', fallbackAccountId = '') => {
+  if (!raw || typeof raw !== 'object' || !raw.time) {
+    return null
+  }
+  const accountType = String(raw.accountType || fallbackAccountType || '')
+  const accountId = String(raw.accountId || fallbackAccountId || '')
+  const status = raw.status !== undefined && raw.status !== null ? Number(raw.status) : null
+  const normalizedStatus = Number.isFinite(status) ? status : (raw.status ?? null)
+  return {
+    id: String(raw.id || ''),
+    accountId,
+    accountType,
+    time: String(raw.time),
+    status: normalizedStatus,
+    errorType: String(raw.errorType || classifyError(normalizedStatus) || 'unknown'),
+    context: raw.context && typeof raw.context === 'object' ? raw.context : null,
+  }
+}
+
+const parseGlobalErrorRecord = (rawJson) => {
+  if (!rawJson || typeof rawJson !== 'string') {
+    return null
+  }
+  try {
+    return normalizeGlobalErrorRecord(JSON.parse(rawJson))
+  } catch {
+    return null
+  }
+}
+
+const writeGlobalErrorHistoryEntry = async (client, recordObj, payload, ttlSeconds, onlyIfAbsent = false) => {
+  if (typeof client.eval !== 'function') {
+    return 0
+  }
+  const parsedScore = Date.parse(recordObj.time)
+  const scoreMs = Number.isFinite(parsedScore) ? parsedScore : Date.now()
+  return client.eval(
+    RedisLua.upstream.appendErrorHistoryGlobal,
+    2,
+    RedisKeys.upstream.errorHistoryAllIndex,
+    RedisKeys.upstream.errorHistoryAllItems,
+    recordObj.id,
+    String(scoreMs),
+    payload,
+    String(LIMITS.errorHistoryAll),
+    String(ttlSeconds),
+    onlyIfAbsent ? '1' : '0',
+  )
+}
+
+const batchHmgetGlobalItems = async (client, ids) => {
+  if (!ids.length) {
+    return []
+  }
+  const results = []
+  for (let i = 0; i < ids.length; i += GLOBAL_HMGET_BATCH_SIZE) {
+    const chunk = ids.slice(i, i + GLOBAL_HMGET_BATCH_SIZE)
+    const values = await client.hmget(RedisKeys.upstream.errorHistoryAllItems, ...chunk)
+    for (const value of values) {
+      results.push(value)
+    }
+  }
+  return results
+}
+
+const scanKeysWithFallback = async (redis, client, pattern) => {
+  if (typeof redis.scanKeys === 'function') {
+    return redis.scanKeys(pattern)
+  }
+  const found = []
+  const seen = new Set()
+  let cursor = '0'
+  do {
+    const [nextCursor, keys] = await client.scan(cursor, 'MATCH', pattern, 'COUNT', 200)
+    cursor = nextCursor
+    for (const key of keys) {
+      if (!seen.has(key)) {
+        seen.add(key)
+        found.push(key)
+      }
+    }
+  } while (cursor !== '0')
+  return found
+}
+
+const parsePerAccountHistoryKey = (key) => {
+  const prefix = `${ERROR_HISTORY_PREFIX}:`
+  if (!key || !key.startsWith(prefix)) {
+    return null
+  }
+  const rest = key.slice(prefix.length)
+  const sepIndex = rest.indexOf(':')
+  if (sepIndex <= 0 || sepIndex >= rest.length - 1) {
+    return null
+  }
+  return {
+    accountType: rest.slice(0, sepIndex),
+    accountId: rest.slice(sepIndex + 1),
+  }
+}
+
+const buildAccountLookupKey = (accountType, accountId) => `${canonicalizeAccountType(accountType)}:${accountId}`
+
+const batchFetchAccountInfoMap = async (client, items) => {
+  const map = new Map()
+  const uniquePairs = []
+  const seenKeys = new Set()
+
+  for (const item of items) {
+    if (!item?.accountId || !item?.accountType) {
+      continue
+    }
+    const lookupKey = buildAccountLookupKey(item.accountType, item.accountId)
+    if (!seenKeys.has(lookupKey)) {
+      seenKeys.add(lookupKey)
+      uniquePairs.push({
+        lookupKey,
+        accountType: item.accountType,
+        accountId: item.accountId,
+      })
+    }
+  }
+
+  if (uniquePairs.length === 0) {
+    return map
+  }
+
+  const hashTargets = []
+  const jsonTargets = []
+  for (const pair of uniquePairs) {
+    const canonicalType = canonicalizeAccountType(pair.accountType)
+    const jsonBuilder =
+      JSON_ACCOUNT_KEY_BUILDER_BY_TYPE[pair.accountType] || JSON_ACCOUNT_KEY_BUILDER_BY_TYPE[canonicalType]
+    if (jsonBuilder) {
+      jsonTargets.push({ ...pair, redisKey: jsonBuilder(pair.accountId) })
+      continue
+    }
+    const hashBuilder = ACCOUNT_KEY_BUILDER_BY_TYPE[pair.accountType] || ACCOUNT_KEY_BUILDER_BY_TYPE[canonicalType]
+    if (hashBuilder) {
+      hashTargets.push({ ...pair, redisKey: hashBuilder(pair.accountId) })
+    } else {
+      map.set(pair.lookupKey, { accountName: '', accountExists: false })
+    }
+  }
+
+  for (let i = 0; i < hashTargets.length; i += ACCOUNT_INFO_BATCH_SIZE) {
+    const chunk = hashTargets.slice(i, i + ACCOUNT_INFO_BATCH_SIZE)
+    const pipeline = client.pipeline()
+    for (const target of chunk) {
+      pipeline.exists(target.redisKey)
+      pipeline.hget(target.redisKey, 'name')
+    }
+    const rows = await pipeline.exec()
+    if (!rows) {
+      continue
+    }
+    for (let j = 0; j < chunk.length; j++) {
+      const [existsErr, existsVal] = rows[j * 2] || []
+      const [nameErr, nameVal] = rows[j * 2 + 1] || []
+      const exists = !existsErr && Number(existsVal) === 1
+      const accountName = !nameErr && typeof nameVal === 'string' ? nameVal : ''
+      map.set(chunk[j].lookupKey, {
+        accountName: exists ? accountName : '',
+        accountExists: exists,
+      })
+    }
+  }
+
+  for (let i = 0; i < jsonTargets.length; i += ACCOUNT_INFO_BATCH_SIZE) {
+    const chunk = jsonTargets.slice(i, i + ACCOUNT_INFO_BATCH_SIZE)
+    const pipeline = client.pipeline()
+    for (const target of chunk) {
+      pipeline.get(target.redisKey)
+    }
+    const rows = await pipeline.exec()
+    if (!rows) {
+      continue
+    }
+    for (let j = 0; j < chunk.length; j++) {
+      const [err, raw] = rows[j] || []
+      if (err || !raw) {
+        map.set(chunk[j].lookupKey, { accountName: '', accountExists: false })
+        continue
+      }
+      let accountName = ''
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed.name === 'string') {
+          accountName = parsed.name
+        }
+      } catch {
+        // 忽略 JSON 解析异常，仅标记账户存在
+      }
+      map.set(chunk[j].lookupKey, { accountName, accountExists: true })
+    }
+  }
+
+  return map
+}
+
+const GLOBAL_ERROR_HISTORY_KEY_PREFIX = RedisKeys.upstream.errorHistoryAllIndex.replace(/:index$/, '')
+const GLOBAL_ERROR_HISTORY_MIGRATED_KEY = `${GLOBAL_ERROR_HISTORY_KEY_PREFIX}:migrated:v1`
+const GLOBAL_ERROR_HISTORY_CLEARED_AT_KEY = `${GLOBAL_ERROR_HISTORY_KEY_PREFIX}:cleared_at`
+
+let globalBackfillDone = false
+let pendingGlobalBackfill = null
+
+const parseClearedAtMs = (raw) => {
+  const num = Number(raw)
+  return Number.isFinite(num) && num > 0 ? num : 0
+}
+
+// 重置进程内回填状态（用于测试模拟进程重启或隔离）
+export const resetGlobalErrorHistoryBackfillState = () => {
+  globalBackfillDone = false
+  pendingGlobalBackfill = null
+}
+
+// 从存量单账户 error_history:{accountType}:{accountId} 按需幂等回填全局错误索引
+export const backfillGlobalErrorHistoryFromPerAccount = async () => {
+  if (pendingGlobalBackfill) {
+    return pendingGlobalBackfill
+  }
+
+  pendingGlobalBackfill = (async () => {
+    const redis = getRedis()
+    const client = redis.getClientSafe()
+    const limits = getHistoryLimits()
+    const cutoffMs = Date.now() - limits.ttlSeconds * 1000
+    const clearedAtMsBefore = parseClearedAtMs(await client.get(GLOBAL_ERROR_HISTORY_CLEARED_AT_KEY))
+    const keys = await scanKeysWithFallback(redis, client, RedisKeys.upstream.errorHistoryPattern)
+    const parsedKeys = keys
+      .map((key) => {
+        const parsed = parsePerAccountHistoryKey(key)
+        return parsed ? { key, ...parsed } : null
+      })
+      .filter(Boolean)
+
+    if (parsedKeys.length === 0) {
+      await client.set(GLOBAL_ERROR_HISTORY_MIGRATED_KEY, '1')
+      globalBackfillDone = true
+      return { imported: 0, scannedAccounts: 0, scannedEntries: 0 }
+    }
+
+    const candidates = []
+    let scannedEntries = 0
+
+    for (let i = 0; i < parsedKeys.length; i += 50) {
+      const chunk = parsedKeys.slice(i, i + 50)
+      const pipeline = client.pipeline()
+      for (const item of chunk) {
+        pipeline.lrange(item.key, 0, PER_ACCOUNT_BACKFILL_LIMIT - 1)
+      }
+      const lists = await pipeline.exec()
+      if (!Array.isArray(lists) || lists.length !== chunk.length) {
+        throw new Error('Failed to read per-account error history batch during global backfill')
+      }
+
+      for (let j = 0; j < chunk.length; j++) {
+        const [err, entries] = lists[j] || []
+        if (err) {
+          throw err
+        }
+        if (!Array.isArray(entries)) {
+          continue
+        }
+        const { accountType, accountId } = chunk[j]
+        for (let idx = 0; idx < entries.length; idx++) {
+          let parsed
+          try {
+            parsed = JSON.parse(entries[idx])
+          } catch {
+            continue
+          }
+          if (!parsed || !parsed.time) {
+            continue
+          }
+          const scoreMs = Date.parse(parsed.time)
+          if (
+            !Number.isFinite(scoreMs) ||
+            scoreMs < cutoffMs ||
+            (clearedAtMsBefore > 0 && scoreMs <= clearedAtMsBefore)
+          ) {
+            continue
+          }
+          scannedEntries += 1
+          const id = parsed.id ? String(parsed.id) : `legacy:${accountType}:${accountId}:${parsed.time}:${idx}`
+          const recordObj = normalizeGlobalErrorRecord(
+            {
+              ...parsed,
+              id,
+              accountType,
+              accountId,
+            },
+            accountType,
+            accountId,
+          )
+          if (recordObj) {
+            candidates.push({ scoreMs, recordObj })
+          }
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      await client.set(GLOBAL_ERROR_HISTORY_MIGRATED_KEY, '1')
+      globalBackfillDone = true
+      return { imported: 0, scannedAccounts: parsedKeys.length, scannedEntries }
+    }
+
+    const clearedAtMsAfter = parseClearedAtMs(await client.get(GLOBAL_ERROR_HISTORY_CLEARED_AT_KEY))
+    const effectiveClearedAtMs = Math.max(clearedAtMsBefore, clearedAtMsAfter)
+
+    const deduped = new Map()
+    for (const candidate of candidates) {
+      if (effectiveClearedAtMs > 0 && candidate.scoreMs <= effectiveClearedAtMs) {
+        continue
+      }
+      if (!deduped.has(candidate.recordObj.id)) {
+        deduped.set(candidate.recordObj.id, candidate)
+      }
+    }
+    const ordered = [...deduped.values()].sort((a, b) => a.scoreMs - b.scoreMs).slice(-LIMITS.errorHistoryAll)
+
+    let imported = 0
+    for (const item of ordered) {
+      const written = await writeGlobalErrorHistoryEntry(
+        client,
+        item.recordObj,
+        JSON.stringify(item.recordObj),
+        limits.ttlSeconds,
+        true,
+      )
+      if (Number(written) === 1) {
+        imported += 1
+      }
+    }
+
+    await client.set(GLOBAL_ERROR_HISTORY_MIGRATED_KEY, '1')
+    globalBackfillDone = true
+    logger.info(
+      `[ErrorHistory] Global backfill: imported=${imported}, accounts=${parsedKeys.length}, scanned=${ordered.length}`,
+    )
+    return { imported, scannedAccounts: parsedKeys.length, scannedEntries }
+  })().finally(() => {
+    pendingGlobalBackfill = null
+  })
+
+  return pendingGlobalBackfill
+}
+
+const ensureGlobalErrorHistoryBackfilled = async (client) => {
+  if (globalBackfillDone) {
+    return
+  }
+  const migratedFlag = await client.get(GLOBAL_ERROR_HISTORY_MIGRATED_KEY)
+  if (migratedFlag === '1') {
+    globalBackfillDone = true
+    return
+  }
+  await backfillGlobalErrorHistoryFromPerAccount()
+}
+
+const matchesGlobalSearchKeyword = (item, lowerSearch, accountInfoMap) => {
+  const info = accountInfoMap?.get(buildAccountLookupKey(item.accountType, item.accountId))
+  const fields = [
+    info?.accountName,
+    item.accountId,
+    item.accountType,
+    canonicalizeAccountType(item.accountType),
+    item.context?.message,
+    item.context?.model,
+    item.context?.url,
+    item.context?.path,
+    item.context?.apiKeyName,
+    item.context?.reason,
+  ]
+  return fields.some((value) => value && String(value).toLowerCase().includes(lowerSearch))
+}
+
+// 记录错误历史到 Redis List，并同步写入跨账户全局索引
 export const recordErrorHistory = async (accountId, accountType, statusCode, errorType, context = null) => {
   // 账号错误收集开关（默认开启）：关闭时不写入错误历史
   // fail-open：读取开关异常时按"开启"处理，保持默认采集行为，不因开关读取失败而丢错误
@@ -516,7 +977,10 @@ export const recordErrorHistory = async (accountId, accountType, statusCode, err
     const redisKey = RedisKeys.upstream.errorHistory(accountType, accountId)
     const limits = getHistoryLimits()
 
-    const entry = JSON.stringify({
+    const recordObj = {
+      id: crypto.randomUUID(),
+      accountId: String(accountId || ''),
+      accountType: String(accountType || ''),
       time: new Date().toISOString(),
       status: statusCode,
       // errorType 缺省时按状态码兜底分类（流式 end 处补记历史会传 null）
@@ -537,15 +1001,249 @@ export const recordErrorHistory = async (accountId, accountType, statusCode, err
                   : undefined,
           }
         : null,
-    })
+    }
+    const entry = JSON.stringify(recordObj)
 
     const pipeline = client.pipeline()
     pipeline.lpush(redisKey, entry)
     pipeline.ltrim(redisKey, 0, limits.maxEntries - 1)
     pipeline.expire(redisKey, limits.ttlSeconds)
     await pipeline.exec()
+
+    // 全局写入失败仅打 warn 日志，不阻断单账户错误历史记录
+    try {
+      await writeGlobalErrorHistoryEntry(client, recordObj, entry, limits.ttlSeconds, false)
+    } catch (globalErr) {
+      logger.warn(
+        `[ErrorHistory] Failed to record global error history for ${accountType}:${accountId}: ${globalErr.message}`,
+      )
+    }
   } catch (err) {
     logger.warn(`[ErrorHistory] Failed to record error history for ${accountId}: ${err.message}`)
+  }
+}
+
+// 跨账户全局错误历史汇总查询（支持时间范围/平台/账户/状态码/错误类型/关键词筛选与统计聚合）
+export const queryGlobalErrorHistory = async ({
+  page = 1,
+  pageSize = 20,
+  accountType = '',
+  accountId = '',
+  status = '',
+  errorType = '',
+  search = '',
+  startTime = '',
+  endTime = '',
+  sortOrder = 'desc',
+} = {}) => {
+  const pageNum = Number(page)
+  const pageSizeNum = Number(pageSize)
+  if (!Number.isInteger(pageNum) || pageNum < 1) {
+    throw badRequest('page 参数必须为正整数')
+  }
+  if (!Number.isInteger(pageSizeNum) || pageSizeNum < 1 || pageSizeNum > 100) {
+    throw badRequest('pageSize 参数必须在 1 到 100 之间')
+  }
+  if (sortOrder !== 'desc' && sortOrder !== 'asc') {
+    throw badRequest('sortOrder 仅支持 desc 或 asc')
+  }
+
+  let minScore = '-inf'
+  let maxScore = '+inf'
+  if (startTime) {
+    const startMs = Date.parse(startTime)
+    if (!Number.isFinite(startMs)) {
+      throw badRequest('startTime 格式无效')
+    }
+    minScore = startMs
+  }
+  if (endTime) {
+    const endMs = Date.parse(endTime)
+    if (!Number.isFinite(endMs)) {
+      throw badRequest('endTime 格式无效')
+    }
+    maxScore = endMs
+  }
+  if (typeof minScore === 'number' && typeof maxScore === 'number' && minScore > maxScore) {
+    throw badRequest('开始时间不能晚于结束时间')
+  }
+
+  const normalizedStatus = normalizeStatusFilter(status)
+  const trimmedAccountType = typeof accountType === 'string' ? accountType.trim() : ''
+  const trimmedAccountId = typeof accountId === 'string' ? accountId.trim() : ''
+  const trimmedErrorType = typeof errorType === 'string' ? errorType.trim() : ''
+  const trimmedSearch = typeof search === 'string' ? search.trim() : ''
+  const lowerSearch = trimmedSearch.toLowerCase()
+
+  try {
+    const redis = getRedis()
+    const client = redis.getClientSafe()
+    const indexKey = RedisKeys.upstream.errorHistoryAllIndex
+
+    if (!globalBackfillDone) {
+      try {
+        await ensureGlobalErrorHistoryBackfilled(client)
+      } catch (backfillErr) {
+        logger.warn(`[ErrorHistory] On-demand global backfill failed: ${backfillErr.message}`)
+      }
+    }
+
+    const ids =
+      sortOrder === 'asc'
+        ? await client.zrangebyscore(indexKey, minScore, maxScore)
+        : await client.zrevrangebyscore(indexKey, maxScore, minScore)
+
+    const rawValues = await batchHmgetGlobalItems(client, ids)
+    const parsedRecords = rawValues.map((raw) => parseGlobalErrorRecord(raw)).filter(Boolean)
+
+    // 先做廉价精确/分类筛选，减少关键词搜索时需补读的账户数
+    const preFiltered = parsedRecords.filter((item) => {
+      if (trimmedAccountType && !matchesAccountType(item.accountType, trimmedAccountType)) {
+        return false
+      }
+      if (trimmedAccountId && item.accountId !== trimmedAccountId) {
+        return false
+      }
+      if (normalizedStatus && !matchesStatusFilter(item.status, normalizedStatus)) {
+        return false
+      }
+      if (trimmedErrorType && !matchesErrorTypeFilter(item.errorType, trimmedErrorType)) {
+        return false
+      }
+      return true
+    })
+
+    let searchAccountInfoMap = null
+    if (lowerSearch && preFiltered.length > 0) {
+      searchAccountInfoMap = await batchFetchAccountInfoMap(client, preFiltered)
+    }
+
+    const filtered = []
+    const affectedAccounts = new Set()
+    const byStatus = {}
+    const byPlatform = {}
+    const byErrorType = {}
+
+    for (const item of preFiltered) {
+      if (lowerSearch && !matchesGlobalSearchKeyword(item, lowerSearch, searchAccountInfoMap)) {
+        continue
+      }
+      filtered.push(item)
+
+      if (item.accountId) {
+        affectedAccounts.add(buildAccountLookupKey(item.accountType, item.accountId))
+      }
+      if (item.status !== null && item.status !== undefined && item.status !== '') {
+        const statusKey = String(item.status)
+        byStatus[statusKey] = (byStatus[statusKey] || 0) + 1
+      }
+      const platformKey = canonicalizeAccountType(item.accountType) || 'unknown'
+      byPlatform[platformKey] = (byPlatform[platformKey] || 0) + 1
+      const errorTypeKey = item.errorType || 'unknown'
+      byErrorType[errorTypeKey] = (byErrorType[errorTypeKey] || 0) + 1
+    }
+
+    const total = filtered.length
+    const totalPages = total === 0 ? 0 : Math.ceil(total / pageSizeNum)
+    const start = (pageNum - 1) * pageSizeNum
+    const pageItems = filtered.slice(start, start + pageSizeNum)
+
+    // 仅对当前页去重的 (accountType, accountId) 补全账户名称与存活状态；已查过则直接复用
+    const pageAccountInfoMap =
+      searchAccountInfoMap || (pageItems.length > 0 ? await batchFetchAccountInfoMap(client, pageItems) : new Map())
+
+    const enrichedItems = pageItems.map((item) => {
+      const info = pageAccountInfoMap.get(buildAccountLookupKey(item.accountType, item.accountId))
+      return {
+        ...item,
+        accountName: info?.accountExists ? info.accountName : '',
+        accountExists: Boolean(info?.accountExists),
+      }
+    })
+
+    return {
+      items: enrichedItems,
+      pagination: {
+        page: pageNum,
+        pageSize: pageSizeNum,
+        total,
+        totalPages,
+      },
+      summary: {
+        totalCount: total,
+        affectedAccountCount: affectedAccounts.size,
+        byStatus,
+        byPlatform,
+        byErrorType,
+      },
+    }
+  } catch (error) {
+    if (error instanceof HttpError) {
+      throw error
+    }
+    logger.error('[ErrorHistory] Failed to query global error history:', error)
+    throw new HttpError(500, 'Failed to get global error history', { expose: false })
+  }
+}
+
+// 清空跨账户全局错误汇总（支持全量或按平台清理，不影响单账户独立明细）
+export const clearGlobalErrorHistory = async ({ accountType = '' } = {}) => {
+  const trimmedAccountType = typeof accountType === 'string' ? accountType.trim() : ''
+  try {
+    const redis = getRedis()
+    const client = redis.getClientSafe()
+    const indexKey = RedisKeys.upstream.errorHistoryAllIndex
+    const itemsKey = RedisKeys.upstream.errorHistoryAllItems
+
+    if (!trimmedAccountType) {
+      if (pendingGlobalBackfill) {
+        await pendingGlobalBackfill.catch(() => {})
+      }
+      const deletedCount = await client.zcard(indexKey)
+      const clearedAtMs = Date.now()
+      await client.del(indexKey, itemsKey)
+      // 持久化迁移标记与清空水位，重启后不再自动回填旧存量
+      await client.set(GLOBAL_ERROR_HISTORY_MIGRATED_KEY, '1')
+      await client.set(GLOBAL_ERROR_HISTORY_CLEARED_AT_KEY, String(clearedAtMs))
+      globalBackfillDone = true
+      return { clearedAll: true, deletedCount }
+    }
+
+    // 按平台清空前先确保迁移完成，避免重启后回填把已清空平台的旧记录重新搬回
+    if (!globalBackfillDone) {
+      await ensureGlobalErrorHistoryBackfilled(client)
+    }
+
+    const ids = await client.zrange(indexKey, 0, -1)
+    if (ids.length === 0) {
+      return { clearedAll: false, accountType: canonicalizeAccountType(trimmedAccountType), deletedCount: 0 }
+    }
+
+    const rawValues = await batchHmgetGlobalItems(client, ids)
+    const idsToDelete = []
+    for (let i = 0; i < ids.length; i++) {
+      const parsed = parseGlobalErrorRecord(rawValues[i])
+      if (parsed && matchesAccountType(parsed.accountType, trimmedAccountType)) {
+        idsToDelete.push(ids[i])
+      }
+    }
+
+    for (let i = 0; i < idsToDelete.length; i += GLOBAL_CLEAR_BATCH_SIZE) {
+      const chunk = idsToDelete.slice(i, i + GLOBAL_CLEAR_BATCH_SIZE)
+      const pipeline = client.pipeline()
+      pipeline.zrem(indexKey, ...chunk)
+      pipeline.hdel(itemsKey, ...chunk)
+      await pipeline.exec()
+    }
+
+    return {
+      clearedAll: false,
+      accountType: canonicalizeAccountType(trimmedAccountType),
+      deletedCount: idsToDelete.length,
+    }
+  } catch (error) {
+    logger.error('[ErrorHistory] Failed to clear global error history:', error)
+    throw new HttpError(500, 'Failed to clear global error history', { expose: false })
   }
 }
 
@@ -750,6 +1448,54 @@ export const isTempUnavailable = async (accountId, accountType) => {
   } catch (error) {
     logger.error(`[UpstreamError] Failed to check temp unavailable status for ${accountId}:`, error)
     return false
+  }
+}
+
+// 批量检查账户是否临时不可用（单次 pipeline TTL，消除调度循环串行 RTT）
+// entries: Array<{ accountId: string, accountType: string }>
+// 返回 Map<`${accountType}:${accountId}`, boolean>
+export const batchIsTempUnavailable = async (entries) => {
+  const result = new Map()
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return result
+  }
+  try {
+    const redis = getRedis()
+    const client = redis.getClientSafe()
+    if (!client || typeof client.pipeline !== 'function') {
+      for (const { accountId, accountType } of entries) {
+        result.set(`${accountType}:${accountId}`, await isTempUnavailable(accountId, accountType))
+      }
+      return result
+    }
+    const pipeline = client.pipeline()
+    const keys = entries.map(({ accountId, accountType }) => RedisKeys.upstream.tempUnavailable(accountType, accountId))
+    for (const key of keys) {
+      pipeline.ttl(key)
+    }
+    const ttls = await pipeline.exec()
+    const staleKeys = []
+    for (let i = 0; i < entries.length; i++) {
+      const { accountId, accountType } = entries[i]
+      const [err, ttl] = ttls[i] || []
+      const mapKey = `${accountType}:${accountId}`
+      if (err || ttl === -2) {
+        result.set(mapKey, false)
+      } else if (ttl === -1) {
+        staleKeys.push(keys[i])
+        result.set(mapKey, false)
+      } else {
+        result.set(mapKey, ttl > 0)
+      }
+    }
+    if (staleKeys.length > 0) {
+      logger.warn(` [UpstreamError] Found ${staleKeys.length} temp_unavailable key(s) without TTL, auto-clearing`)
+      client.del(...staleKeys).catch(() => {})
+    }
+    return result
+  } catch (error) {
+    logger.error('[UpstreamError] Failed to batch check temp unavailable status:', error)
+    return result
   }
 }
 

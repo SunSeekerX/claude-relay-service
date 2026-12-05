@@ -24,7 +24,24 @@ router.post(
   '/config',
   authenticateAdmin,
   asyncRoute('保存webhook配置失败', async (req) => {
-    const config = await webhookConfigService.saveConfig(parseObjectBody(req.body, 'Webhook 配置'))
+    const { enabled, notificationTypes, retrySettings, quotaWarningSettings } = parseObjectBody(
+      req.body,
+      'Webhook 配置',
+    )
+    const payload = {}
+    if (enabled !== undefined) {
+      payload.enabled = enabled
+    }
+    if (notificationTypes !== undefined) {
+      payload.notificationTypes = notificationTypes
+    }
+    if (retrySettings !== undefined) {
+      payload.retrySettings = retrySettings
+    }
+    if (quotaWarningSettings !== undefined) {
+      payload.quotaWarningSettings = quotaWarningSettings
+    }
+    const config = await webhookConfigService.saveConfig(payload)
     return ok({ config }, 'Webhook配置已保存')
   }),
 )

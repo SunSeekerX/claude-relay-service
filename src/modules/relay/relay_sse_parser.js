@@ -49,23 +49,81 @@ export const parseSSELine = (line) => {
   }
 }
 
+const SSE_BOUNDARY_RE = /\r\n\r\n|\r\n\n|\n\r\n|\n\n|\r\r/g
+
 // data 字段允许省略冒号后的空格；同一事件的多行 data 必须合并后解析。
 export const parseSSEEvent = (frame) => {
   let name = ''
-  const dataLines = []
-  for (const line of frame.split(/\r\n|\n|\r/)) {
-    if (line.startsWith('event:')) {
-      name = line.slice(6).trim()
-    } else if (line.startsWith('data:')) {
-      const value = line.slice(5)
-      dataLines.push(value.startsWith(' ') ? value.slice(1) : value)
+  let firstData = null
+  let dataLines = null
+  const len = frame.length
+  const hasCR = frame.indexOf('\r') !== -1
+  let start = 0
+  if (!hasCR) {
+    // 热路径：标准 LF 分隔 SSE（使用 V8 SIMD indexOf('\n')）
+    while (start < len) {
+      let end = frame.indexOf('\n', start)
+      if (end === -1) {
+        end = len
+      }
+      if (end > start) {
+        const firstCode = frame.charCodeAt(start)
+        if (firstCode === 100 && frame.startsWith('data:', start)) {
+          const valStart = start + 5 < end && frame.charCodeAt(start + 5) === 32 ? start + 6 : start + 5
+          const value = frame.slice(valStart, end)
+          if (firstData === null) {
+            firstData = value
+          } else {
+            if (dataLines === null) {
+              dataLines = [firstData]
+            }
+            dataLines.push(value)
+          }
+        } else if (firstCode === 101 && frame.startsWith('event:', start)) {
+          name = frame.slice(start + 6, end).trim()
+        }
+      }
+      start = end + 1
+    }
+  } else {
+    while (start < len) {
+      let end = start
+      while (end < len) {
+        const ch = frame.charCodeAt(end)
+        if (ch === 10 || ch === 13) {
+          break
+        }
+        end += 1
+      }
+      if (end > start) {
+        const firstCode = frame.charCodeAt(start)
+        if (firstCode === 100 && frame.startsWith('data:', start)) {
+          const valStart = start + 5 < end && frame.charCodeAt(start + 5) === 32 ? start + 6 : start + 5
+          const value = frame.slice(valStart, end)
+          if (firstData === null) {
+            firstData = value
+          } else {
+            if (dataLines === null) {
+              dataLines = [firstData]
+            }
+            dataLines.push(value)
+          }
+        } else if (firstCode === 101 && frame.startsWith('event:', start)) {
+          name = frame.slice(start + 6, end).trim()
+        }
+      }
+      if (end < len && frame.charCodeAt(end) === 13 && end + 1 < len && frame.charCodeAt(end + 1) === 10) {
+        start = end + 2
+      } else {
+        start = end + 1
+      }
     }
   }
-  const raw = dataLines.join('\n')
-  if (dataLines.length === 0) {
+  if (firstData === null) {
     return { type: 'event', name }
   }
-  if (raw.trim() === '[DONE]') {
+  const raw = dataLines === null ? firstData : dataLines.join('\n')
+  if (raw === '[DONE]' || raw.trim() === '[DONE]') {
     return { type: 'done', name }
   }
   try {
@@ -87,6 +145,7 @@ export class IncrementalSSEParser {
     this.pendingLength = 0
     this.tail = ''
     this.decoder = new StringDecoder('utf8')
+    this._hasBinaryPending = false
   }
 
   /**
@@ -100,7 +159,15 @@ export class IncrementalSSEParser {
 
   // 返回含原始分隔符的完整事件，供出站改写复用同一个字节解码和分帧规则。
   feedFrames(chunk) {
-    return this._takeFrames(this.decoder.write(typeof chunk === 'string' ? Buffer.from(chunk) : chunk))
+    if (typeof chunk === 'string') {
+      if (this._hasBinaryPending) {
+        this._hasBinaryPending = false
+        return this._takeFrames(this.decoder.end() + chunk)
+      }
+      return this._takeFrames(chunk)
+    }
+    this._hasBinaryPending = true
+    return this._takeFrames(this.decoder.write(chunk))
   }
 
   _flushSmallParts() {
@@ -148,29 +215,54 @@ export class IncrementalSSEParser {
     }
     // 最长分隔符为四字符；只重看前一分片末尾三字符，不重扫累计事件。
     const prefixLength = this.tail.length
-    const scanned = this.tail + text
-    // DEC_20260905_155232
-    const boundary = /\r\n\r\n|\r\n\n|\n\r\n|\n\n|\r\r/g
-    let match
+    const scanned = prefixLength === 0 ? text : this.tail + text
     let consumed = 0
-    while ((match = boundary.exec(scanned))) {
-      const end = match.index + match[0].length - prefixLength
-      const part = text.slice(consumed, end)
-      if (this.pendingLength === 0) {
-        if (part.length > 64 * 1024 * 1024) {
-          throw new Error('SSE event exceeds the buffer limit')
+
+    // 热路径：标准 LF 分隔 SSE（无 \r）使用 SIMD indexOf('\n\n') 替代全局正则
+    if (text.indexOf('\r') === -1 && (prefixLength === 0 || this.tail.indexOf('\r') === -1)) {
+      let searchPos = 0
+      let idx
+      while ((idx = scanned.indexOf('\n\n', searchPos)) !== -1) {
+        const end = idx + 2 - prefixLength
+        const part = consumed === 0 && end === text.length ? text : text.slice(consumed, end)
+        if (this.pendingLength === 0) {
+          if (part.length > 64 * 1024 * 1024) {
+            throw new Error('SSE event exceeds the buffer limit')
+          }
+          frames.push(part)
+          this.tail = ''
+        } else {
+          this._append(part)
+          frames.push(this._takePending())
         }
-        frames.push(part)
-        this.tail = ''
-      } else {
-        this._append(part)
-        frames.push(this._takePending())
+        consumed = end
+        searchPos = idx + 2
       }
-      consumed = end
+    } else {
+      // DEC_20260905_155232
+      SSE_BOUNDARY_RE.lastIndex = 0
+      let match
+      while ((match = SSE_BOUNDARY_RE.exec(scanned))) {
+        const end = match.index + match[0].length - prefixLength
+        const part = text.slice(consumed, end)
+        if (this.pendingLength === 0) {
+          if (part.length > 64 * 1024 * 1024) {
+            throw new Error('SSE event exceeds the buffer limit')
+          }
+          frames.push(part)
+          this.tail = ''
+        } else {
+          this._append(part)
+          frames.push(this._takePending())
+        }
+        consumed = end
+      }
     }
-    const remaining = text.slice(consumed)
-    this._append(remaining)
-    this.tail = (this.tail + remaining).slice(-3)
+    if (consumed < text.length) {
+      const remaining = consumed === 0 ? text : text.slice(consumed)
+      this._append(remaining)
+      this.tail = (this.tail + remaining).slice(-3)
+    }
     return frames
   }
 

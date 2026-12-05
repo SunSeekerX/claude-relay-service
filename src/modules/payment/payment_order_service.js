@@ -10,8 +10,9 @@ import { providerRepository } from './payment_provider_repository.js'
 import { paymentAudit } from './payment_audit.js'
 import * as rules from './payment_rules.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
+import { appendChangeHistory } from '../apikey/apikey_change_history_service.js'
 // 支付用例编排（入站端口实现）：下单、确认支付、履约、查单补单、过期、退款。
-// 履约直接走 balanceLedger.credit（独立预付费余额账本），不碰 quotaCardService、不碰 totalCostLimit。
+// 履约直接走 balanceLedger.applyChange（独立预付费余额账本），不碰 quotaCardService、不碰 totalCostLimit。
 // 幂等三重保障：订单状态机 Lua CAS + balanceLedger 的 refId 幂等 + COMPLETED 快速返回。
 
 const { ORDER_STATUS } = rules
@@ -24,17 +25,6 @@ const RESERVATION_ORPHAN_GRACE_MS = 60000
 class PaymentOrderService {
   _genOutTradeNo() {
     return `P${Date.now().toString(36)}${crypto.randomBytes(4).toString('hex')}`.toUpperCase()
-  }
-
-  // 被充值的 key 自动转预付费
-  // [人工决策-2026-06-02 21:32:07] 充值落到指定 API Key，且被充值即视为 prepaid（余额>0 才放行、
-  // 耗尽即停）；prepaid key 只看余额、不看 totalCostLimit。依据：本轮对话用户选"指定 API Key 额度"
-  // + "继续"采纳推荐。若改为显式开关或两者取严，改这里及 auth/recordUsage 的接入处。
-  async _ensurePrepaid(apiKeyId) {
-    // 先记基线、后切 prepaid（顺序关键）：若先切 billingMode，「已是 prepaid、baseline 未写」的
-    // 窗口里余额读取会按 baseline=0 把历史 usage:cost:total 全算成 prepaid 消费，刚充值即被 402
-    await balanceLedger.setBaselineIfAbsent(apiKeyId)
-    await redis.client.hset(RedisKeys.apiKey.byId(apiKeyId), 'billingMode', 'prepaid')
   }
 
   // 取渠道实例的解密 config（无实例返回空）
@@ -259,14 +249,14 @@ class PaymentOrderService {
 
   // 确认支付并履约（webhook / verify / 误关单复活 共用）。幂等。
   // 可从 pending / expired / cancelled → paid（后两者=上游已付、本地曾误关或取消后到账）。
-  async confirmPayment(order, { paidAmount = null, tradeNo = '' } = {}) {
+  async confirmPayment(order, { paidAmount = null, tradeNo = '', operator = '', operatorType = '' } = {}) {
     if (paidAmount !== null && paidAmount > 0 && !this._amountMatches(paidAmount, order.payAmount)) {
       logger.error(`[payment] amount mismatch order=${order.id} paid=${paidAmount} expect=${order.payAmount}`)
       throw new Error('支付金额不匹配')
     }
     // 已 paid/completed：只履约
     if (order.status === ORDER_STATUS.COMPLETED || order.status === ORDER_STATUS.PAID) {
-      return this.fulfillOrder(order.id)
+      return this.fulfillOrder(order.id, { operator, operatorType })
     }
     const paidFields = {
       paidAt: new Date().toISOString(),
@@ -304,11 +294,11 @@ class PaymentOrderService {
         throw new Error(`订单状态不可确认支付: ${latest ? latest.status : 'missing'}`)
       }
     }
-    return this.fulfillOrder(order.id)
+    return this.fulfillOrder(order.id, { operator, operatorType })
   }
 
   // 履约：入账到预付费余额。三重幂等。
-  async fulfillOrder(orderId) {
+  async fulfillOrder(orderId, { operator = '', operatorType = '' } = {}) {
     const order = await orderRepository.getById(orderId)
     if (!order) {
       throw new Error('订单不存在')
@@ -322,15 +312,30 @@ class PaymentOrderService {
     // paid 履约前 ensure 日预留（幂等 HSET）：失败则抛错，不 credit、不进 completed，
     // 订单保持 paid，cron 扫 paid 索引会再试，直到预留写上再履约
     await this._ensureInstanceDailyReservation(order)
-    // 入账（幂等：refId=orderId，重复调用不重复加）
-    const balance = await balanceLedger.credit(order.apiKeyId, order.quotaAmount, order.id, {
-      orderId: order.id,
+    const quotaAmount = Number(order.quotaAmount)
+    const receipt = await balanceLedger.applyChange(order.apiKeyId, quotaAmount, order.id, {
+      fingerprint: JSON.stringify({ orderId: order.id, amount: quotaAmount }),
+      allowPrepaidSwitch: true,
+      meta: { orderId: order.id },
+      history: {
+        id: `payment:${order.id}:credit`,
+        action: 'prepaid_credit',
+        source: 'payment_order',
+        operator: operator || order.manualCompletedBy || order.userId || '用户',
+        operatorType: operatorType || (order.manualCompletedBy ? 'admin' : order.userId ? 'user' : 'system'),
+        meta: {
+          orderId: order.id,
+          outTradeNo: order.outTradeNo || '',
+          paymentType: order.paymentType || '',
+          payAmount: Number(order.payAmount || 0),
+        },
+      },
     })
-    // 被充值的 key 转预付费
-    await this._ensurePrepaid(order.apiKeyId)
+    const { balance } = receipt
     // PAID -> COMPLETED
+    const completedAt = new Date().toISOString()
     const cas = await orderRepository.casStatus(order.id, ORDER_STATUS.PAID, ORDER_STATUS.COMPLETED, {
-      completedAt: new Date().toISOString(),
+      completedAt,
     })
     if (cas === 1) {
       await paymentAudit.record(order.id, 'ORDER_FULFILLED', {
@@ -410,7 +415,7 @@ class PaymentOrderService {
     }
     if (order.status === ORDER_STATUS.PAID) {
       await paymentAudit.record(orderId, 'ORDER_MANUAL_FULFILL', { reason: trimmedReason }, operator)
-      await this.fulfillOrder(orderId)
+      await this.fulfillOrder(orderId, { operator, operatorType: 'admin' })
       const updated = await orderRepository.getById(orderId)
       return { fulfilled: updated.status === ORDER_STATUS.COMPLETED, order: updated }
     }
@@ -427,6 +432,8 @@ class PaymentOrderService {
     await this.confirmPayment(order, {
       paidAmount: order.payAmount,
       tradeNo: tradeNo || order.tradeNo || `MANUAL:${operator}`,
+      operator,
+      operatorType: 'admin',
     })
     await orderRepository.setFields(orderId, {
       manualCompletedBy: operator,
@@ -1023,6 +1030,31 @@ class PaymentOrderService {
       )
     } catch (auditError) {
       logger.error('[payment] audit record failed:', auditError)
+    }
+    if (transitioned === 1 && reversed > 0 && order.apiKeyId) {
+      try {
+        const afterBalance = await balanceLedger.get(order.apiKeyId)
+        const beforeBalance = Math.round((afterBalance + reversed) * 1e6) / 1e6
+        await appendChangeHistory(order.apiKeyId, {
+          id: `payment:${order.id}:refund`,
+          time: new Date().toISOString(),
+          action: 'prepaid_refund',
+          source: 'payment_order',
+          operator: operator || 'admin',
+          operatorType: 'admin',
+          keySnapshot: { name: order.apiKeyName || '', userId: order.userId || '' },
+          before: { balance: beforeBalance },
+          after: { balance: afterBalance },
+          delta: { amount: -reversed },
+          meta: {
+            orderId: order.id,
+            outTradeNo: order.outTradeNo || '',
+            refundAmount: actualRefundAmount,
+          },
+        })
+      } catch (historyError) {
+        logger.warn(`[payment] change history record failed for refund order=${order.id}:`, historyError)
+      }
     }
     logger.info(`[payment] refunded order=${order.id} amount=${actualRefundAmount} reversedQuota=${reversed}`)
     return { success: true, refundAmount: actualRefundAmount, reversedQuota: reversed }

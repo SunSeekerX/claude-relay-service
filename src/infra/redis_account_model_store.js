@@ -27,8 +27,55 @@ export const attach = (redisClient) => {
   redisClient.getAccountModelStates = async (type) => {
     const name = storageNames[type]
     const prefix = RedisKeys.accounts[name]('')
-    const keys = await redisClient.scanKeys(RedisKeys.accounts[`${name}Pattern`])
-    const ids = keys.map((key) => key.slice(prefix.length)).filter((id) => id !== 'index' && !id.includes(':'))
+    const indexKey = RedisKeys.accounts[`${name}Index`]
+    const pattern = RedisKeys.accounts[`${name}Pattern`]
+    const extractRegex = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(.+)$`)
+
+    let ids
+    if (indexKey && typeof redisClient.getAllIdsByIndex === 'function') {
+      ids = (await redisClient.getAllIdsByIndex(indexKey, pattern, extractRegex)).filter(
+        (id) => id && id !== 'index' && !id.includes(':'),
+      )
+    } else {
+      const keys = await redisClient.scanKeys(pattern)
+      ids = keys.map((key) => key.slice(prefix.length)).filter((id) => id !== 'index' && !id.includes(':'))
+    }
+    if (ids.length === 0) {
+      return []
+    }
+
+    const keys = ids.map((id) => RedisKeys.accounts[name](id))
+    if (type === 'bedrock' && typeof redisClient.batchGetChunked === 'function') {
+      const rawList = await redisClient.batchGetChunked(keys)
+      const accounts = []
+      for (let i = 0; i < ids.length; i++) {
+        if (!rawList[i]) {
+          continue
+        }
+        try {
+          const parsed = JSON.parse(rawList[i])
+          if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+            accounts.push({ ...parsed, id: ids[i] })
+          }
+        } catch {
+          // 忽略损坏 JSON
+        }
+      }
+      return accounts
+    }
+
+    if (type !== 'bedrock' && typeof redisClient.batchHgetallChunked === 'function') {
+      const rawList = await redisClient.batchHgetallChunked(keys)
+      const accounts = []
+      for (let i = 0; i < ids.length; i++) {
+        const raw = rawList[i]
+        if (raw && Object.keys(raw).length > 0) {
+          accounts.push({ ...raw, id: ids[i] })
+        }
+      }
+      return accounts
+    }
+
     const accounts = []
     for (let index = 0; index < ids.length; index += 8) {
       accounts.push(

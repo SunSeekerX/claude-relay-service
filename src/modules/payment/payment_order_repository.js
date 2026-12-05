@@ -13,11 +13,123 @@ const OUTTRADE_KEY = (outTradeNo) => RedisKeys.payment.orderOuttrade(outTradeNo)
 
 // 状态索引全集合（list/rebuild 用）
 const ALL_STATUSES = ['pending', 'paid', 'completed', 'expired', 'cancelled', 'failed', 'refunding', 'refunded']
+// 仅真正完成付款的订单状态才计入实付金额与净实付（排除 pending / expired / cancelled / failed）
+const PAID_ORDER_STATUSES = new Set(['paid', 'completed', 'refunding', 'refunded'])
 
 const NUMERIC_FIELDS = ['quotaAmount', 'price', 'payAmount', 'feeRate', 'paidAmount', 'refundedAmount']
 
 // 管道单批条数上限（防单次 pipeline 过大）
 const PIPELINE_CHUNK = 200
+const MAX_EXPORT_ROWS = 5000
+
+const SEARCH_FIELDS = [
+  'id',
+  'outTradeNo',
+  'tradeNo',
+  'apiKeyId',
+  'apiKeyName',
+  'userId',
+  'subject',
+  'manualCompletedBy',
+]
+
+const round2 = (value) => Math.round((Number(value) || 0) * 100) / 100
+
+const createEmptySummary = () => ({
+  totalCount: 0,
+  totalPayAmount: 0,
+  totalPaidAmount: 0,
+  totalRefundedAmount: 0,
+  netPayAmount: 0,
+  totalQuotaAmount: 0,
+})
+
+const accumulateSummary = (acc, order) => {
+  acc.totalCount += 1
+  acc.totalPayAmount += Number(order.payAmount) || 0
+  if (PAID_ORDER_STATUSES.has(order.status)) {
+    const paidAmount = Number(order.paidAmount)
+    const effectivePaid = Number.isFinite(paidAmount) && paidAmount > 0 ? paidAmount : Number(order.payAmount) || 0
+    acc.totalPaidAmount += effectivePaid
+  }
+  acc.totalRefundedAmount += Number(order.refundedAmount) || 0
+  acc.totalQuotaAmount += Number(order.quotaAmount) || 0
+}
+
+const finalizeSummary = (acc) => {
+  const totalPaidAmount = round2(acc.totalPaidAmount)
+  const totalRefundedAmount = round2(acc.totalRefundedAmount)
+  return {
+    totalCount: acc.totalCount,
+    totalPayAmount: round2(acc.totalPayAmount),
+    totalPaidAmount,
+    totalRefundedAmount,
+    netPayAmount: round2(totalPaidAmount - totalRefundedAmount),
+    totalQuotaAmount: round2(acc.totalQuotaAmount),
+  }
+}
+
+const parseTimeRange = (startTime, endTime) => {
+  let startMs = null
+  let endMs = null
+  if (startTime) {
+    const parsed = Date.parse(startTime)
+    if (!Number.isFinite(parsed)) {
+      throw new Error('开始时间格式无效')
+    }
+    startMs = parsed
+  }
+  if (endTime) {
+    const parsed = Date.parse(endTime)
+    if (!Number.isFinite(parsed)) {
+      throw new Error('结束时间格式无效')
+    }
+    endMs = parsed
+  }
+  if (startMs !== null && endMs !== null && startMs > endMs) {
+    throw new Error('开始时间不能晚于结束时间')
+  }
+  return {
+    minScore: startMs !== null ? startMs : '-inf',
+    maxScore: endMs !== null ? endMs : '+inf',
+    startMs,
+    endMs,
+  }
+}
+
+const matchesOrderFilters = (order, { status, paymentType, searchLower, startMs, endMs }) => {
+  if (!order) {
+    return false
+  }
+  if (status && order.status !== status) {
+    return false
+  }
+  if (paymentType && order.paymentType !== paymentType) {
+    return false
+  }
+  if (startMs !== null || endMs !== null) {
+    const createdMs = Date.parse(order.createdAt)
+    if (!Number.isFinite(createdMs)) {
+      return false
+    }
+    if (startMs !== null && createdMs < startMs) {
+      return false
+    }
+    if (endMs !== null && createdMs > endMs) {
+      return false
+    }
+  }
+  if (searchLower) {
+    const matched = SEARCH_FIELDS.some((field) => {
+      const value = order[field]
+      return value !== undefined && value !== null && String(value).toLowerCase().includes(searchLower)
+    })
+    if (!matched) {
+      return false
+    }
+  }
+  return true
+}
 
 class OrderRepository {
   // withConfigSnapshot=false（默认）：剥离 providerConfigSnapshot（含渠道密钥），公开读接口绝不返回。
@@ -153,60 +265,259 @@ class OrderRepository {
     await redis.client.hset(ORDER_KEY(orderId), hash)
   }
 
-  // 管理端列表：索引分页；status 过滤按「真实 status 流」做 offset/limit，禁止在原始索引位置上 offset
-  async listAll({ offset = 0, limit = 20, status = '' } = {}) {
+  async _findExactOrder(keyword) {
+    if (!keyword) {
+      return null
+    }
+    const byOutTradeNo = await this.getByOutTradeNo(keyword)
+    if (byOutTradeNo) {
+      return byOutTradeNo
+    }
+    return this.getById(keyword)
+  }
+
+  async _summarizeAllOrders() {
+    const summaryAcc = createEmptySummary()
+    for await (const row of this.iterateOrderFields([
+      'status',
+      'payAmount',
+      'paidAmount',
+      'refundedAmount',
+      'quotaAmount',
+    ])) {
+      accumulateSummary(summaryAcc, {
+        status: row.status,
+        payAmount: parseFloat(row.payAmount || 0),
+        paidAmount: parseFloat(row.paidAmount || 0),
+        refundedAmount: parseFloat(row.refundedAmount || 0),
+        quotaAmount: parseFloat(row.quotaAmount || 0),
+      })
+    }
+    return finalizeSummary(summaryAcc)
+  }
+
+  // 管理端列表：无高级筛选时沿用高速索引分页；有高级筛选时支持精确单号直查与时间窗口分片检索
+  async listAll({
+    offset = 0,
+    limit = 20,
+    status = '',
+    paymentType = '',
+    search = '',
+    startTime = '',
+    endTime = '',
+  } = {}) {
     const safeOffset = Math.max(0, Number(offset) || 0)
     const safeLimit = Math.min(Math.max(1, Number(limit) || 20), 200)
-    if (status) {
-      // 空索引但有订单 → 重建
-      let indexCard = await redis.client.zcard(IDX_STATUS(status))
-      if (indexCard === 0) {
-        const allCount = await redis.client.zcard(IDX_CREATED)
-        if (allCount > 0) {
-          await this.rebuildStatusIndexes()
-          indexCard = await redis.client.zcard(IDX_STATUS(status))
-        }
-      }
-      // 单次遍历索引：统计真实匹配数(total)、跳过 safeOffset 个真实匹配后取 safeLimit 条
-      // 扫描中禁止 zrem（会左移后续下标导致跳项）；漂移收集后扫完再 heal
-      const page = []
-      let matchedTotal = 0
-      let scanFrom = 0
-      const drifts = []
-      const BATCH = PIPELINE_CHUNK
-      while (scanFrom < indexCard) {
-        const ids = await redis.client.zrevrange(IDX_STATUS(status), scanFrom, scanFrom + BATCH - 1)
-        if (!ids.length) {
-          break
-        }
-        scanFrom += ids.length
-        const loaded = await this._loadOrdersByIds(ids)
-        const byId = new Map(loaded.map((order) => [order.id, order]))
-        for (const id of ids) {
-          const order = byId.get(id)
-          if (order && order.status === status) {
-            if (matchedTotal >= safeOffset && page.length < safeLimit) {
-              page.push(order)
-            }
-            matchedTotal += 1
-          } else {
-            drifts.push({ id, order: order || null })
+    const trimmedStatus = String(status || '').trim()
+    const trimmedPaymentType = String(paymentType || '').trim()
+    const trimmedSearch = String(search || '').trim()
+    const trimmedStart = String(startTime || '').trim()
+    const trimmedEnd = String(endTime || '').trim()
+    const hasAdvancedFilter = Boolean(trimmedPaymentType || trimmedSearch || trimmedStart || trimmedEnd)
+
+    if (!hasAdvancedFilter) {
+      if (trimmedStatus) {
+        // 空索引但有订单 → 重建
+        let indexCard = await redis.client.zcard(IDX_STATUS(trimmedStatus))
+        if (indexCard === 0) {
+          const allCount = await redis.client.zcard(IDX_CREATED)
+          if (allCount > 0) {
+            await this.rebuildStatusIndexes()
+            indexCard = await redis.client.zcard(IDX_STATUS(trimmedStatus))
           }
         }
-      }
-      for (const drift of drifts) {
-        await redis.client.zrem(IDX_STATUS(status), drift.id)
-        if (drift.order && drift.order.status && ALL_STATUSES.includes(drift.order.status)) {
-          const score = drift.order.createdAt ? new Date(drift.order.createdAt).getTime() : Date.now()
-          await redis.client.zadd(IDX_STATUS(drift.order.status), score, drift.id)
+        // 单次遍历索引：统计真实匹配数(total)、跳过 safeOffset 个真实匹配后取 safeLimit 条
+        // 扫描中禁止 zrem（会左移后续下标导致跳项）；漂移收集后扫完再 heal
+        const page = []
+        let matchedTotal = 0
+        let scanFrom = 0
+        const drifts = []
+        const summaryAcc = createEmptySummary()
+        const BATCH = PIPELINE_CHUNK
+        while (scanFrom < indexCard) {
+          const ids = await redis.client.zrevrange(IDX_STATUS(trimmedStatus), scanFrom, scanFrom + BATCH - 1)
+          if (!ids.length) {
+            break
+          }
+          scanFrom += ids.length
+          const loaded = await this._loadOrdersByIds(ids)
+          const byId = new Map(loaded.map((order) => [order.id, order]))
+          for (const id of ids) {
+            const order = byId.get(id)
+            if (order && order.status === trimmedStatus) {
+              accumulateSummary(summaryAcc, order)
+              if (matchedTotal >= safeOffset && page.length < safeLimit) {
+                page.push(order)
+              }
+              matchedTotal += 1
+            } else {
+              drifts.push({ id, order: order || null })
+            }
+          }
+        }
+        for (const drift of drifts) {
+          await redis.client.zrem(IDX_STATUS(trimmedStatus), drift.id)
+          if (drift.order && drift.order.status && ALL_STATUSES.includes(drift.order.status)) {
+            const score = drift.order.createdAt ? new Date(drift.order.createdAt).getTime() : Date.now()
+            await redis.client.zadd(IDX_STATUS(drift.order.status), score, drift.id)
+          }
+        }
+        return {
+          orders: page,
+          total: matchedTotal,
+          offset: safeOffset,
+          limit: safeLimit,
+          summary: finalizeSummary(summaryAcc),
         }
       }
-      return { orders: page, total: matchedTotal, offset: safeOffset, limit: safeLimit }
+      const total = await redis.client.zcard(IDX_CREATED)
+      const ids = await redis.client.zrevrange(IDX_CREATED, safeOffset, safeOffset + safeLimit - 1)
+      const orders = await this._loadOrdersByIds(ids)
+      const summary = total > 0 ? await this._summarizeAllOrders() : createEmptySummary()
+      return { orders, total, offset: safeOffset, limit: safeLimit, summary }
     }
-    const total = await redis.client.zcard(IDX_CREATED)
-    const ids = await redis.client.zrevrange(IDX_CREATED, safeOffset, safeOffset + safeLimit - 1)
-    const orders = await this._loadOrdersByIds(ids)
-    return { orders, total, offset: safeOffset, limit: safeLimit }
+
+    const { minScore, maxScore, startMs, endMs } = parseTimeRange(trimmedStart, trimmedEnd)
+    const filters = {
+      status: trimmedStatus,
+      paymentType: trimmedPaymentType,
+      searchLower: trimmedSearch.toLowerCase(),
+      startMs,
+      endMs,
+    }
+
+    if (trimmedSearch) {
+      const exactOrder = await this._findExactOrder(trimmedSearch)
+      if (exactOrder) {
+        if (matchesOrderFilters(exactOrder, filters)) {
+          const summaryAcc = createEmptySummary()
+          accumulateSummary(summaryAcc, exactOrder)
+          return {
+            orders: safeOffset === 0 ? [exactOrder] : [],
+            total: 1,
+            offset: safeOffset,
+            limit: safeLimit,
+            summary: finalizeSummary(summaryAcc),
+          }
+        }
+        return {
+          orders: [],
+          total: 0,
+          offset: safeOffset,
+          limit: safeLimit,
+          summary: createEmptySummary(),
+        }
+      }
+    }
+
+    const page = []
+    let matchedTotal = 0
+    const summaryAcc = createEmptySummary()
+    let scanOffset = 0
+    let hasMore = true
+    while (hasMore) {
+      const ids = await redis.client.zrevrangebyscore(
+        IDX_CREATED,
+        maxScore,
+        minScore,
+        'LIMIT',
+        scanOffset,
+        PIPELINE_CHUNK,
+      )
+      if (!ids.length) {
+        break
+      }
+      scanOffset += ids.length
+      const loaded = await this._loadOrdersByIds(ids)
+      for (const order of loaded) {
+        if (!matchesOrderFilters(order, filters)) {
+          continue
+        }
+        accumulateSummary(summaryAcc, order)
+        if (matchedTotal >= safeOffset && page.length < safeLimit) {
+          page.push(order)
+        }
+        matchedTotal += 1
+      }
+      if (ids.length < PIPELINE_CHUNK) {
+        hasMore = false
+      }
+    }
+
+    return {
+      orders: page,
+      total: matchedTotal,
+      offset: safeOffset,
+      limit: safeLimit,
+      summary: finalizeSummary(summaryAcc),
+    }
+  }
+
+  // 有界对账导出：按筛选条件最多导出 maxRows（默认 5000）条，自动剥离 providerConfigSnapshot
+  async listForExport(
+    { status = '', paymentType = '', search = '', startTime = '', endTime = '' } = {},
+    { maxRows = MAX_EXPORT_ROWS } = {},
+  ) {
+    const safeMaxRows = Math.min(Math.max(1, Number(maxRows) || MAX_EXPORT_ROWS), MAX_EXPORT_ROWS)
+    const trimmedStatus = String(status || '').trim()
+    const trimmedPaymentType = String(paymentType || '').trim()
+    const trimmedSearch = String(search || '').trim()
+    const trimmedStart = String(startTime || '').trim()
+    const trimmedEnd = String(endTime || '').trim()
+    const { minScore, maxScore, startMs, endMs } = parseTimeRange(trimmedStart, trimmedEnd)
+    const filters = {
+      status: trimmedStatus,
+      paymentType: trimmedPaymentType,
+      searchLower: trimmedSearch.toLowerCase(),
+      startMs,
+      endMs,
+    }
+
+    if (trimmedSearch) {
+      const exactOrder = await this._findExactOrder(trimmedSearch)
+      if (exactOrder) {
+        return {
+          orders: matchesOrderFilters(exactOrder, filters) ? [exactOrder] : [],
+          truncated: false,
+          maxRows: safeMaxRows,
+        }
+      }
+    }
+
+    const orders = []
+    let truncated = false
+    let scanOffset = 0
+    let hasMore = true
+    while (hasMore) {
+      const ids = await redis.client.zrevrangebyscore(
+        IDX_CREATED,
+        maxScore,
+        minScore,
+        'LIMIT',
+        scanOffset,
+        PIPELINE_CHUNK,
+      )
+      if (!ids.length) {
+        break
+      }
+      scanOffset += ids.length
+      const loaded = await this._loadOrdersByIds(ids)
+      for (const order of loaded) {
+        if (!matchesOrderFilters(order, filters)) {
+          continue
+        }
+        if (orders.length >= safeMaxRows) {
+          truncated = true
+          break
+        }
+        orders.push(order)
+      }
+      if (truncated || ids.length < PIPELINE_CHUNK) {
+        hasMore = false
+      }
+    }
+
+    return { orders, truncated, maxRows: safeMaxRows }
   }
 
   // 看板/导出：按创建倒序分片遍历，只取指定 hash 字段（pipeline hmget），不一次装全量对象

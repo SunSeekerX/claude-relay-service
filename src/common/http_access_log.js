@@ -403,6 +403,7 @@ export const buildAccessLogPayload = ({
   requestBody,
   responseBody,
   query,
+  includeConsoleDetails = true,
 } = {}) => {
   const status = Number(statusCode) || 0
   const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info'
@@ -417,7 +418,7 @@ export const buildAccessLogPayload = ({
     consoleMeta.key =
       typeof apiKey === 'string' ? apiKey : `${apiKey.name || '?'}(${String(apiKey.id || '').slice(0, 8)})`
   }
-  if (authInfo) {
+  if (authInfo && includeConsoleDetails) {
     consoleMeta.auth = summarizeForLog(authInfo, 'console')
   }
   if (ip) {
@@ -426,54 +427,56 @@ export const buildAccessLogPayload = ({
 
   const safeQuery = typeof query === 'string' ? sanitizeQueryForLog(query) : query
 
-  // 2xx GET 默认不打完整 res/ua/referer，避免管理端列表刷屏
+  // 2xx GET 默认不打完整 res/ua/referer；compact 2xx 跳过 consoleMeta 树构建避免二次遍历大请求体
   const isQuietGet = String(method).toUpperCase() === 'GET' && status < 400
-  if (!isQuietGet) {
-    if (safeQuery) {
-      consoleMeta.query = summarizeForLog(safeQuery, 'console')
-    }
-    if (requestBody && typeof requestBody === 'object' && Object.keys(requestBody).length) {
-      consoleMeta.req = summarizeForLog(requestBody, 'console')
-    }
-    if (responseBody !== undefined) {
-      consoleMeta.res = summarizeForLog(responseBody, 'console')
-    }
-  } else if (responseBody && typeof responseBody === 'object') {
-    // 安静 GET：只留一行摘要（兼容管理信封 { code, msg, data } 与旧 { success, data }）
-    const summary = summarizeForLog(responseBody, 'console')
-    const hasEnvelopeCode = typeof responseBody.code === 'number'
-    const hasSuccess = typeof responseBody.success === 'boolean'
-    if (summary && typeof summary === 'object') {
-      if (summary.data?.models?._summary === 'models') {
-        consoleMeta.res = {
-          ...(hasEnvelopeCode ? { code: responseBody.code } : {}),
-          ...(hasSuccess ? { success: responseBody.success } : {}),
-          models: summary.data.models.count ?? summary.data.models.length,
+  if (includeConsoleDetails) {
+    if (!isQuietGet) {
+      if (safeQuery) {
+        consoleMeta.query = summarizeForLog(safeQuery, 'console')
+      }
+      if (requestBody && typeof requestBody === 'object' && Object.keys(requestBody).length) {
+        consoleMeta.req = summarizeForLog(requestBody, 'console')
+      }
+      if (responseBody !== undefined) {
+        consoleMeta.res = summarizeForLog(responseBody, 'console')
+      }
+    } else if (responseBody && typeof responseBody === 'object') {
+      // 安静 GET：只留一行摘要（兼容管理信封 { code, msg, data } 与旧 { success, data }）
+      const summary = summarizeForLog(responseBody, 'console')
+      const hasEnvelopeCode = typeof responseBody.code === 'number'
+      const hasSuccess = typeof responseBody.success === 'boolean'
+      if (summary && typeof summary === 'object') {
+        if (summary.data?.models?._summary === 'models') {
+          consoleMeta.res = {
+            ...(hasEnvelopeCode ? { code: responseBody.code } : {}),
+            ...(hasSuccess ? { success: responseBody.success } : {}),
+            models: summary.data.models.count ?? summary.data.models.length,
+          }
+        } else if (summary.models?._summary === 'models') {
+          consoleMeta.res = { models: summary.models.count }
+        } else if (Array.isArray(responseBody?.data?.models)) {
+          consoleMeta.res = {
+            ...(hasEnvelopeCode ? { code: responseBody.code } : {}),
+            ...(hasSuccess ? { success: responseBody.success } : {}),
+            models: responseBody.data.models.length,
+          }
+        } else if (hasEnvelopeCode) {
+          const { data } = responseBody
+          const count = Array.isArray(data)
+            ? data.length
+            : data && typeof data === 'object'
+              ? (['items', 'records', 'rows', 'list', 'accounts', 'keys', 'users', 'orders']
+                  .map((key) => (Array.isArray(data[key]) ? data[key].length : null))
+                  .find((len) => len !== null) ?? undefined)
+              : undefined
+          consoleMeta.res = {
+            code: responseBody.code,
+            ...(count !== undefined ? { count } : {}),
+            ...(responseBody.msg && responseBody.msg !== 'Ok' ? { msg: responseBody.msg } : {}),
+          }
+        } else if (hasSuccess) {
+          consoleMeta.res = { success: responseBody.success }
         }
-      } else if (summary.models?._summary === 'models') {
-        consoleMeta.res = { models: summary.models.count }
-      } else if (Array.isArray(responseBody?.data?.models)) {
-        consoleMeta.res = {
-          ...(hasEnvelopeCode ? { code: responseBody.code } : {}),
-          ...(hasSuccess ? { success: responseBody.success } : {}),
-          models: responseBody.data.models.length,
-        }
-      } else if (hasEnvelopeCode) {
-        const { data } = responseBody
-        const count = Array.isArray(data)
-          ? data.length
-          : data && typeof data === 'object'
-            ? (['items', 'records', 'rows', 'list', 'accounts', 'keys', 'users', 'orders']
-                .map((key) => (Array.isArray(data[key]) ? data[key].length : null))
-                .find((len) => len !== null) ?? undefined)
-            : undefined
-        consoleMeta.res = {
-          code: responseBody.code,
-          ...(count !== undefined ? { count } : {}),
-          ...(responseBody.msg && responseBody.msg !== 'Ok' ? { msg: responseBody.msg } : {}),
-        }
-      } else if (hasSuccess) {
-        consoleMeta.res = { success: responseBody.success }
       }
     }
   }

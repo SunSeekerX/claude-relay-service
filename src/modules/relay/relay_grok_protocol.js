@@ -481,31 +481,31 @@ export const isInvalidEncryptedContentError = (statusCode, body) => {
   )
 }
 
-// 剥离 reasoning.encrypted_content 以便同号重试
+// 剥离 reasoning.encrypted_content 以便同号重试（按需写时复制，避免无变更时整包深拷贝）
 export const stripEncryptedReasoningContent = (body) => {
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.input)) {
     return { body, changed: false }
   }
-  const next = JSON.parse(JSON.stringify(body))
-  let changed = false
-  const stripItems = (items) => {
-    if (!Array.isArray(items)) {
-      return items
+  let hasEncrypted = false
+  for (let i = 0; i < body.input.length; i++) {
+    const item = body.input[i]
+    if (item && item.type === 'reasoning' && item.encrypted_content) {
+      hasEncrypted = true
+      break
     }
-    return items.map((item) => {
-      if (item && item.type === 'reasoning' && item.encrypted_content) {
-        changed = true
-        const copy = { ...item }
-        delete copy.encrypted_content
-        return copy
-      }
-      return item
-    })
   }
-  if (Array.isArray(next.input)) {
-    next.input = stripItems(next.input)
+  if (!hasEncrypted) {
+    return { body, changed: false }
   }
-  return { body: next, changed }
+  const nextInput = body.input.map((item) => {
+    if (item && item.type === 'reasoning' && item.encrypted_content) {
+      const copy = { ...item }
+      delete copy.encrypted_content
+      return copy
+    }
+    return item
+  })
+  return { body: { ...body, input: nextInput }, changed: true }
 }
 
 export const videoSessionHash = (requestId, apiKeyId) =>

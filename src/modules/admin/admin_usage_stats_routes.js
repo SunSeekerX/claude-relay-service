@@ -285,11 +285,11 @@ router.get(
     const fallbackModel = fallbackModelMap[platform] || 'unknown'
     const daysCount = Math.min(Math.max(parseInt(days, 10) || 30, 1), 60)
 
-    // 获取概览统计数据
+    // 获取概览统计数据（全平台开启 includeDaily，复用滚动快照避免 30-60 次全库 SCAN）
     const accountUsageStats = await redis.getAccountUsageStats(accountId, accountTypeMap[platform] || null)
     const rollingSnapshot = await redis.getAccountRollingUsage(accountId, {
       fallbackModel,
-      includeDaily: platform === 'grok',
+      includeDaily: true,
     })
     const { dailyHistory: _dailyHistory, ...rollingUsage } = rollingSnapshot
 
@@ -911,20 +911,40 @@ router.get(
     const modelStats = [] // 定义结果数组
 
     if (period === 'custom' && startDate && endDate) {
-      // 自定义日期范围，使用索引
+      // 自定义日期范围：先按 `${keyId}:` 过滤索引成员，仅批量读取当前 Key 所属的模型哈希（避免拉取全站所有 Key）
       const start = new Date(startDate)
       const end = new Date(endDate)
-      const fetchPromises = []
+      const dates = []
       for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-        const dateStr = redis.getDateStringInTimezone(d)
-        fetchPromises.push(
-          getUsageDataByIndex(
-            RedisKeys.usage.keymodelDailyIndex(dateStr),
-            `usage:{keyId}:model:daily:{model}:${dateStr}`,
-            `usage:*:model:daily:*:${dateStr}`,
-          ),
-        )
+        dates.push(redis.getDateStringInTimezone(d))
       }
+      const keyPrefix = `${keyId}:`
+      const fetchPromises = dates.map(async (dateStr) => {
+        const indexKey = RedisKeys.usage.keymodelDailyIndex(dateStr)
+        const members = await _client.smembers(indexKey)
+        if (members.length > 0) {
+          const matchedKeys = []
+          for (const member of members) {
+            if (!member.startsWith(keyPrefix)) {
+              continue
+            }
+            const model = member.slice(keyPrefix.length)
+            matchedKeys.push(`usage:${keyId}:model:daily:${model}:${dateStr}`)
+          }
+          if (matchedKeys.length === 0) {
+            return []
+          }
+          const values = await redis.batchHgetallChunked(matchedKeys)
+          return matchedKeys.flatMap((key, idx) =>
+            values[idx] && Object.keys(values[idx]).length ? [{ key, data: values[idx] }] : [],
+          )
+        }
+        return getUsageDataByIndex(
+          indexKey,
+          `usage:{keyId}:model:daily:{model}:${dateStr}`,
+          `usage:*:model:daily:*:${dateStr}`,
+        )
+      })
       const allResults = await Promise.all(fetchPromises)
       for (const results of allResults) {
         for (const { key, data } of results) {
@@ -969,14 +989,34 @@ router.get(
         }
       }
     } else {
-      // 预设期间，使用索引
+      // 预设期间：先按 `${keyId}:` 过滤索引成员，只拉取当前 Key 的哈希
       let results
       if (period === 'daily') {
-        results = await getUsageDataByIndex(
-          RedisKeys.usage.keymodelDailyIndex(today),
-          `usage:{keyId}:model:daily:{model}:${today}`,
-          `usage:*:model:daily:*:${today}`,
-        )
+        const indexKey = RedisKeys.usage.keymodelDailyIndex(today)
+        const members = await _client.smembers(indexKey)
+        if (members.length > 0) {
+          const keyPrefix = `${keyId}:`
+          const matchedKeys = []
+          for (const member of members) {
+            if (member.startsWith(keyPrefix)) {
+              matchedKeys.push(`usage:${keyId}:model:daily:${member.slice(keyPrefix.length)}:${today}`)
+            }
+          }
+          if (matchedKeys.length > 0) {
+            const values = await redis.batchHgetallChunked(matchedKeys)
+            results = matchedKeys.flatMap((key, idx) =>
+              values[idx] && Object.keys(values[idx]).length ? [{ key, data: values[idx] }] : [],
+            )
+          } else {
+            results = []
+          }
+        } else {
+          results = await getUsageDataByIndex(
+            indexKey,
+            `usage:{keyId}:model:daily:{model}:${today}`,
+            `usage:*:model:daily:*:${today}`,
+          )
+        }
       } else {
         // monthly - 需要月度 keymodel 索引，暂时回退到 SCAN
         const pattern = `usage:${keyId}:model:monthly:*:${currentMonth}`
@@ -1080,22 +1120,21 @@ router.get(
     if (modelStats.length === 0) {
       logger.info(`No detailed model stats found, trying to get aggregate data for API key ${keyId}`)
 
-      // 尝试从API Keys列表中获取usage数据作为备选方案
+      // 仅查询当前单个 API Key 的汇总 usage（替代全量加载所有 5,000+ Key 的 getAllApiKeysFast）
       try {
-        const apiKeys = await apiKeyService.getAllApiKeysFast()
-        const targetApiKey = apiKeys.find((key) => key.id === keyId)
+        const keyUsage = await redis.getUsageStats(keyId)
 
-        if (targetApiKey && targetApiKey.usage) {
-          logger.info(`Found API key usage data from getAllApiKeys for ${keyId}:`, targetApiKey.usage)
+        if (keyUsage) {
+          logger.debug(`Found API key usage data from getUsageStats for ${keyId}`)
 
           // 从汇总数据创建展示条目
           let usageData
           if (period === 'custom' || period === 'daily') {
             // 对于自定义或日统计，使用daily数据或total数据
-            usageData = targetApiKey.usage.daily || targetApiKey.usage.total
+            usageData = keyUsage.daily || keyUsage.total
           } else {
             // 对于月统计，使用monthly数据或total数据
-            usageData = targetApiKey.usage.monthly || targetApiKey.usage.total
+            usageData = keyUsage.monthly || keyUsage.total
           }
 
           if (usageData && usageData.allTokens > 0) {

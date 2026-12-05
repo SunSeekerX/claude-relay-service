@@ -1,5 +1,30 @@
 import { logger } from '../common/logger.js'
 import { getClaudeCliVersion } from '../modules/relay/relay_claude_cli_version.js'
+const BEARER_PREFIX_RE = /^Bearer\s+/i
+
+const extractHeader = (value) => {
+  let candidate = value
+
+  if (Array.isArray(candidate)) {
+    candidate = candidate.find((item) => typeof item === 'string' && item.trim())
+  }
+
+  if (typeof candidate !== 'string') {
+    return ''
+  }
+
+  let trimmed = candidate.trim()
+  if (!trimmed) {
+    return ''
+  }
+
+  if (BEARER_PREFIX_RE.test(trimmed)) {
+    trimmed = trimmed.replace(BEARER_PREFIX_RE, '').trim()
+  }
+
+  return trimmed
+}
+
 /**
  * 浏览器/Chrome插件兜底中间件
  * 专门处理第三方插件的兼容性问题
@@ -8,38 +33,18 @@ export const browserFallbackMiddleware = (req, res, next) => {
   const userAgent = req.headers['user-agent'] || ''
   const origin = req.headers['origin'] || ''
 
-  const extractHeader = (value) => {
-    let candidate = value
-
-    if (Array.isArray(candidate)) {
-      candidate = candidate.find((item) => typeof item === 'string' && item.trim())
-    }
-
-    if (typeof candidate !== 'string') {
-      return ''
-    }
-
-    let trimmed = candidate.trim()
-    if (!trimmed) {
-      return ''
-    }
-
-    if (/^Bearer\s+/i.test(trimmed)) {
-      trimmed = trimmed.replace(/^Bearer\s+/i, '').trim()
-    }
-
-    return trimmed
+  // 检查是否为Chrome插件或浏览器请求（快速路径：非浏览器/插件直接跳过头解析）
+  const isChromeExtension = origin.startsWith('chrome-extension://')
+  const isBrowserRequest = userAgent.includes('Mozilla/') && userAgent.includes('Chrome/')
+  if (!isChromeExtension && !isBrowserRequest) {
+    return next()
   }
 
   const apiKeyHeader = extractHeader(req.headers['x-api-key']) || extractHeader(req.headers['x-goog-api-key'])
   const normalizedKey = extractHeader(req.headers['authorization']) || apiKeyHeader
-
-  // 检查是否为Chrome插件或浏览器请求
-  const isChromeExtension = origin.startsWith('chrome-extension://')
-  const isBrowserRequest = userAgent.includes('Mozilla/') && userAgent.includes('Chrome/')
   const hasApiKey = normalizedKey.startsWith('cr_') // 我们的API Key格式
 
-  if ((isChromeExtension || isBrowserRequest) && hasApiKey) {
+  if (hasApiKey) {
     // 为Chrome插件请求添加特殊标记
     req.isBrowserFallback = true
     req.originalUserAgent = userAgent

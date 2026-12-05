@@ -41,6 +41,7 @@ class RateLimitCleanupService {
     this.cleanupInterval = setInterval(() => {
       this.performCleanup()
     }, this.intervalMs)
+    this.cleanupInterval.unref?.()
   }
 
   /**
@@ -77,20 +78,24 @@ class RateLimitCleanupService {
         tokenRefresh: { checked: 0, refreshed: 0, errors: [] },
       }
 
+      // 本轮周期只加载一次 Claude 与 Console 账户列表，供多阶段复用
+      const claudeAccounts = await redis.getAllClaudeAccounts()
+      const consoleAccounts = await claudeConsoleAccountService.getAllAccounts()
+
       // 清理 OpenAI 账号
       await this.cleanupOpenAIAccounts(results.openai)
 
       // 清理 Claude 账号
-      await this.cleanupClaudeAccounts(results.claude)
+      await this.cleanupClaudeAccounts(results.claude, claudeAccounts)
 
       // 清理 Claude Console 账号
-      await this.cleanupClaudeConsoleAccounts(results.claudeConsole)
+      await this.cleanupClaudeConsoleAccounts(results.claudeConsole, consoleAccounts)
 
       // 清理 Claude Console 配额超限状态
-      await this.cleanupClaudeConsoleQuotaExceeded(results.quotaExceeded)
+      await this.cleanupClaudeConsoleQuotaExceeded(results.quotaExceeded, consoleAccounts)
 
       // 主动刷新等待重置的 Claude 账户 Token（防止 5小时/7天 等待期间 Token 过期）
-      await this.proactiveRefreshClaudeTokens(results.tokenRefresh)
+      await this.proactiveRefreshClaudeTokens(results.tokenRefresh, claudeAccounts)
 
       const totalChecked =
         results.openai.checked + results.claude.checked + results.claudeConsole.checked + results.quotaExceeded.checked
@@ -192,10 +197,10 @@ class RateLimitCleanupService {
   /**
    * 清理 Claude 账号的过期限流
    */
-  async cleanupClaudeAccounts(result) {
+  async cleanupClaudeAccounts(result, preloadedAccounts = null) {
     try {
-      // 使用 Redis 获取账户数据
-      const accounts = await redis.getAllClaudeAccounts()
+      // 使用 Redis 获取账户数据（支持周期内复用）
+      const accounts = preloadedAccounts ?? (await redis.getAllClaudeAccounts())
 
       for (const account of accounts) {
         // 检查是否处于限流状态（兼容对象和字符串格式）
@@ -283,10 +288,10 @@ class RateLimitCleanupService {
   /**
    * 清理 Claude Console 账号的过期限流
    */
-  async cleanupClaudeConsoleAccounts(result) {
+  async cleanupClaudeConsoleAccounts(result, preloadedAccounts = null) {
     try {
-      // 使用服务层获取账户数据
-      const accounts = await claudeConsoleAccountService.getAllAccounts()
+      // 使用服务层获取账户数据（支持周期内复用）
+      const accounts = preloadedAccounts ?? (await claudeConsoleAccountService.getAllAccounts())
 
       for (const account of accounts) {
         // 检查是否处于限流状态（兼容对象和字符串格式）
@@ -351,9 +356,9 @@ class RateLimitCleanupService {
   /**
    * 检查并恢复 Claude Console 账号的配额超限状态
    */
-  async cleanupClaudeConsoleQuotaExceeded(result) {
+  async cleanupClaudeConsoleQuotaExceeded(result, preloadedAccounts = null) {
     try {
-      const accounts = await claudeConsoleAccountService.getAllAccounts()
+      const accounts = preloadedAccounts ?? (await claudeConsoleAccountService.getAllAccounts())
 
       for (const account of accounts) {
         // 检查是否处于配额超限状态
@@ -399,9 +404,9 @@ class RateLimitCleanupService {
    * - 5小时限制自动停止账户（fiveHourAutoStopped=true）
    * 不处理错误状态账户（error/temp_error）
    */
-  async proactiveRefreshClaudeTokens(result) {
+  async proactiveRefreshClaudeTokens(result, preloadedAccounts = null) {
     try {
-      const accounts = await redis.getAllClaudeAccounts()
+      const accounts = preloadedAccounts ?? (await redis.getAllClaudeAccounts())
       const now = Date.now()
       const refreshAheadMs = 30 * 60 * 1000 // 提前30分钟刷新
       const recentRefreshMs = 5 * 60 * 1000 // 5分钟内刷新过则跳过

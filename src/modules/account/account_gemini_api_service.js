@@ -22,7 +22,7 @@ class GeminiApiAccountService {
     this._encryptionKeyCache = null
 
     // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(500)
+    this._decryptCache = new LRUCache(4096)
 
     // 定期清理缓存（每10分钟）
     setInterval(
@@ -31,7 +31,7 @@ class GeminiApiAccountService {
         logger.info('Gemini-API decrypt cache cleanup completed', this._decryptCache.getStats())
       },
       10 * 60 * 1000,
-    )
+    ).unref?.()
   }
 
   // 创建账户
@@ -289,11 +289,13 @@ class GeminiApiAccountService {
     return accounts
   }
 
-  // 标记账户已使用
+  // 标记账户已使用（直写 lastUsedAt，避免全量读解密重写，同时保持同优先级轮转顺序）
   async markAccountUsed(accountId) {
-    await this.updateAccount(accountId, {
-      lastUsedAt: new Date().toISOString(),
-    })
+    const client = redis.getClientSafe()
+    const key = RedisKeys.accounts.geminiApi(accountId)
+    if (await client.exists(key)) {
+      await client.hset(key, 'lastUsedAt', new Date(Date.now()).toISOString())
+    }
   }
 
   // 标记账户限流
@@ -514,8 +516,8 @@ class GeminiApiAccountService {
       return ''
     }
 
-    // 检查缓存
-    const cacheKey = crypto.createHash('sha256').update(text).digest('hex')
+    // 检查缓存（密文含随机 IV，直接作为键，跳过每次热路径 SHA-256）
+    const cacheKey = text
     const cached = this._decryptCache.get(cacheKey)
     if (cached !== undefined) {
       return cached

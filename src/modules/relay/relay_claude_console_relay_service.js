@@ -14,6 +14,7 @@ import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { userMessageQueueService } from '../user/user_message_queue_service.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { createStreamBackpressure, isStreamWritable } from '../../common/stream_helper.js'
+import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
 import { filterForClaude } from './relay_header_filter.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { isAccountDisabledError } from '../../common/error_sanitizer.js'
@@ -235,13 +236,17 @@ class ClaudeConsoleRelayService {
         apiEndpoint = cleanUrl.endsWith('/v1/messages') ? cleanUrl : `${cleanUrl}/v1/messages`
       }
 
-      logger.debug(`Final API endpoint: ${apiEndpoint}`)
-      logger.debug(`[DEBUG] Options passed to relayRequest: ${JSON.stringify(options)}`)
-      logger.debug(`[DEBUG] Client headers received: ${JSON.stringify(clientHeaders)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`Final API endpoint: ${apiEndpoint}`)
+        logger.debug(`[DEBUG] Options passed to relayRequest: ${JSON.stringify(options)}`)
+        logger.debug(`[DEBUG] Client headers received: ${JSON.stringify(clientHeaders)}`)
+      }
 
       // 过滤客户端请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
-      logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      }
 
       // 决定使用的 User-Agent：优先使用账户自定义的，否则透传客户端的，最后才使用默认值
       const userAgent =
@@ -272,6 +277,8 @@ class ClaudeConsoleRelayService {
         requestConfig.httpAgent = proxyAgent
         requestConfig.httpsAgent = proxyAgent
         requestConfig.proxy = false
+      } else {
+        requestConfig.httpsAgent = getHttpsAgentForNonStream()
       }
 
       // 根据 API Key 格式选择认证方式
@@ -285,7 +292,9 @@ class ClaudeConsoleRelayService {
         logger.debug('[DEBUG] Using Authorization Bearer authentication')
       }
 
-      logger.debug(`[DEBUG] Initial headers before beta: ${JSON.stringify(requestConfig.headers, null, 2)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`[DEBUG] Initial headers before beta: ${JSON.stringify(requestConfig.headers, null, 2)}`)
+      }
 
       // 添加beta header如果需要
       if (options.betaHeader) {
@@ -331,19 +340,21 @@ class ClaudeConsoleRelayService {
       // 移除监听器（请求成功完成）
       detachClientDisconnect()
 
-      logger.debug(`Claude Console API response: ${response.status}`)
-      logger.debug(`[DEBUG] Response headers: ${JSON.stringify(response.headers)}`)
-      logger.debug(`[DEBUG] Response data type: ${typeof response.data}`)
-      logger.debug(
-        `[DEBUG] Response data length: ${response.data ? (typeof response.data === 'string' ? response.data.length : JSON.stringify(response.data).length) : 0}`,
-      )
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`Claude Console API response: ${response.status}`)
+        logger.debug(`[DEBUG] Response headers: ${JSON.stringify(response.headers)}`)
+        logger.debug(`[DEBUG] Response data type: ${typeof response.data}`)
+        logger.debug(
+          `[DEBUG] Response data length: ${response.data ? (typeof response.data === 'string' ? response.data.length : JSON.stringify(response.data).length) : 0}`,
+        )
+      }
 
       // 对于错误响应：日志只打脱敏文案；body 用 Anthropic 信封
       // DEC_20260905_161107
       if (response.status < 200 || response.status >= 300) {
         const safeMsg = extractSafeMessage(response.data) || `Claude Console error: ${response.status}`
         logger.error(`Upstream error from ${account?.name || accountId}: status=${response.status} message=${safeMsg}`)
-      } else {
+      } else if (logger.isDebugEnabled?.()) {
         logger.debug(
           `[DEBUG] Response data preview: ${typeof response.data === 'string' ? response.data.substring(0, 200) : JSON.stringify(response.data).substring(0, 200)}`,
         )
@@ -838,7 +849,9 @@ class ClaudeConsoleRelayService {
 
       // 过滤客户端请求头
       const filteredHeaders = this._filterClientHeaders(clientHeaders)
-      logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      if (logger.isDebugEnabled?.()) {
+        logger.debug(`[DEBUG] Filtered client headers: ${JSON.stringify(filteredHeaders)}`)
+      }
 
       // 决定使用的 User-Agent：优先使用账户自定义的，否则透传客户端的，最后才使用默认值
       const userAgent =
@@ -871,6 +884,8 @@ class ClaudeConsoleRelayService {
         requestConfig.httpAgent = proxyAgent
         requestConfig.httpsAgent = proxyAgent
         requestConfig.proxy = false
+      } else {
+        requestConfig.httpsAgent = getHttpsAgentForStream()
       }
 
       // 根据 API Key 格式选择认证方式
@@ -1117,9 +1132,11 @@ class ClaudeConsoleRelayService {
               if (state.terminalType) {
                 break
               }
-              const event = parseSSEEvent(frame)
-              if (event.type === 'data') {
-                state.observe(event.data)
+              if (frame.includes('message_') || frame.includes('error')) {
+                const event = parseSSEEvent(frame)
+                if (event.type === 'data') {
+                  state.observe(event.data)
+                }
               }
               if (state.terminalType === 'error') {
                 if (output && !aborted && isStreamWritable(responseStream)) {

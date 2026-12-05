@@ -24,6 +24,23 @@ import * as _responsesStore from './redis_responses_store.js'
 import * as _geminiInteractionsStore from './redis_gemini_interactions_store.js'
 import * as _geminiCodeAssistStore from './redis_gemini_code_assist_store.js'
 import * as timezone from '../common/timezone.js'
+
+let _webhookAlertServicePromise = null
+const notifyRedisSystemError = (err) => {
+  if (!_webhookAlertServicePromise) {
+    _webhookAlertServicePromise = import('../modules/webhook/webhook_alert_service.js').catch((loadError) => {
+      _webhookAlertServicePromise = null
+      logger.debug('Lazy load webhook_alert_service failed:', loadError)
+      return null
+    })
+  }
+  void _webhookAlertServicePromise
+    .then((mod) => mod?.notifySystemError?.('redis', err, { reason: 'Redis 连接异常' }))
+    .catch((alertError) => {
+      logger.debug('Failed to dispatch Redis systemError alert:', alertError)
+    })
+}
+
 class RedisClient {
   constructor() {
     this.client = null
@@ -37,6 +54,9 @@ class RedisClient {
         port: config.redis.port,
         password: config.redis.password,
         db: config.redis.db,
+        connectTimeout: config.redis.connectTimeout || 10000,
+        // 自动管道合并同一事件循环 tick 内并发请求发出的 Redis 命令，显著降低 RTT
+        enableAutoPipelining: true,
         // ioredis v6 无 retryDelayOnFailover；用 retryStrategy 控制重连间隔
         retryStrategy: (times) => Math.min(times * (config.redis.retryDelayOnFailover || 100), 2000),
         maxRetriesPerRequest: config.redis.maxRetriesPerRequest,
@@ -52,6 +72,7 @@ class RedisClient {
       this.client.on('error', (err) => {
         this.isConnected = false
         logger.error('Redis connection error:', err)
+        notifyRedisSystemError(err)
       })
 
       this.client.on('close', () => {
@@ -282,23 +303,35 @@ class RedisClient {
         RedisKeys.session.oauthPattern,
       ]
 
+      const TTL_BATCH_SIZE = 500
       for (const pattern of patterns) {
         const keys = await this.scanKeys(pattern)
-        const pipeline = this.client.pipeline()
+        for (let i = 0; i < keys.length; i += TTL_BATCH_SIZE) {
+          const batch = keys.slice(i, i + TTL_BATCH_SIZE)
+          const ttlPipeline = this.client.pipeline()
+          for (const key of batch) {
+            ttlPipeline.ttl(key)
+          }
+          const ttlResults = await ttlPipeline.exec()
 
-        for (const key of keys) {
-          const ttl = await this.client.ttl(key)
-          if (ttl === -1) {
-            // 没有设置过期时间的键
-            if (key.startsWith(RedisKeys.session.oauthPrefix)) {
-              pipeline.expire(key, TTL.oauthSession) // OAuth会话设置10分钟过期
-            } else {
-              pipeline.expire(key, TTL.oauthCleanupOther) // 其他设置1天过期
+          const expirePipeline = this.client.pipeline()
+          let needExpire = false
+          for (let j = 0; j < batch.length; j++) {
+            const [err, ttl] = ttlResults[j] || []
+            if (!err && ttl === -1) {
+              const key = batch[j]
+              if (key.startsWith(RedisKeys.session.oauthPrefix)) {
+                expirePipeline.expire(key, TTL.oauthSession) // OAuth会话设置10分钟过期
+              } else {
+                expirePipeline.expire(key, TTL.oauthCleanupOther) // 其他设置1天过期
+              }
+              needExpire = true
             }
           }
+          if (needExpire) {
+            await expirePipeline.exec()
+          }
         }
-
-        await pipeline.exec()
       }
 
       logger.info('Redis cleanup completed')

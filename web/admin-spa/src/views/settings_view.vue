@@ -1,10 +1,10 @@
 <template>
   <div class="settings-container">
-    <!-- 安全事件由表格内部滚动；其他移动端设置页自然滚动 -->
+    <!-- 安全事件与操作审计由表格内部滚动；其他移动端设置页自然滚动 -->
     <div
       ref="shellRef"
       class="settings-shell flex flex-col transition-none md:flex-row md:overflow-hidden md:gap-0"
-      :class="{ 'overflow-hidden': activeSection === 'securityEvents' }"
+      :class="{ 'overflow-hidden': isFullTableSection }"
       :style="shellStyle"
     >
       <!-- 设置侧栏：PC 竖栏固定 / 移动端顶栏横滑；样式走主题工具类 -->
@@ -49,7 +49,7 @@
 
       <div
         class="settings-main custom-scrollbar min-h-0 min-w-0 flex-1 px-3 sm:px-4 md:px-6"
-        :class="activeSection === 'securityEvents' ? 'flex flex-col overflow-hidden' : isDesktopFullHeight ? 'md:flex md:flex-col md:overflow-hidden' : 'md:overflow-y-auto'"
+        :class="isFullTableSection ? 'flex flex-col overflow-hidden' : isDesktopFullHeight ? 'md:flex md:flex-col md:overflow-hidden' : 'md:overflow-y-auto'"
       >
         <div v-if="bootLoading" class="py-12 text-center">
           <div class="loading-spinner mx-auto mb-4"></div>
@@ -59,7 +59,7 @@
         <div
           v-else
           class="settings-panel py-1"
-          :class="{ 'min-h-0 flex-1 overflow-hidden': activeSection === 'securityEvents', 'md:flex md:min-h-0 md:flex-1 md:flex-col md:overflow-hidden': isDesktopFullHeight }"
+          :class="{ 'min-h-0 flex-1 overflow-hidden': isFullTableSection, 'md:flex md:min-h-0 md:flex-1 md:flex-col md:overflow-hidden': isDesktopFullHeight }"
         >
           <!-- 首次进入某分区才挂载；之后 v-show 保活，避免切 tab 丢草稿，也避免一进设置就全量打接口 -->
           <BrandingSettingsSection
@@ -108,6 +108,14 @@
             v-if="visitedSections.securityEvents"
             v-show="activeSection === 'securityEvents'"
           />
+          <AdminAuditLogsView
+            v-if="visitedSections.auditLogs"
+            v-show="activeSection === 'auditLogs'"
+          />
+          <DataBackupSection
+            v-if="visitedSections.dataBackup"
+            v-show="activeSection === 'dataBackup'"
+          />
           <SystemUpdateSection
             v-if="visitedSections.systemUpdate"
             v-show="activeSection === 'systemUpdate'"
@@ -138,7 +146,9 @@ import ModelPricingSection from '@/components/settings/model_pricing_section.vue
 import TranslatorRegistrySection from '@/components/settings/translator_registry_section.vue'
 import TokenizerManagementSection from '@/components/settings/tokenizer_management_section.vue'
 import SystemUpdateSection from '@/components/settings/system_update_section.vue'
+import DataBackupSection from '@/components/settings/data_backup_section.vue'
 import SecurityEventsView from '@/views/security_events_view.vue'
+import AdminAuditLogsView from '@/views/admin_audit_logs_view.vue'
 
 defineOptions({
   name: 'SettingsView'
@@ -184,6 +194,8 @@ const sectionGroups = [
       { key: 'testModels', label: '测试模型', icon: 'i-lucide-flask-conical', hint: '连通性测试默认模型' },
       { key: 'testPrompts', label: '访问测试题库', icon: 'i-lucide-list-checks', hint: '测试题目与选题方式' },
       { key: 'securityEvents', label: '安全事件', icon: 'i-lucide-shield-alert', hint: '管理员登录尝试和限速结果' },
+      { key: 'auditLogs', label: '操作审计', icon: 'i-lucide-clipboard-list', hint: '全站管理后台写操作审计日志' },
+      { key: 'dataBackup', label: '数据备份', icon: 'i-lucide-database-backup', hint: '一键下载脱敏或完整业务备份快照' },
       { key: 'systemUpdate', label: '系统更新', icon: 'i-lucide-download', hint: '在线版本更新、历史版本切换与一键回滚' }
     ]
   }
@@ -198,12 +210,15 @@ const DESKTOP_FULL_HEIGHT_SECTIONS = new Set([
   'testPrompts'
 ])
 
+const FULL_TABLE_SECTIONS = new Set(['securityEvents', 'auditLogs'])
+
 const activeSection = computed(() => {
   const section = route.params.section
   return validSections.includes(section) ? section : 'branding'
 })
 
 const isDesktopFullHeight = computed(() => DESKTOP_FULL_HEIGHT_SECTIONS.has(activeSection.value))
+const isFullTableSection = computed(() => FULL_TABLE_SECTIONS.has(activeSection.value))
 
 // 仅挂载访问过的分区：兼顾「按需加载」与「切回保留草稿」
 const visitedSections = reactive(Object.fromEntries(validSections.map((key) => [key, false])))
@@ -260,7 +275,7 @@ const getStableTop = (el) => {
 }
 
 const shellStyle = computed(() => {
-  if (isMobileLayout.value && activeSection.value !== 'securityEvents') {
+  if (isMobileLayout.value && !isFullTableSection.value) {
     return {}
   }
   if (shellHeight.value != null) {
@@ -278,7 +293,7 @@ const updateShellHeight = () => {
     return
   }
   isMobileLayout.value = window.innerWidth < MOBILE_BREAKPOINT
-  if (isMobileLayout.value && activeSection.value !== 'securityEvents') {
+  if (isMobileLayout.value && !isFullTableSection.value) {
     shellHeight.value = null
     return
   }

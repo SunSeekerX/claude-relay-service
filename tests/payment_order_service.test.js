@@ -1,83 +1,112 @@
-import { redis } from '../src/infra/redis.js'
-import { paymentConfig } from '../src/modules/payment/payment_config.js'
-import { orderRepository } from '../src/modules/payment/payment_order_repository.js'
-import { planRepository } from '../src/modules/payment/payment_plan_repository.js'
-import { balanceLedger } from '../src/modules/payment/payment_balance_ledger.js'
-import { registry } from '../src/modules/payment/payment_registry.js'
-import { providerRepository } from '../src/modules/payment/payment_provider_repository.js'
-import { paymentOrderService } from '../src/modules/payment/payment_order_service.js'
+import { jest } from '@jest/globals'
 // 用 mock 依赖测 paymentOrderService 的编排与幂等（不依赖真实 Redis）。
 
-jest.mock('../src/infra/redis.js', () => ({
-  getApiKey: jest.fn(),
-  getDateStringInTimezone: jest.fn((date = new Date()) => {
-    const year = date.getFullYear()
-    const month = String(date.getMonth() + 1).padStart(2, '0')
-    const day = String(date.getDate()).padStart(2, '0')
-    return `${year}-${month}-${day}`
-  }),
-  setAccountLock: jest.fn().mockResolvedValue(true),
-  releaseAccountLock: jest.fn().mockResolvedValue(true),
-  client: {
-    hset: jest.fn(),
+jest.unstable_mockModule('../src/infra/redis.js', () => ({
+  redis: {
+    getApiKey: jest.fn(),
+    getDateStringInTimezone: jest.fn((date = new Date()) => {
+      const year = date.getFullYear()
+      const month = String(date.getMonth() + 1).padStart(2, '0')
+      const day = String(date.getDate()).padStart(2, '0')
+      return `${year}-${month}-${day}`
+    }),
+    setAccountLock: jest.fn().mockResolvedValue(true),
+    releaseAccountLock: jest.fn().mockResolvedValue(true),
+    client: {
+      hset: jest.fn(),
+      get: jest.fn(),
+      incrbyfloat: jest.fn(),
+      expire: jest.fn(),
+      zrange: jest.fn(),
+      hmget: jest.fn(),
+    },
+  },
+}))
+jest.unstable_mockModule('../src/modules/payment/payment_config.js', () => ({
+  paymentConfig: { getConfig: jest.fn() },
+}))
+jest.unstable_mockModule('../src/modules/payment/payment_order_repository.js', () => ({
+  orderRepository: {
+    save: jest.fn(),
+    getById: jest.fn(),
+    setFields: jest.fn(),
+    casStatus: jest.fn(),
+    pendingStats: jest.fn(),
+    listByApiKey: jest.fn(),
+    listAll: jest.fn(),
+    scanExpiredPending: jest.fn(),
+    reschedulePending: jest.fn(),
+    removeFromPendingIndex: jest.fn(),
+    scanStatusIndex: jest.fn().mockResolvedValue([]),
+    // dashboard 用分片字段迭代，不再 listAll 全量
+    iterateOrderFields: jest.fn(async function* () {}),
+  },
+}))
+jest.unstable_mockModule('../src/modules/payment/payment_plan_repository.js', () => ({
+  planRepository: { getById: jest.fn() },
+}))
+jest.unstable_mockModule('../src/modules/payment/payment_balance_ledger.js', () => ({
+  balanceLedger: {
     get: jest.fn(),
-    incrbyfloat: jest.fn(),
-    expire: jest.fn(),
-    zrange: jest.fn(),
-    hmget: jest.fn()
-  }
+    applyChange: jest.fn(),
+    reverse: jest.fn(),
+    getReversedQuota: jest.fn(),
+  },
 }))
-jest.mock('../src/modules/payment/payment_config.js', () => ({ getConfig: jest.fn() }))
-jest.mock('../src/modules/payment/payment_order_repository.js', () => ({
-  save: jest.fn(),
-  getById: jest.fn(),
-  setFields: jest.fn(),
-  casStatus: jest.fn(),
-  pendingStats: jest.fn(),
-  listByApiKey: jest.fn(),
-  listAll: jest.fn(),
-  scanExpiredPending: jest.fn(),
-  reschedulePending: jest.fn(),
-  removeFromPendingIndex: jest.fn(),
-  scanStatusIndex: jest.fn().mockResolvedValue([]),
-  // dashboard 用分片字段迭代，不再 listAll 全量
-  iterateOrderFields: jest.fn(async function* () {})
+jest.unstable_mockModule('../src/modules/payment/payment_registry.js', () => ({
+  registry: {
+    hasType: jest.fn(),
+    getByType: jest.fn(),
+    getByKey: jest.fn(),
+    findByKey: jest.fn(),
+  },
 }))
-jest.mock('../src/modules/payment/payment_plan_repository.js', () => ({ getById: jest.fn() }))
-jest.mock('../src/modules/payment/payment_balance_ledger.js', () => ({
-  get: jest.fn(),
-  credit: jest.fn(),
-  reverse: jest.fn(),
-  setBaselineIfAbsent: jest.fn()
+jest.unstable_mockModule('../src/modules/payment/payment_provider_repository.js', () => ({
+  providerRepository: {
+    selectInstance: jest.fn(),
+    getById: jest.fn(),
+    releaseDailyReservation: jest.fn(),
+    getDailyReservations: jest.fn(),
+    list: jest.fn(),
+  },
 }))
-jest.mock('../src/modules/payment/payment_registry.js', () => ({
-  hasType: jest.fn(),
-  getByType: jest.fn(),
-  getByKey: jest.fn(),
-  findByKey: jest.fn()
+jest.unstable_mockModule('../src/modules/payment/payment_audit.js', () => ({
+  paymentAudit: {
+    record: jest.fn(),
+    list: jest.fn(),
+  },
 }))
-jest.mock('../src/modules/payment/payment_provider_repository.js', () => ({
-  selectInstance: jest.fn(),
-  getById: jest.fn(),
-  releaseDailyReservation: jest.fn(),
-  getDailyReservations: jest.fn(),
-  list: jest.fn()
-}))
-jest.mock('../src/modules/payment/payment_audit.js', () => ({
-  record: jest.fn(),
-  list: jest.fn()
-}))
-jest.mock('../src/common/logger.js', () => ({
-  info: jest.fn(),
-  error: jest.fn(),
-  warn: jest.fn(),
-  success: jest.fn(),
-  debug: jest.fn()
+jest.unstable_mockModule('../src/common/logger.js', () => ({
+  logger: {
+    info: jest.fn(),
+    error: jest.fn(),
+    warn: jest.fn(),
+    success: jest.fn(),
+    debug: jest.fn(),
+  },
 }))
 
+jest.unstable_mockModule('../src/modules/apikey/apikey_change_history_service.js', () => ({
+  appendChangeHistory: jest.fn(),
+}))
 
+const { redis } = await import('../src/infra/redis.js')
+const { paymentConfig } = await import('../src/modules/payment/payment_config.js')
+const { orderRepository } = await import('../src/modules/payment/payment_order_repository.js')
+const { planRepository } = await import('../src/modules/payment/payment_plan_repository.js')
+const { balanceLedger } = await import('../src/modules/payment/payment_balance_ledger.js')
+const { registry } = await import('../src/modules/payment/payment_registry.js')
+const { providerRepository } = await import('../src/modules/payment/payment_provider_repository.js')
+const { paymentOrderService } = await import('../src/modules/payment/payment_order_service.js')
+
+const formatDate = redis.getDateStringInTimezone.getMockImplementation()
 beforeEach(() => {
-  jest.clearAllMocks()
+  jest.resetAllMocks()
+  redis.getDateStringInTimezone.mockImplementation(formatDate)
+  redis.setAccountLock.mockResolvedValue(true)
+  redis.releaseAccountLock.mockResolvedValue(true)
+  orderRepository.scanStatusIndex.mockResolvedValue([])
+  orderRepository.iterateOrderFields.mockImplementation(async function* () {})
 })
 
 describe('createOrder', () => {
@@ -89,7 +118,7 @@ describe('createOrder', () => {
     allowCustomAmount: false,
     customRatio: 0,
     dailyLimit: 0,
-    enabledPaymentTypes: ['mock']
+    enabledPaymentTypes: ['mock'],
   }
 
   test('商品下单成功：建单 + 调渠道 + 回填支付凭证', async () => {
@@ -98,7 +127,7 @@ describe('createOrder', () => {
     const provider = {
       providerKey: 'mock',
       supportsRefund: true,
-      createPayment: jest.fn().mockResolvedValue({ payUrl: 'u', qrCode: 'q', tradeNo: 't' })
+      createPayment: jest.fn().mockResolvedValue({ payUrl: 'u', qrCode: 'q', tradeNo: 't' }),
     }
     registry.getByType.mockReturnValue(provider)
     redis.getApiKey.mockResolvedValue({ id: 'k1', userId: 'u1', name: 'My Key' })
@@ -108,14 +137,14 @@ describe('createOrder', () => {
       enabled: true,
       quotaAmount: 100,
       price: 35,
-      currency: 'CNY'
+      currency: 'CNY',
     })
     orderRepository.getById.mockResolvedValue({ id: 'o1', status: 'pending' })
 
     const result = await paymentOrderService.createOrder({
       apiKeyId: 'k1',
       planId: 'p1',
-      paymentType: 'mock'
+      paymentType: 'mock',
     })
 
     expect(orderRepository.save).toHaveBeenCalledTimes(1)
@@ -126,7 +155,7 @@ describe('createOrder', () => {
     expect(orderRepository.pendingStats).toHaveBeenCalledWith('k1', expect.any(String))
     expect(orderRepository.setFields).toHaveBeenCalledWith(
       expect.any(String),
-      expect.objectContaining({ payUrl: 'u', qrCode: 'q', tradeNo: 't' })
+      expect.objectContaining({ payUrl: 'u', qrCode: 'q', tradeNo: 't' }),
     )
     expect(result.pay.payUrl).toBe('u')
   })
@@ -136,7 +165,7 @@ describe('createOrder', () => {
     registry.hasType.mockReturnValue(true)
 
     await expect(
-      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'mock' })
+      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'mock' }),
     ).rejects.toThrow('支付方式未启用')
     expect(orderRepository.save).not.toHaveBeenCalled()
   })
@@ -144,7 +173,7 @@ describe('createOrder', () => {
   test('支付未启用则拒绝', async () => {
     paymentConfig.getConfig.mockResolvedValue({ ...baseConfig, enabled: false })
     await expect(
-      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'mock' })
+      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'mock' }),
     ).rejects.toThrow('支付功能未启用')
   })
 
@@ -158,14 +187,14 @@ describe('createOrder', () => {
       enabled: true,
       quotaAmount: 100,
       price: 60,
-      currency: 'CNY'
+      currency: 'CNY',
     })
     // 锁内：已有在途 pending 合计 60；本单 payAmount=60；paidToday=0 → 0+60+60=120 > 100 拒绝
     orderRepository.pendingStats.mockResolvedValue({ count: 1, pendingPayAmountSum: 60 })
     redis.client.get.mockResolvedValue('0')
 
     await expect(
-      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'mock' })
+      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'mock' }),
     ).rejects.toThrow('超过每日充值限额')
     expect(orderRepository.save).not.toHaveBeenCalled()
   })
@@ -177,45 +206,44 @@ describe('fulfillOrder - 履约幂等', () => {
       id: 'o1',
       apiKeyId: 'k1',
       quotaAmount: 100,
-      status: 'paid'
+      status: 'paid',
     })
-    balanceLedger.credit.mockResolvedValue(100)
+    balanceLedger.applyChange.mockResolvedValue({ balance: 100 })
     orderRepository.casStatus.mockResolvedValue(1)
 
     const result = await paymentOrderService.fulfillOrder('o1')
 
-    expect(balanceLedger.credit).toHaveBeenCalledTimes(1)
-    expect(balanceLedger.credit).toHaveBeenCalledWith('k1', 100, 'o1', { orderId: 'o1' })
-    expect(redis.client.hset).toHaveBeenCalledWith('apikey:k1', 'billingMode', 'prepaid')
-    expect(orderRepository.casStatus).toHaveBeenCalledWith(
+    expect(balanceLedger.applyChange).toHaveBeenCalledTimes(1)
+    expect(balanceLedger.applyChange).toHaveBeenCalledWith(
+      'k1',
+      100,
       'o1',
-      'paid',
-      'completed',
-      expect.any(Object)
+      expect.objectContaining({ allowPrepaidSwitch: true }),
     )
+    expect(orderRepository.casStatus).toHaveBeenCalledWith('o1', 'paid', 'completed', expect.any(Object))
     expect(result.fulfilled).toBe(true)
   })
 
   test('已 COMPLETED：不重复入账（幂等）', async () => {
     orderRepository.getById.mockResolvedValue({ id: 'o1', status: 'completed' })
     const result = await paymentOrderService.fulfillOrder('o1')
-    expect(balanceLedger.credit).not.toHaveBeenCalled()
+    expect(balanceLedger.applyChange).not.toHaveBeenCalled()
     expect(result.alreadyDone).toBe(true)
   })
 
   test('非 PAID（pending）：不入账', async () => {
     orderRepository.getById.mockResolvedValue({ id: 'o1', status: 'pending' })
     const result = await paymentOrderService.fulfillOrder('o1')
-    expect(balanceLedger.credit).not.toHaveBeenCalled()
+    expect(balanceLedger.applyChange).not.toHaveBeenCalled()
     expect(result.fulfilled).toBe(false)
   })
 })
 
 describe('confirmPayment', () => {
   test('金额不匹配则抛错', async () => {
-    await expect(
-      paymentOrderService.confirmPayment({ id: 'o1', payAmount: 106 }, { paidAmount: 50 })
-    ).rejects.toThrow('支付金额不匹配')
+    await expect(paymentOrderService.confirmPayment({ id: 'o1', payAmount: 106 }, { paidAmount: 50 })).rejects.toThrow(
+      '支付金额不匹配',
+    )
   })
 
   test('CAS PENDING→PAID 后履约', async () => {
@@ -224,19 +252,14 @@ describe('confirmPayment', () => {
       id: 'o1',
       apiKeyId: 'k1',
       quotaAmount: 100,
-      status: 'paid'
+      status: 'paid',
     })
-    balanceLedger.credit.mockResolvedValue(100)
+    balanceLedger.applyChange.mockResolvedValue({ balance: 100 })
 
     await paymentOrderService.confirmPayment({ id: 'o1', payAmount: 106 }, { paidAmount: 106 })
 
-    expect(orderRepository.casStatus).toHaveBeenCalledWith(
-      'o1',
-      'pending',
-      'paid',
-      expect.any(Object)
-    )
-    expect(balanceLedger.credit).toHaveBeenCalledTimes(1)
+    expect(orderRepository.casStatus).toHaveBeenCalledWith('o1', 'pending', 'paid', expect.any(Object))
+    expect(balanceLedger.applyChange).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -247,13 +270,13 @@ describe('approveRefund - 对称退款', () => {
       apiKeyId: 'k1',
       quotaAmount: 100,
       price: 35,
-      status: 'completed'
+      status: 'completed',
     })
     balanceLedger.get.mockResolvedValue(40) // 余额 40 = 已消费 60
     orderRepository.casStatus.mockResolvedValue(1)
     const provider = {
       supportsRefund: true,
-      refund: jest.fn().mockResolvedValue({ success: true })
+      refund: jest.fn().mockResolvedValue({ success: true }),
     }
     registry.getByKey.mockReturnValue(provider)
     registry.findByKey.mockReturnValue(provider)
@@ -272,7 +295,7 @@ describe('approveRefund - 对称退款', () => {
       apiKeyId: 'k1',
       quotaAmount: 100,
       price: 35,
-      status: 'completed'
+      status: 'completed',
     })
     balanceLedger.get.mockResolvedValue(0) // 余额 0 = 已全部消费
 
@@ -289,16 +312,14 @@ describe('approveRefund - 对称退款', () => {
       price: 35,
       status: 'completed',
       providerInstanceId: 'inst1',
-      refundEnabledSnapshot: false
+      refundEnabledSnapshot: false,
     })
     balanceLedger.get.mockResolvedValue(40)
     const provider = { supportsRefund: true, refund: jest.fn() }
     registry.getByKey.mockReturnValue(provider)
     registry.findByKey.mockReturnValue(provider)
 
-    await expect(paymentOrderService.approveRefund('o1', {})).rejects.toThrow(
-      '该支付渠道未开启退款'
-    )
+    await expect(paymentOrderService.approveRefund('o1', {})).rejects.toThrow('该支付渠道未开启退款')
     expect(providerRepository.getById).not.toHaveBeenCalled() // 用快照，不回查实例
   })
 
@@ -312,13 +333,13 @@ describe('approveRefund - 对称退款', () => {
       providerInstanceId: 'inst1',
       refundEnabledSnapshot: true,
       // 配置快照化后订单自带渠道配置，退款读它、不回查实例
-      providerConfigSnapshot: { appId: 'snap' }
+      providerConfigSnapshot: { appId: 'snap' },
     })
     balanceLedger.get.mockResolvedValue(40)
     orderRepository.casStatus.mockResolvedValue(1)
     const provider = {
       supportsRefund: true,
-      refund: jest.fn().mockResolvedValue({ success: true })
+      refund: jest.fn().mockResolvedValue({ success: true }),
     }
     registry.getByKey.mockReturnValue(provider)
     registry.findByKey.mockReturnValue(provider)
@@ -342,7 +363,7 @@ describe('dashboard - 看板口径（问题6/7）', () => {
         providerKey: 'mock',
         apiKeyId: 'ka',
         apiKeyName: 'KeyA',
-        paidAt: `${today}T01:00:00.000Z`
+        paidAt: `${today}T01:00:00.000Z`,
       },
       {
         status: 'refunded',
@@ -351,7 +372,7 @@ describe('dashboard - 看板口径（问题6/7）', () => {
         providerKey: 'mock',
         apiKeyId: 'kb',
         apiKeyName: 'KeyB',
-        paidAt: `${today}T02:00:00.000Z`
+        paidAt: `${today}T02:00:00.000Z`,
       },
       {
         status: 'pending',
@@ -359,8 +380,8 @@ describe('dashboard - 看板口径（问题6/7）', () => {
         refundedAmount: 0,
         providerKey: 'mock',
         apiKeyId: 'kc',
-        apiKeyName: 'KeyC'
-      }
+        apiKeyName: 'KeyC',
+      },
     ]
     orderRepository.iterateOrderFields.mockImplementation(async function* () {
       for (const row of rows) {
@@ -375,7 +396,7 @@ describe('dashboard - 看板口径（问题6/7）', () => {
     expect(d.byChannel.mock).toBe(100)
     expect(d.topKeys).toEqual([
       { apiKeyId: 'ka', apiKeyName: 'KeyA', amount: 100 },
-      { apiKeyId: 'kb', apiKeyName: 'KeyB', amount: 0 }
+      { apiKeyId: 'kb', apiKeyName: 'KeyB', amount: 0 },
     ])
   })
 
@@ -390,7 +411,7 @@ describe('dashboard - 看板口径（问题6/7）', () => {
         providerKey: 'mock',
         apiKeyId: 'k1',
         apiKeyName: '新名',
-        paidAt: `${today}T03:00:00.000Z`
+        paidAt: `${today}T03:00:00.000Z`,
       },
       {
         status: 'completed',
@@ -399,7 +420,7 @@ describe('dashboard - 看板口径（问题6/7）', () => {
         providerKey: 'mock',
         apiKeyId: 'k1',
         apiKeyName: '旧名',
-        paidAt: `${today}T01:00:00.000Z`
+        paidAt: `${today}T01:00:00.000Z`,
       },
       {
         status: 'completed',
@@ -408,8 +429,8 @@ describe('dashboard - 看板口径（问题6/7）', () => {
         providerKey: 'mock',
         apiKeyId: 'k2',
         apiKeyName: '新名',
-        paidAt: `${today}T02:00:00.000Z`
-      }
+        paidAt: `${today}T02:00:00.000Z`,
+      },
     ]
     orderRepository.iterateOrderFields.mockImplementation(async function* () {
       for (const row of rows) {
@@ -422,7 +443,7 @@ describe('dashboard - 看板口径（问题6/7）', () => {
     // k1 改名只合并为一桶（取最近一单「新名」）=30；k2 虽同名但 id 不同，独立=5
     expect(d.topKeys).toEqual([
       { apiKeyId: 'k1', apiKeyName: '新名', amount: 30 },
-      { apiKeyId: 'k2', apiKeyName: '新名', amount: 5 }
+      { apiKeyId: 'k2', apiKeyName: '新名', amount: 5 },
     ])
   })
 })
@@ -437,7 +458,7 @@ describe('实例当日额度预留/释放（问题1）', () => {
     customRatio: 0,
     dailyLimit: 0,
     lbStrategy: 'least_amount',
-    enabledPaymentTypes: ['alipay']
+    enabledPaymentTypes: ['alipay'],
   }
 
   test('createOrder 渠道下单失败时释放已预留的实例当日额度', async () => {
@@ -449,27 +470,27 @@ describe('实例当日额度预留/释放（问题1）', () => {
       enabled: true,
       quotaAmount: 100,
       price: 35,
-      currency: 'CNY'
+      currency: 'CNY',
     })
     // selectInstance 已原子预留了实例当日额度
     providerRepository.selectInstance.mockResolvedValue({
       instance: { id: 'inst1', providerKey: 'alipay' },
-      config: {}
+      config: {},
     })
     registry.getByKey.mockReturnValue({
       providerKey: 'alipay',
-      createPayment: jest.fn().mockRejectedValue(new Error('网关错误'))
+      createPayment: jest.fn().mockRejectedValue(new Error('网关错误')),
     })
     orderRepository.pendingStats.mockResolvedValue({ count: 0, pendingPayAmountSum: 0 })
 
     await expect(
-      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'alipay' })
+      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'alipay' }),
     ).rejects.toThrow('网关错误')
     // 任意失败都按 orderId 幂等释放预留（orderId 内部生成、date=预留日）
     expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith(
       'inst1',
       expect.any(String),
-      expect.any(String)
+      expect.any(String),
     )
   })
 
@@ -482,15 +503,15 @@ describe('实例当日额度预留/释放（问题1）', () => {
       enabled: true,
       quotaAmount: 100,
       price: 35,
-      currency: 'CNY'
+      currency: 'CNY',
     })
     providerRepository.selectInstance.mockResolvedValue({
       instance: { id: 'inst1', providerKey: 'alipay' },
-      config: {}
+      config: {},
     })
     registry.getByKey.mockReturnValue({
       providerKey: 'alipay',
-      createPayment: jest.fn().mockResolvedValue({ payUrl: 'u', qrCode: 'q', tradeNo: 't' })
+      createPayment: jest.fn().mockResolvedValue({ payUrl: 'u', qrCode: 'q', tradeNo: 't' }),
     })
     orderRepository.pendingStats.mockResolvedValue({ count: 0, pendingPayAmountSum: 0 })
     orderRepository.setFields.mockRejectedValue(new Error('redis 抖动')) // commit 后 setFields 失败
@@ -498,7 +519,7 @@ describe('实例当日额度预留/释放（问题1）', () => {
     const result = await paymentOrderService.createOrder({
       apiKeyId: 'k1',
       planId: 'p1',
-      paymentType: 'alipay'
+      paymentType: 'alipay',
     })
 
     // 不抛错、返回有效订单（pay 凭证来自 payResult）
@@ -518,13 +539,13 @@ describe('实例当日额度预留/释放（问题1）', () => {
       enabled: true,
       quotaAmount: 100,
       price: 35,
-      currency: 'CNY'
+      currency: 'CNY',
     })
     // 已达待支付上限 → key 校验先失败，根本不应走到选实例
     orderRepository.pendingStats.mockResolvedValue({ count: 1, pendingPayAmountSum: 0 })
 
     await expect(
-      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'alipay' })
+      paymentOrderService.createOrder({ apiKeyId: 'k1', planId: 'p1', paymentType: 'alipay' }),
     ).rejects.toThrow('待支付订单过多')
     expect(providerRepository.selectInstance).not.toHaveBeenCalled()
     expect(providerRepository.releaseDailyReservation).not.toHaveBeenCalled()
@@ -538,17 +559,13 @@ describe('实例当日额度预留/释放（问题1）', () => {
       providerInstanceId: 'inst1',
       payAmount: 35,
       createdAt: '2026-06-03T10:00:00.000Z',
-      status: 'pending'
+      status: 'pending',
     })
     orderRepository.casStatus.mockResolvedValue(1)
 
     await paymentOrderService.cancelOrder('o1', 'k1')
 
-    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith(
-      'inst1',
-      'o1',
-      '2026-06-03'
-    )
+    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith('inst1', 'o1', '2026-06-03')
   })
 
   test('释放按 providerReservedDate（跨午夜不串日期：createdAt 落次日也用预留日）', async () => {
@@ -559,18 +576,14 @@ describe('实例当日额度预留/释放（问题1）', () => {
       payAmount: 35,
       providerReservedDate: '2026-06-03', // 预留记在 6-3
       createdAt: '2026-06-04T00:01:00.000Z', // 但 createdAt 落在 6-4（跨午夜）
-      status: 'pending'
+      status: 'pending',
     })
     orderRepository.casStatus.mockResolvedValue(1)
 
     await paymentOrderService.cancelOrder('o1', 'k1')
 
     // 必须释放到预留日 6-3，而不是 createdAt 日 6-4，否则 6-3 键预留永久卡死
-    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith(
-      'inst1',
-      'o1',
-      '2026-06-03'
-    )
+    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith('inst1', 'o1', '2026-06-03')
   })
 
   test('expireTimedOutOrders 对每个过期单释放实例当日额度', async () => {
@@ -584,22 +597,18 @@ describe('实例当日额度预留/释放（问题1）', () => {
       outTradeNo: 'P1',
       payAmount: 50,
       expiresAt: '2026-06-03T09:00:00.000Z',
-      createdAt: '2026-06-03T10:00:00.000Z'
+      createdAt: '2026-06-03T10:00:00.000Z',
     })
     // 关单前查单：未支付 → 继续 expire
     registry.getByKey.mockReturnValue({
-      queryOrder: jest.fn().mockResolvedValue({ success: false })
+      queryOrder: jest.fn().mockResolvedValue({ success: false }),
     })
 
     const n = await paymentOrderService.expireTimedOutOrders()
 
     expect(n.expired).toBe(1)
     expect(n.recovered).toBe(0)
-    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith(
-      'inst1',
-      'o1',
-      '2026-06-03'
-    )
+    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith('inst1', 'o1', '2026-06-03')
   })
 
   test('expireTimedOutOrders 关单前查到已付则补单不关单', async () => {
@@ -614,14 +623,13 @@ describe('实例当日额度预留/释放（问题1）', () => {
       quotaAmount: 10,
       apiKeyId: 'k1',
       expiresAt: '2026-06-03T09:00:00.000Z',
-      createdAt: '2026-06-03T10:00:00.000Z'
+      createdAt: '2026-06-03T10:00:00.000Z',
     })
     registry.getByKey.mockReturnValue({
-      queryOrder: jest.fn().mockResolvedValue({ success: true, paidAmount: 50, tradeNo: 'T1' })
+      queryOrder: jest.fn().mockResolvedValue({ success: true, paidAmount: 50, tradeNo: 'T1' }),
     })
     orderRepository.casStatus.mockResolvedValue(1)
-    balanceLedger.credit.mockResolvedValue(10)
-    balanceLedger.setBaselineIfAbsent.mockResolvedValue(true)
+    balanceLedger.applyChange.mockResolvedValue({ balance: 10 })
 
     const n = await paymentOrderService.expireTimedOutOrders()
 
@@ -641,10 +649,10 @@ describe('实例当日额度预留/释放（问题1）', () => {
       outTradeNo: 'P1',
       payAmount: 50,
       expiresAt: recentExpire,
-      createdAt: '2026-06-03T10:00:00.000Z'
+      createdAt: '2026-06-03T10:00:00.000Z',
     })
     registry.getByKey.mockReturnValue({
-      queryOrder: jest.fn().mockResolvedValue(null)
+      queryOrder: jest.fn().mockResolvedValue(null),
     })
 
     const n = await paymentOrderService.expireTimedOutOrders()
@@ -665,45 +673,41 @@ describe('实例当日额度预留/释放（问题1）', () => {
         orphanOld: `10:${oldMs}`,
         orphanRecent: `15:${recentMs}`,
         cancelledOrder: `20:${oldMs}`,
-        livePending: `30:${oldMs}`
+        livePending: `30:${oldMs}`,
       })
       .mockResolvedValueOnce({})
       .mockResolvedValueOnce({ orphanThirdDay: `11:${oldMs}` })
     // orphanOld / orphanRecent 不在表里 → null（订单未落库）
     const orders = {
       cancelledOrder: { id: 'cancelledOrder', status: 'cancelled' },
-      livePending: { id: 'livePending', status: 'pending' }
+      livePending: { id: 'livePending', status: 'pending' },
     }
     orderRepository.getById.mockImplementation((oid) => Promise.resolve(orders[oid] || null))
 
     const cleaned = await paymentOrderService.reconcileInstanceDailyReservations()
 
     expect(cleaned).toBe(3) // 今天旧孤儿 + 终态单 + 第三天旧孤儿
-    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith(
-      'inst1',
-      'orphanOld',
-      expect.any(String)
-    )
+    expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith('inst1', 'orphanOld', expect.any(String))
     expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith(
       'inst1',
       'cancelledOrder',
-      expect.any(String)
+      expect.any(String),
     )
     expect(providerRepository.releaseDailyReservation).toHaveBeenCalledWith(
       'inst1',
       'orphanThirdDay',
-      expect.any(String)
+      expect.any(String),
     )
     // 新孤儿（在途落库未完）受宽限保护、有效在途单保留：都不清
     expect(providerRepository.releaseDailyReservation).not.toHaveBeenCalledWith(
       'inst1',
       'orphanRecent',
-      expect.any(String)
+      expect.any(String),
     )
     expect(providerRepository.releaseDailyReservation).not.toHaveBeenCalledWith(
       'inst1',
       'livePending',
-      expect.any(String)
+      expect.any(String),
     )
   })
 })
@@ -714,15 +718,20 @@ describe('verifyOrder - 卡单兜底（问题1）', () => {
       id: 'o1',
       apiKeyId: 'k1',
       quotaAmount: 100,
-      status: 'paid'
+      status: 'paid',
     })
-    balanceLedger.credit.mockResolvedValue(100)
+    balanceLedger.applyChange.mockResolvedValue({ balance: 100 })
     orderRepository.casStatus.mockResolvedValue(1)
 
     await paymentOrderService.verifyOrder('o1')
 
     // 对 paid 卡单触发履约：credit 被调用（而非早返回、不处理）
-    expect(balanceLedger.credit).toHaveBeenCalledWith('k1', 100, 'o1', { orderId: 'o1' })
+    expect(balanceLedger.applyChange).toHaveBeenCalledWith(
+      'k1',
+      100,
+      'o1',
+      expect.objectContaining({ allowPrepaidSwitch: true }),
+    )
   })
 
   test('终态（completed）：原样返回，不重复履约', async () => {
@@ -730,7 +739,7 @@ describe('verifyOrder - 卡单兜底（问题1）', () => {
 
     const r = await paymentOrderService.verifyOrder('o1')
 
-    expect(balanceLedger.credit).not.toHaveBeenCalled()
+    expect(balanceLedger.applyChange).not.toHaveBeenCalled()
     expect(r.status).toBe('completed')
   })
 })

@@ -15,6 +15,7 @@ export const asyncRoute = (labelOrHandler, maybeHandler) => {
   return async (req, res, next) => {
     try {
       const result = await handler(req, res, next)
+      await req.captureAdminAuditAfter?.()
       if (res.headersSent || result === SEND_RAW) {
         return
       }
@@ -30,6 +31,7 @@ export const asyncRoute = (labelOrHandler, maybeHandler) => {
       }
       return sendResult(res, ok(result))
     } catch (error) {
+      await req.captureAdminAuditAfter?.()
       const logLabel = label || `${req.method} ${sanitizeUrlForLog(req.originalUrl)}`
       const statusCode = resolveStatusCode(error, 500)
       if (statusCode >= 500) {

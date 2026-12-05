@@ -244,14 +244,19 @@ class CostRankService {
     const tempKey = `${rankKey}:temp:${Date.now()}`
 
     try {
-      // 构建 ZADD 参数
-      const members = []
-      costs.forEach((cost, keyId) => {
-        members.push(cost, keyId)
-      })
-
-      // 写入临时 key
-      await client.zadd(tempKey, ...members)
+      // 分批写入临时 key（每批 500 对 score/member，避免大规模 key 参数展开栈溢出）
+      const ZADD_BATCH_PAIRS = 500
+      let batch = []
+      for (const [keyId, cost] of costs) {
+        batch.push(cost, keyId)
+        if (batch.length >= ZADD_BATCH_PAIRS * 2) {
+          await client.zadd(tempKey, ...batch)
+          batch = []
+        }
+      }
+      if (batch.length > 0) {
+        await client.zadd(tempKey, ...batch)
+      }
 
       // 原子替换（RENAME 是原子操作）
       await client.rename(tempKey, rankKey)

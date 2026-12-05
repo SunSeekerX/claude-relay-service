@@ -3,6 +3,7 @@
 import { redis } from '../../infra/redis.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { logger } from '../../common/logger.js'
+import { notifySecurityAlert } from '../webhook/webhook_alert_service.js'
 
 export const REDEEM_CARD_FAIL_LOCK_THRESHOLD = 5
 
@@ -53,6 +54,15 @@ export const recordRedeemCardFail = async (ip) => {
   await redis.client.zadd(RedisKeys.redeemCard.failIndex, expiryMs, clientIp)
   // 顺手修剪已过期成员（O(logN+M)，M 为过期数）
   await pruneExpiredIndex(redis.client)
+  if (Number(count) === REDEEM_CARD_FAIL_LOCK_THRESHOLD) {
+    void notifySecurityAlert('redeem_card_ip_locked', {
+      ip: clientIp,
+      failCount: count,
+      reason: '兑换码连续失败触发 IP 锁定',
+    }).catch((error) => {
+      logger.warn('Failed to send redeem card IP lock alert:', error)
+    })
+  }
   return count
 }
 

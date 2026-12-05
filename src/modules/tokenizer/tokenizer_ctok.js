@@ -825,6 +825,7 @@ const isValidUtf8Prefix = (bytes) => {
   return true
 }
 const tokCache = new Map()
+const vocabCache = new Map()
 const familyCacheKey = (family) => family.name + (family.frameTail === 'free' ? ':opus5' : '')
 // 词表目录:dev 在 src 旁,编译后在 dist 旁;再兜底 cwd 下的源码树(swc 不拷 json)
 // __dirname 仅 CJS 有;ESM/strip-types 跑测时用 cwd 兜底
@@ -837,14 +838,43 @@ export const setCtokVocabularyFiles = (files) => {
   }
   appliedVocabularyFiles = files
   tokCache.clear()
+  vocabCache.clear()
   vocabularyHashes.clear()
 }
-const loadTok = (fam) => {
-  const hit = tokCache.get(familyCacheKey(fam))
-  if (hit) {
-    return hit
+// 紧凑 Trie 节点：叶节点与单子节点零 Map/数组分配，仅根节点保留 128 槽 ASCII 直查表，大幅压低 256MB Worker 内存占用
+const createTrieNode = () => ({ k: -1, v: null, c: null, t: false })
+const getOrCreateTrieChild = (node, cp) => {
+  if (node.c !== null) {
+    let child = node.c.get(cp)
+    if (!child) {
+      child = createTrieNode()
+      node.c.set(cp, child)
+    }
+    return child
   }
-  const raw = readFileSync(appliedVocabularyFiles[fam.pieces] ?? join(DATA_DIR, fam.pieces), 'utf8')
+  if (node.k === cp) {
+    return node.v
+  }
+  const child = createTrieNode()
+  if (node.k === -1) {
+    node.k = cp
+    node.v = child
+  } else {
+    const map = new Map()
+    map.set(node.k, node.v)
+    map.set(cp, child)
+    node.k = -1
+    node.v = null
+    node.c = map
+  }
+  return child
+}
+const loadVocab = (vocabPath) => {
+  const cached = vocabCache.get(vocabPath)
+  if (cached) {
+    return cached
+  }
+  const raw = readFileSync(vocabPath, 'utf8')
   const doc = JSON.parse(raw)
   const vocab = new Set()
   const unitPieces = new Set()
@@ -881,23 +911,66 @@ const loadTok = (fam) => {
     byteTokens.add(hex)
     maxByteLen = Math.max(maxByteLen, hex.length / 2)
   }
-  const trie = { children: new Map(), terminal: false }
+  const rootAscii = new Array(128).fill(null)
+  const rootChildren = new Map()
   for (const piece of vocab) {
-    const chars = Array.from(piece)
-    maxPieceLen = Math.max(maxPieceLen, chars.length)
-    let node = trie
-    for (let index = chars.length - 1; index >= 0; index--) {
-      let child = node.children.get(chars[index])
-      if (!child) {
-        child = { children: new Map(), terminal: false }
-        node.children.set(chars[index], child)
-      }
-      node = child
+    const codes = []
+    for (let i = 0; i < piece.length;) {
+      const cp = piece.codePointAt(i)
+      codes.push(cp)
+      i += cp > 0xffff ? 2 : 1
     }
-    node.terminal = true
+    maxPieceLen = Math.max(maxPieceLen, codes.length)
+    if (codes.length === 0) {
+      continue
+    }
+    const firstCp = codes[codes.length - 1]
+    let node
+    if (firstCp < 128) {
+      node = rootAscii[firstCp]
+      if (!node) {
+        node = createTrieNode()
+        rootAscii[firstCp] = node
+      }
+    } else {
+      node = rootChildren.get(firstCp)
+      if (!node) {
+        node = createTrieNode()
+        rootChildren.set(firstCp, node)
+      }
+    }
+    for (let index = codes.length - 2; index >= 0; index--) {
+      node = getOrCreateTrieChild(node, codes[index])
+    }
+    node.t = true
   }
-  const tok = { fam, vocab, trie, unitPieces, maxPieceLen, byteTokens, maxByteLen, charCost: new Map() }
-  tokCache.set(familyCacheKey(fam), tok)
+  const entry = {
+    rootAscii,
+    rootChildren,
+    unitPieces,
+    maxPieceLen,
+    byteTokens,
+    maxByteLen,
+    charCost: new Map(),
+    charCostByCode: new Map(),
+    asciiCharCost: new Uint8Array(128),
+  }
+  for (let c = 0; c < 128; c++) {
+    entry.asciiCharCost[c] = charCost(entry, String.fromCharCode(c))
+  }
+  vocabCache.set(vocabPath, entry)
+  return entry
+}
+const loadTok = (fam) => {
+  const key = familyCacheKey(fam)
+  const hit = tokCache.get(key)
+  if (hit) {
+    return hit
+  }
+  const vocabPath = appliedVocabularyFiles[fam.pieces] ?? join(DATA_DIR, fam.pieces)
+  const vocabEntry = loadVocab(vocabPath)
+  const tok = { fam, ...vocabEntry }
+  tokCache.set(key, tok)
   return tok
 }
 const resolveFamily = (model) => {
@@ -967,12 +1040,47 @@ const charCost = (tok, ch) => {
   tok.charCost.set(ch, value)
   return value
 }
-const lowerRune = (ch) => (ch === '\u03F4' ? ch : (NEW_CASE_PAIRS[ch] ?? ch.toLowerCase()))
-const isUpperRune = (ch) =>
-  ch !== '\u03F4' &&
-  lowerRune(ch) !== ch &&
-  (Object.prototype.hasOwnProperty.call(NEW_CASE_PAIRS, ch) || /\p{Uppercase}/u.test(ch))
-const isLowerRune = (ch) => NEW_LOWER.has(ch) || /\p{Lowercase}/u.test(ch)
+const ASCII_CLASS = Array.from({ length: 128 }, (_, i) => classify(String.fromCharCode(i)))
+const ASCII_STRAY = Array.from({ length: 128 }, (_, i) => isStrayMark(String.fromCharCode(i)))
+const ASCII_HARD_KIND = Array.from({ length: 128 }, (_, i) => hardKind(String.fromCharCode(i)))
+
+const charCostCode = (tok, cp) => {
+  if (cp < 128) {
+    return tok.asciiCharCost[cp]
+  }
+  const hit = tok.charCostByCode.get(cp)
+  if (hit !== undefined) {
+    return hit
+  }
+  const value = charCost(tok, String.fromCodePoint(cp))
+  tok.charCostByCode.set(cp, value)
+  return value
+}
+const lowerRune = (ch) => {
+  const code = ch.charCodeAt(0)
+  if (code < 128) {
+    return code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : ch
+  }
+  return ch === '\u03F4' ? ch : (NEW_CASE_PAIRS[ch] ?? ch.toLowerCase())
+}
+const isUpperRune = (ch) => {
+  const code = ch.charCodeAt(0)
+  if (code < 128) {
+    return code >= 65 && code <= 90
+  }
+  return (
+    ch !== '\u03F4' &&
+    lowerRune(ch) !== ch &&
+    (Object.prototype.hasOwnProperty.call(NEW_CASE_PAIRS, ch) || /\p{Uppercase}/u.test(ch))
+  )
+}
+const isLowerRune = (ch) => {
+  const code = ch.charCodeAt(0)
+  if (code < 128) {
+    return code >= 97 && code <= 122
+  }
+  return NEW_LOWER.has(ch) || /\p{Lowercase}/u.test(ch)
+}
 const lowerSpan = (span, keepExceptions = false) => {
   let out = ''
   for (const ch of span) {
@@ -983,6 +1091,42 @@ const lowerSpan = (span, keepExceptions = false) => {
 const markCase = (span, family, headMark = false) => {
   if (!span || headMark) {
     return span
+  }
+  // ASCII 快路径：无特殊 Unicode 大小写映射，直接按字节判断
+  let asciiOnly = true
+  for (let i = 0; i < span.length; i++) {
+    if (span.charCodeAt(i) >= 128) {
+      asciiOnly = false
+      break
+    }
+  }
+  if (asciiOnly) {
+    const c0 = span.charCodeAt(0)
+    const firstUpper = c0 >= 65 && c0 <= 90
+    if (family.allcapsMin === 0 && !firstUpper) {
+      return span
+    }
+    let allUpper = true
+    let hasCased = false
+    let tailUpper = false
+    for (let i = 0; i < span.length; i++) {
+      const c = span.charCodeAt(i)
+      const upper = c >= 65 && c <= 90
+      const lower = c >= 97 && c <= 122
+      if (upper || lower) {
+        hasCased = true
+        if (!upper) {
+          allUpper = false
+        }
+      }
+      if (i > 0 && upper) {
+        tailUpper = true
+      }
+    }
+    if (family.allcapsMin > 0 && hasCased && allUpper && span.length >= family.allcapsMin) {
+      return CAPS + span.toLowerCase()
+    }
+    return firstUpper && !tailUpper ? SHIFT + span.toLowerCase() : span
   }
   const first = firstChar(span)
   if (span.includes('\u0130') || span.includes('\u1E9E')) {
@@ -1027,36 +1171,67 @@ const markCase = (span, family, headMark = false) => {
   return lowerRune(first) !== first && isUpperRune(first) && !tailUpper ? SHIFT + lowerSpan(span) : span
 }
 const readRun = (reader, target) => {
-  if (reader.at >= reader.text.length) {
+  const { text } = reader
+  const len = text.length
+  if (reader.at >= len) {
     return false
   }
-  const start = reader.at,
-    first = String.fromCodePoint(reader.text.codePointAt(start))
-  let cls = classify(first)
-  if (cls === 'turn') {
+  const start = reader.at
+  const c0 = text.charCodeAt(start)
+  let cls
+  let kind = 0
+  if (c0 < 128) {
+    cls = ASCII_CLASS[c0]
+    if (cls === 'wordy' && ASCII_STRAY[c0]) {
+      cls = 'stray'
+    }
+    if (cls === 'hard') {
+      kind = ASCII_HARD_KIND[c0]
+    }
+    reader.at += 1
+  } else {
+    const first = String.fromCodePoint(text.codePointAt(start))
+    cls = classify(first)
+    if (cls === 'turn') {
+      reader.at += first.length
+      target.cls = 'punct'
+      target.text = `${first}:`
+      return true
+    }
+    if (cls === 'wordy' && isStrayMark(first)) {
+      cls = 'stray'
+    }
+    if (cls === 'hard') {
+      kind = hardKind(first)
+    }
     reader.at += first.length
-    target.cls = 'punct'
-    target.text = `${first}:`
-    return true
   }
-  if (cls === 'wordy' && isStrayMark(first)) {
-    cls = 'stray'
-  }
-  const kind = cls === 'hard' ? hardKind(first) : 0
-  reader.at += first.length
-  while (reader.at < reader.text.length) {
-    const ch = String.fromCodePoint(reader.text.codePointAt(reader.at)),
-      next = classify(ch)
-    if (!(next === cls || (cls === 'stray' && next === 'wordy' && isStrayMark(ch)))) {
-      break
+  while (reader.at < len) {
+    const c = text.charCodeAt(reader.at)
+    if (c < 128) {
+      const next = ASCII_CLASS[c]
+      if (!(next === cls || (cls === 'stray' && next === 'wordy' && ASCII_STRAY[c]))) {
+        break
+      }
+      if (cls === 'hard' && ASCII_HARD_KIND[c] !== kind) {
+        break
+      }
+      reader.at += 1
+    } else {
+      const cp = text.codePointAt(reader.at)
+      const ch = String.fromCodePoint(cp)
+      const next = classify(ch)
+      if (!(next === cls || (cls === 'stray' && next === 'wordy' && isStrayMark(ch)))) {
+        break
+      }
+      if (cls === 'hard' && !SELECTOR(cp) && hardKind(ch) !== kind) {
+        break
+      }
+      reader.at += ch.length
     }
-    if (cls === 'hard' && !SELECTOR(ch.codePointAt(0)) && hardKind(ch) !== kind) {
-      break
-    }
-    reader.at += ch.length
   }
   target.cls = cls
-  target.text = reader.text.slice(start, reader.at)
+  target.text = text.slice(start, reader.at)
   return true
 }
 const takesRightBorder = (run) => run.cls === 'punct' || hardEow(run.text)
@@ -1128,32 +1303,60 @@ const streamNorm = (normalized, family, rawHeadSpace = true, protectedMarkers = 
   }
   return out.replace(/(.)\uFDD1 ([\uFDD3\uFDD4]*)\uFDD0/gu, `$1${EOW}$2${BOW}`)
 }
-const countVocab = (chars, tok) => {
-  const window = tok.maxPieceLen + 1
+const toCodePoints = (str) => {
+  const len = str.length
+  const out = new Int32Array(len)
+  let count = 0
+  for (let i = 0; i < len;) {
+    const cp = str.codePointAt(i)
+    out[count] = cp
+    count += 1
+    i += cp > 0xffff ? 2 : 1
+  }
+  return count === len ? out : out.subarray(0, count)
+}
+const countVocabCodes = (codes, tok) => {
+  const { maxPieceLen, rootAscii, rootChildren } = tok
+  const window = maxPieceLen + 1
   const best = new Int32Array(window)
-  for (let end = 1; end <= chars.length; end++) {
-    let value = best[(end - 1) % window] + charCost(tok, chars[end - 1])
-    let node = tok.trie
-    for (let start = end - 1; start >= 0 && end - start <= tok.maxPieceLen; start--) {
-      node = node.children.get(chars[start])
-      if (!node) {
-        break
+  const len = codes.length
+  for (let end = 1; end <= len; end++) {
+    let value = best[(end - 1) % window] + charCostCode(tok, codes[end - 1])
+    const limit = end - maxPieceLen > 0 ? end - maxPieceLen : 0
+    const firstCp = codes[end - 1]
+    let node = firstCp < 128 ? rootAscii[firstCp] : rootChildren.get(firstCp)
+    if (node) {
+      if (node.t) {
+        const candidate = best[(end - 1) % window] + 1
+        if (candidate < value) {
+          value = candidate
+        }
       }
-      if (node.terminal) {
-        value = Math.min(value, best[start % window] + 1)
+      for (let start = end - 2; start >= limit; start--) {
+        const cp = codes[start]
+        node = node.c !== null ? node.c.get(cp) : node.k === cp ? node.v : undefined
+        if (!node) {
+          break
+        }
+        if (node.t) {
+          const candidate = best[start % window] + 1
+          if (candidate < value) {
+            value = candidate
+          }
+        }
       }
     }
     best[end % window] = value
   }
-  return best[chars.length % window]
+  return best[len % window]
 }
 const frameTail = (n, tok) => {
   if (n === 0 || tok.fam.frameTail !== 'ladder') {
     return 0
   }
-  const run = '\n'.repeat(n + 2)
-  const chars = Array.from(run)
-  const total = countVocab(chars, tok)
+  const codes = new Int32Array(n + 2)
+  codes.fill(10)
+  const total = countVocabCodes(codes, tok)
   return Math.max(0, total - 1)
 }
 const tile = (text, tok) => {
@@ -1164,7 +1367,7 @@ const tile = (text, tok) => {
     stripped = normalized.replace(/\n+$/, '')
   const tail = tok.fam.frameTail === 'free' ? 0 : frameTail(normalized.length - stripped.length, tok)
   const stream = streamNorm(normalized, tok.fam, text.startsWith(' '), true)
-  return stream ? countVocab(Array.from(stream), tok) + tail : tail
+  return stream ? countVocabCodes(toCodePoints(stream), tok) + tail : tail
 }
 // countContentCtok 正文 token 数(不含 message_overhead).
 // 仅 Claude 族 model 有效;空 model / 非 claude 返回 -1(调用方不得当 v3 默认)

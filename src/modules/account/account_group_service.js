@@ -226,6 +226,25 @@ class AccountGroupService {
   }
 
   /**
+   * 轻量校验分组是否存在及平台归属（单次 HMGET，不读成员数与费用）
+   * @param {string} groupId - 分组ID
+   * @returns {Object|null}
+   */
+  async getGroupBasic(groupId) {
+    try {
+      const client = redis.getClientSafe()
+      const [id, name, platform] = await client.hmget(RedisKeys.accountGroup.group(groupId), 'id', 'name', 'platform')
+      if (!id && !platform) {
+        return null
+      }
+      return { id: id || groupId, name: name || '', platform: platform || '' }
+    } catch (error) {
+      logger.error('获取分组基础信息失败:', error)
+      throw error
+    }
+  }
+
+  /**
    * 获取分组详情
    * @param {string} groupId - 分组ID
    * @returns {Object|null} 分组信息
@@ -233,39 +252,71 @@ class AccountGroupService {
   async getGroup(groupId) {
     try {
       const client = redis.getClientSafe()
-      const groupData = await client.hgetall(RedisKeys.accountGroup.group(groupId))
+      const offset = config.system.timezoneOffset
+      const now = new Date()
+      const day = timezone.getDateStringInTimezone(now, offset)
+      const week = timezone.getWeekStringInTimezone(now, offset)
+      const month = day.slice(0, 7)
 
-      if (!groupData || Object.keys(groupData).length === 0) {
-        return null
+      let groupData
+      let memberCount = 0
+      let dailyRaw = null
+      let weeklyRaw = null
+      let monthlyRaw = null
+
+      if (typeof client.pipeline === 'function') {
+        const pipeline = client.pipeline()
+        pipeline.hgetall(RedisKeys.accountGroup.group(groupId))
+        pipeline.scard(RedisKeys.accountGroup.members(groupId))
+        pipeline.get(RedisKeys.accountGroup.costDaily(groupId, day))
+        pipeline.get(RedisKeys.accountGroup.costWeekly(groupId, week))
+        pipeline.get(RedisKeys.accountGroup.costMonthly(groupId, month))
+        const results = await pipeline.exec()
+        if (results?.[0]?.[0]) {
+          throw results[0][0]
+        }
+        groupData = results?.[0]?.[1]
+        if (!groupData || Object.keys(groupData).length === 0) {
+          return null
+        }
+        if (results?.[1]?.[0]) {
+          throw results[1][0]
+        }
+        memberCount = results?.[1]?.[1] || 0
+        if (!results?.[2]?.[0]) {
+          dailyRaw = results?.[2]?.[1]
+        }
+        if (!results?.[3]?.[0]) {
+          weeklyRaw = results?.[3]?.[1]
+        }
+        if (!results?.[4]?.[0]) {
+          monthlyRaw = results?.[4]?.[1]
+        }
+      } else {
+        groupData = await client.hgetall(RedisKeys.accountGroup.group(groupId))
+        if (!groupData || Object.keys(groupData).length === 0) {
+          return null
+        }
+        memberCount = await client.scard(RedisKeys.accountGroup.members(groupId))
+        try {
+          ;[dailyRaw, weeklyRaw, monthlyRaw] = await Promise.all([
+            client.get(RedisKeys.accountGroup.costDaily(groupId, day)),
+            client.get(RedisKeys.accountGroup.costWeekly(groupId, week)),
+            client.get(RedisKeys.accountGroup.costMonthly(groupId, month)),
+          ])
+        } catch (usageError) {
+          logger.debug(`[account-group] usage cost read skip groupId=${groupId}: ${usageError.message}`)
+        }
       }
 
-      // 获取成员数量
-      const memberCount = await client.scard(RedisKeys.accountGroup.members(groupId))
-
-      // 业务时区日/周/月已用额度（与 group_policy 记账键一致）
-      let usageCost = { daily: 0, weekly: 0, monthly: 0 }
-      try {
-        const offset = config.system.timezoneOffset
-        const now = new Date()
-        const day = timezone.getDateStringInTimezone(now, offset)
-        const week = timezone.getWeekStringInTimezone(now, offset)
-        const month = day.slice(0, 7)
-        const [dailyRaw, weeklyRaw, monthlyRaw] = await Promise.all([
-          client.get(RedisKeys.accountGroup.costDaily(groupId, day)),
-          client.get(RedisKeys.accountGroup.costWeekly(groupId, week)),
-          client.get(RedisKeys.accountGroup.costMonthly(groupId, month)),
-        ])
-        const toNumber = (raw) => {
-          const value = Number(raw)
-          return Number.isFinite(value) ? value : 0
-        }
-        usageCost = {
-          daily: toNumber(dailyRaw),
-          weekly: toNumber(weeklyRaw),
-          monthly: toNumber(monthlyRaw),
-        }
-      } catch (usageError) {
-        logger.debug(`[account-group] usage cost read skip groupId=${groupId}: ${usageError.message}`)
+      const toNumber = (raw) => {
+        const value = Number(raw)
+        return Number.isFinite(value) ? value : 0
+      }
+      const usageCost = {
+        daily: toNumber(dailyRaw),
+        weekly: toNumber(weeklyRaw),
+        monthly: toNumber(monthlyRaw),
       }
 
       return groupConstants.presentGroup(groupData, {
@@ -287,13 +338,56 @@ class AccountGroupService {
     try {
       const client = redis.getClientSafe()
       const groupIds = await client.smembers(RedisKeys.accountGroup.groups)
+      if (!groupIds || groupIds.length === 0) {
+        return []
+      }
 
       const groups = []
-      for (const groupId of groupIds) {
-        const group = await this.getGroup(groupId)
-        if (group) {
-          // 如果指定了平台，进行筛选
+      if (typeof client.pipeline === 'function') {
+        const offset = config.system.timezoneOffset
+        const now = new Date()
+        const day = timezone.getDateStringInTimezone(now, offset)
+        const week = timezone.getWeekStringInTimezone(now, offset)
+        const month = day.slice(0, 7)
+
+        const pipeline = client.pipeline()
+        for (const groupId of groupIds) {
+          pipeline.hgetall(RedisKeys.accountGroup.group(groupId))
+          pipeline.scard(RedisKeys.accountGroup.members(groupId))
+          pipeline.get(RedisKeys.accountGroup.costDaily(groupId, day))
+          pipeline.get(RedisKeys.accountGroup.costWeekly(groupId, week))
+          pipeline.get(RedisKeys.accountGroup.costMonthly(groupId, month))
+        }
+        const results = await pipeline.exec()
+        const toNumber = (raw) => {
+          const value = Number(raw)
+          return Number.isFinite(value) ? value : 0
+        }
+
+        for (let i = 0; i < groupIds.length; i++) {
+          const base = i * 5
+          const [errData, groupData] = results[base] || []
+          if (errData || !groupData || Object.keys(groupData).length === 0) {
+            continue
+          }
+          if (platform && groupData.platform !== platform) {
+            continue
+          }
+          const memberCount = results[base + 1]?.[0] ? 0 : results[base + 1]?.[1] || 0
+          const usageCost = {
+            daily: results[base + 2]?.[0] ? 0 : toNumber(results[base + 2]?.[1]),
+            weekly: results[base + 3]?.[0] ? 0 : toNumber(results[base + 3]?.[1]),
+            monthly: results[base + 4]?.[0] ? 0 : toNumber(results[base + 4]?.[1]),
+          }
+          const group = groupConstants.presentGroup(groupData, { memberCount, usageCost })
           if (!platform || group.platform === platform) {
+            groups.push(group)
+          }
+        }
+      } else {
+        for (const groupId of groupIds) {
+          const group = await this.getGroup(groupId)
+          if (group && (!platform || group.platform === platform)) {
             groups.push(group)
           }
         }
@@ -621,7 +715,7 @@ class AccountGroupService {
         }
       }
 
-      // 对于反向索引为空的账户，单独查询并补建索引（处理部分缺失情况）
+      // 对于反向索引为空的账户，仅在未完成迁移时回退逐个查询并补建（已迁移环境下空集合代表账户本就不属于任何分组）
       const emptyIndexAccountIds = []
       for (const accountId of accountIds) {
         const ids = accountGroupIdsMap.get(accountId) || []
@@ -630,19 +724,21 @@ class AccountGroupService {
         }
       }
       if (emptyIndexAccountIds.length > 0 && emptyIndexAccountIds.length < accountIds.length) {
-        // 部分账户索引缺失，逐个查询并补建
-        for (const accountId of emptyIndexAccountIds) {
-          try {
-            const groups = await this.getAccountGroups(accountId)
-            if (groups.length > 0) {
-              const groupIds = groups.map((g) => g.id)
-              accountGroupIdsMap.set(accountId, groupIds)
-              groupIds.forEach((id) => uniqueGroupIds.add(id))
-              // 异步补建反向索引
-              client.sadd(RedisKeys.accountGroup.reverse(platform, accountId), ...groupIds).catch(() => {})
+        const migrated = await client.get(RedisKeys.accountGroup.reverseMigrated)
+        if (migrated !== 'true') {
+          for (const accountId of emptyIndexAccountIds) {
+            try {
+              const groups = await this.getAccountGroups(accountId)
+              if (groups.length > 0) {
+                const groupIds = groups.map((g) => g.id)
+                accountGroupIdsMap.set(accountId, groupIds)
+                groupIds.forEach((id) => uniqueGroupIds.add(id))
+                // 异步补建反向索引
+                client.sadd(RedisKeys.accountGroup.reverse(platform, accountId), ...groupIds).catch(() => {})
+              }
+            } catch {
+              // 忽略错误，保持空数组
             }
-          } catch {
-            // 忽略错误，保持空数组
           }
         }
       }

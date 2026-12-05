@@ -3,6 +3,7 @@ import { startUpstreamTiming, finishUpstreamTiming, trackRequestTiming } from '.
 import { fileURLToPath } from 'node:url'
 import https from 'node:https'
 import zlib from 'node:zlib'
+import { promisify } from 'node:util'
 import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
 import { ClaudeStreamState } from './relay_claude_stream_state.js'
 import { mergeClaudeMessageTurns } from './relay_claude_message_turns.js'
@@ -32,11 +33,8 @@ import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import * as metadataUserIdHelper from './relay_metadata_user_id_helper.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import crypto from 'node:crypto'
-import {
-  getHttpsAgentForStream,
-  getHttpsAgentForNonStream,
-  getPricingData,
-} from '../../common/performance_optimizer.js'
+import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
+import { pricingService } from '../pricing/pricing_service.js'
 import { buildClaudeBetaHeader } from './relay_claude_beta.js'
 import { buildClaudeCliUserAgent } from './relay_claude_cli_version.js'
 import {
@@ -44,7 +42,7 @@ import {
   ensureBillingCchPlaceholder,
   syncBillingHeaderVersion,
 } from './relay_claude_billing_header.js'
-import { signClaudeMessagesBody } from './relay_claude_cch_signing.js'
+import { signClaudeMessagesBodyToBuffer } from './relay_claude_cch_signing.js'
 import { normalizeClaudeRequestForModel } from './translator/relay_translator_thinking.js'
 import { prepareCacheControlForOfficialClaude } from './translator/relay_translator_cache_control.js'
 import {
@@ -58,6 +56,12 @@ import { sanitizeClaudeBodyFallbacks } from './translator/relay_translator_body_
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
+const gunzipAsync = promisify(zlib.gunzip)
+const inflateAsync = promisify(zlib.inflate)
+
+// ClaudeStreamState 仅关心 message_start / message_delta / message_stop / error 四类事件；
+// 99%+ 的 content_block_delta 帧可跳过 JSON.parse 直接透传
+const needsClaudeStreamObserve = (frame) => frame.includes('message_') || frame.includes('error')
 
 class ClaudeRelayService {
   constructor() {
@@ -446,6 +450,10 @@ class ClaudeRelayService {
       if (!transformed || typeof transformed !== 'string') {
         return transformed
       }
+      // 快速跳过普通文本/思考 delta 块，仅在出现 tool_use / name 字段时解析还原工具名
+      if (!transformed.includes('"tool_use"') && !transformed.includes('"name"')) {
+        return transformed
+      }
 
       const parser = new IncrementalSSEParser()
       return parser
@@ -685,13 +693,17 @@ class ClaudeRelayService {
         let shouldRetry
 
         do {
-          // 每次重试从 bodyStore 解析新对象，避免闭包捕获
+          // 首次尝试复用 processedBody；仅在重试时从 bodyStore 解析干净副本（省去首轮多余 JSON.parse）
           let retryRequestBody
-          try {
-            retryRequestBody = JSON.parse(this.bodyStore.get(bodyStoreIdNonStream))
-          } catch (parseError) {
-            logger.error(`Failed to parse body for retry: ${parseError.message}`)
-            throw new Error(`Request body parse failed: ${parseError.message}`, { cause: parseError })
+          if (retryCount === 0 && maxRetries === 0) {
+            retryRequestBody = processedBody
+          } else {
+            try {
+              retryRequestBody = JSON.parse(this.bodyStore.get(bodyStoreIdNonStream))
+            } catch (parseError) {
+              logger.error(`Failed to parse body for retry: ${parseError.message}`)
+              throw new Error(`Request body parse failed: ${parseError.message}`, { cause: parseError })
+            }
           }
           response = await this._makeClaudeRequest(
             retryRequestBody,
@@ -1393,23 +1405,14 @@ class ClaudeRelayService {
     }
 
     try {
-      // 使用缓存的定价数据
-      const pricingFilePath = path.join(__dirname, '../../data/model_pricing.json')
-      const pricingData = getPricingData(pricingFilePath)
-
-      if (!pricingData) {
-        logger.warn('Model pricing file not found, skipping max_tokens validation')
-        return
-      }
-
       const model = body.model || 'claude-sonnet-4-20250514'
 
-      // 查找对应模型的配置
-      const modelConfig = pricingData[model]
+      // 使用内存缓存的 pricingService（修复原 ../../data 路径错误导致的每请求同步 fs.existsSync + warn）
+      const modelConfig = pricingService.getModelPricing(model)
 
       if (!modelConfig) {
         // 如果找不到模型配置，直接透传客户端参数，不进行任何干预
-        logger.info(`Model ${model} not found in pricing file, passing through client parameters without modification`)
+        logger.debug(`Model ${model} not found in pricing data, passing through client parameters without modification`)
         return
       }
 
@@ -1593,11 +1596,10 @@ class ClaudeRelayService {
       ensureBillingCchPlaceholder(requestPayload)
     }
 
-    // 序列化请求体后签 cch，再算 content-length（须在 billing sync 之后）
+    // 序列化请求体后签 cch，直接输出 UTF-8 Buffer 兼得 content-length（避免双重 UTF-8 编码）
     // DEC_20261001_114137 OAuth 官方上游补 cch 签名
-    const bodyString = await signClaudeMessagesBody(JSON.stringify(requestPayload), requestPayload)
-    const contentLength = Buffer.byteLength(bodyString, 'utf8')
-    headers['content-length'] = String(contentLength)
+    const bodyBuffer = await signClaudeMessagesBodyToBuffer(JSON.stringify(requestPayload), requestPayload)
+    headers['content-length'] = String(bodyBuffer.length)
 
     logger.debug(`Request User-Agent: ${headers['User-Agent']}`)
 
@@ -1619,7 +1621,10 @@ class ClaudeRelayService {
     })
     return {
       requestPayload,
-      bodyString,
+      bodyBuffer,
+      get bodyString() {
+        return bodyBuffer.toString('utf8')
+      },
       headers,
       isRealClaudeCode,
       toolNameMap,
@@ -1671,7 +1676,7 @@ class ClaudeRelayService {
       return prepared.abortResponse
     }
 
-    let { bodyString } = prepared
+    let bodyPayload = prepared.bodyBuffer ?? prepared.bodyString
     const { headers, isRealClaudeCode, toolNameMap } = prepared
 
     return new Promise((resolve, reject) => {
@@ -1703,25 +1708,25 @@ class ClaudeRelayService {
           chunks.push(chunk)
         })
 
-        res.on('end', () => {
+        res.on('end', async () => {
           finishUpstreamTiming(requestOptions.clientRequest, { headersOnly: false })
           try {
             // 一次性合并所有 chunks
             const responseData = Buffer.concat(chunks)
             let responseBody = ''
 
-            // 根据Content-Encoding处理响应数据
+            // 根据Content-Encoding异步解压，避免阻塞事件循环
             const contentEncoding = res.headers['content-encoding']
             if (contentEncoding === 'gzip') {
               try {
-                responseBody = zlib.gunzipSync(responseData).toString('utf8')
+                responseBody = (await gunzipAsync(responseData)).toString('utf8')
               } catch (unzipError) {
                 logger.error('Failed to decompress gzip response:', unzipError)
                 responseBody = responseData.toString('utf8')
               }
             } else if (contentEncoding === 'deflate') {
               try {
-                responseBody = zlib.inflateSync(responseData).toString('utf8')
+                responseBody = (await inflateAsync(responseData)).toString('utf8')
               } catch (unzipError) {
                 logger.error('Failed to decompress deflate response:', unzipError)
                 responseBody = responseData.toString('utf8')
@@ -1790,10 +1795,10 @@ class ClaudeRelayService {
         reject(new Error('Request timeout'))
       })
 
-      // 写入请求体
-      req.write(bodyString)
-      // 内存优化：立即清空 bodyString 引用，避免闭包捕获
-      bodyString = null
+      // 写入请求体（直接写 UTF-8 Buffer，避免再次编码）
+      req.write(bodyPayload)
+      // 内存优化：立即清空引用，避免闭包捕获
+      bodyPayload = null
       req.end()
     })
   }
@@ -1812,6 +1817,7 @@ class ClaudeRelayService {
     let queueRequestId = null
     let selectedAccountId = null
     let proxyResolution = null
+    let requestBodyStoreId = null
     const releaseRequestResources = responseStream.req?._crsRetainRequestResources?.()
 
     try {
@@ -2001,6 +2007,7 @@ class ClaudeRelayService {
       const originalBodyString = JSON.stringify(processedBody)
       const bodyStoreId = ++this._bodyStoreIdCounter
       this.bodyStore.set(bodyStoreId, originalBodyString)
+      requestBodyStoreId = bodyStoreId
 
       // 获取代理配置（解构改造后返回的 { agent, proxyId, contextKey }）
       proxyResolution = await this._getProxyAgent(accountId)
@@ -2057,6 +2064,10 @@ class ClaudeRelayService {
       }
       throw error
     } finally {
+      // 兜底清理 bodyStore，避免早期异常/abort 路径泄漏整份请求体
+      if (requestBodyStoreId !== null) {
+        this.bodyStore.delete(requestBodyStoreId)
+      }
       // 释放用户消息队列锁（兜底，正常情况下已在收到响应头后提前释放）
       if (queueLockAcquired && queueRequestId && selectedAccountId) {
         try {
@@ -2113,7 +2124,7 @@ class ClaudeRelayService {
       return prepared.abortResponse
     }
 
-    let { bodyString } = prepared
+    let bodyPayload = prepared.bodyBuffer ?? prepared.bodyString
     const { headers, toolNameMap } = prepared
     const toolNameStreamTransformer = this._createToolNameStripperStreamTransformer(streamTransformer, toolNameMap)
 
@@ -2757,9 +2768,11 @@ class ClaudeRelayService {
             if (state.terminalType) {
               break
             }
-            const event = parseSSEEvent(frame)
-            if (event.type === 'data') {
-              state.observe(event.data)
+            if (needsClaudeStreamObserve(frame)) {
+              const event = parseSSEEvent(frame)
+              if (event.type === 'data') {
+                state.observe(event.data)
+              }
             }
             if (state.terminalType === 'error') {
               if (output && isStreamWritable(responseStream)) {
@@ -3143,10 +3156,10 @@ class ClaudeRelayService {
       // 处理客户端断开：不销毁上游，继续 drain 收 message_delta.usage 再计费
       responseStream.on('close', onClientClose)
 
-      // 写入请求体
-      req.write(bodyString)
-      // 内存优化：立即清空 bodyString 引用，避免闭包捕获
-      bodyString = null
+      // 写入请求体（直接写 UTF-8 Buffer，避免再次编码）
+      req.write(bodyPayload)
+      // 内存优化：立即清空引用，避免闭包捕获
+      bodyPayload = null
       req.end()
     })
   }

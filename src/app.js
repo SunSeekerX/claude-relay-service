@@ -71,6 +71,7 @@ import { proxyResolver } from './modules/proxy/proxy_resolver.js'
 import { createRequestDetailMeta } from './modules/relay/relay_request_detail_helper.js'
 import { paymentOrderService } from './modules/payment/payment_order_service.js'
 import { rateLimitCleanupService } from './modules/relay/relay_rate_limit_cleanup_service.js'
+import { webhookAlertService } from './modules/webhook/webhook_alert_service.js'
 import { userMessageQueueService } from './modules/user/user_message_queue_service.js'
 import { accountTestSchedulerService } from './modules/account/account_test_scheduler_service.js'
 import { proxyHealthService } from './modules/proxy/proxy_health_service.js'
@@ -253,8 +254,12 @@ export class Application {
       this.app.use(
         compression({
           filter: (req, res) => {
-            // 不压缩 Server-Sent Events
-            if (res.getHeader('Content-Type') === 'text/event-stream') {
+            // 不压缩 Server-Sent Events（兼容带 ; charset=utf-8 参数的 Content-Type）
+            if (
+              String(res.getHeader('Content-Type') || '')
+                .toLowerCase()
+                .includes('text/event-stream')
+            ) {
               return false
             }
             // 使用默认的压缩判断
@@ -1415,10 +1420,16 @@ export class Application {
         ])
 
         await redis.cleanup()
+        await webhookAlertService.scanExpiringApiKeys().catch((alertErr) => {
+          logger.warn('Expiring API key alert scan failed:', alertErr)
+        })
 
         logger.success(`Cleanup completed: ${expiredKeys} expired keys, ${errorAccounts} error accounts reset`)
       } catch (error) {
         logger.error('Cleanup task failed:', error)
+        void webhookAlertService
+          .notifySystemError('cron_cleanup', error, { reason: '定时清理任务异常' })
+          .catch(() => {})
       }
     }, config.system.cleanupInterval)
 
@@ -1433,11 +1444,17 @@ export class Application {
           await paymentOrderService.expireTimedOutOrders()
         } catch (error) {
           logger.error('[payment] expire orders task failed:', error)
+          void webhookAlertService
+            .notifySystemError('payment_cron', error, { reason: '支付订单过期扫描异常' })
+            .catch(() => {})
         }
         try {
           await paymentOrderService.reconcileInstanceDailyReservations()
         } catch (error) {
           logger.error('[payment] reconcile instance reservations task failed:', error)
+          void webhookAlertService
+            .notifySystemError('payment_cron', error, { reason: '支付渠道预留对账异常' })
+            .catch(() => {})
         }
       },
       5 * 60 * 1000,

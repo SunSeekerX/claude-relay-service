@@ -54,7 +54,7 @@ const snakeCaseCommonResolver = (componentName) => {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
-  const apiTarget = env.VITE_API_TARGET || 'http://localhost:3000'
+  const apiTarget = env.VITE_API_TARGET || 'http://127.0.0.1:3000'
   const httpProxy = env.VITE_HTTP_PROXY || env.HTTP_PROXY || env.http_proxy
   const basePath = env.VITE_APP_BASE_URL || (mode === 'development' ? '/admin/' : '/admin-next/')
 
@@ -162,6 +162,7 @@ export default defineConfig(({ mode }) => {
         output: {
           manualChunks(id) {
             if (!id.includes('node_modules')) return
+            if (id.includes('xlsx-js-style')) return 'xlsx'
             if (id.includes('chart.js')) return 'chart'
             if (
               id.includes('/vue/') ||

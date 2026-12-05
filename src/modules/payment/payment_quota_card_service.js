@@ -474,13 +474,38 @@ class QuotaCardService {
         transaction.sadd(RedisKeys.redemption.all, redemptionId)
         transaction.sadd(RedisKeys.redemption.byUser(userId), redemptionId)
         transaction.sadd(RedisKeys.redemption.byApikey(apiKeyId), redemptionId)
-        return { transaction, value: this._redemptionResult(data) }
+        const historyEntry =
+          quotaAdded > 0
+            ? {
+                id: `redemption:${redemptionId}:redeem`,
+                time: data.timestamp,
+                action: 'quota_card_redeem',
+                source: 'quota_card',
+                operator: username || userId || '用户',
+                operatorType: userId ? 'user' : 'system',
+                keySnapshot: keyData,
+                before: { totalCostLimit: beforeLimit },
+                after: { totalCostLimit: Math.round((beforeLimit + quotaAdded) * 1e6) / 1e6 },
+                delta: { amount: quotaAdded },
+                meta: {
+                  cardId: card.id,
+                  cardCode: card.code,
+                  cardType: card.type,
+                  redemptionId,
+                },
+              }
+            : null
+        return { transaction, value: { response: this._redemptionResult(data), historyEntry } }
       })
       if (result.expired) {
         throw new Error('卡片已过期')
       }
-      logger.success(`Card redeemed to key ${apiKeyId}: ${result.redemptionId}`)
-      return result
+      if (result.historyEntry) {
+        await apiKeyService.appendChangeHistory(apiKeyId, result.historyEntry)
+      }
+      const response = result.response || result
+      logger.success(`Card redeemed to key ${apiKeyId}: ${response.redemptionId}`)
+      return response
     } catch (error) {
       logger.error('Failed to redeem card:', error)
       throw error
@@ -550,20 +575,52 @@ class QuotaCardService {
         transaction.hset(cardKey, { status: 'revoked', revokedAt: now, revokedBy, revokeReason: reason })
         transaction.srem(RedisKeys.quotaCard.status('redeemed'), data.cardId)
         transaction.sadd(RedisKeys.quotaCard.status('revoked'), data.cardId)
+        const historyEntry =
+          actualDeducted > 0
+            ? {
+                id: `redemption:${redemptionId}:revoke`,
+                time: now,
+                action: 'quota_card_revoke',
+                source: 'quota_card',
+                operator: revokedBy || 'admin',
+                operatorType: 'admin',
+                keySnapshot: keyData,
+                before: { totalCostLimit: Number(keyData.totalCostLimit ?? 0) },
+                after: {
+                  totalCostLimit: Math.round((Number(keyData.totalCostLimit ?? 0) - actualDeducted) * 1e6) / 1e6,
+                },
+                delta: { amount: -actualDeducted },
+                meta: {
+                  cardId: data.cardId,
+                  cardCode: data.cardCode,
+                  cardType: data.cardType,
+                  redemptionId,
+                  reason,
+                },
+              }
+            : null
         return {
           transaction,
           value: {
-            success: true,
-            redemptionId,
-            cardCode: data.cardCode,
-            actualDeducted,
-            actualTimeDeductedMs,
-            reason,
+            response: {
+              success: true,
+              redemptionId,
+              cardCode: data.cardCode,
+              actualDeducted,
+              actualTimeDeductedMs,
+              reason,
+            },
+            historyEntry,
+            apiKeyId: data.apiKeyId,
           },
         }
       })
+      if (result.historyEntry) {
+        await apiKeyService.appendChangeHistory(result.apiKeyId, result.historyEntry)
+      }
+      const response = result.response || result
       logger.success(`Revoked redemption ${redemptionId} by ${revokedBy}`)
-      return result
+      return response
     } catch (error) {
       logger.error('Failed to revoke redemption:', error)
       throw error

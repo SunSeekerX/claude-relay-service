@@ -159,6 +159,11 @@ const routes = [
     ]
   },
   {
+    path: '/quota-changes',
+    redirect: { path: '/api-keys', query: { tab: 'quota-changes' } },
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/accounts',
     component: MainLayout,
     meta: { requiresAuth: true },
@@ -260,6 +265,21 @@ const routes = [
   {
     path: '/security-events',
     redirect: { name: 'Settings', params: { section: 'securityEvents' } },
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/audit-logs',
+    redirect: { name: 'Settings', params: { section: 'auditLogs' } },
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/data-backup',
+    redirect: { name: 'Settings', params: { section: 'dataBackup' } },
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/account-errors',
+    redirect: { path: '/accounts', query: { tab: 'errorHistory' } },
     meta: { requiresAuth: true }
   },
   {

@@ -19,8 +19,8 @@ const keepAliveAgent = new https.Agent({
   keepAlive: true,
   keepAliveMsecs: 30000,
   timeout: 120000,
-  maxSockets: 100,
-  maxFreeSockets: 10,
+  maxSockets: 4096,
+  maxFreeSockets: 256,
 })
 
 const errorBodyText = (body) => (typeof body === 'string' ? body : JSON.stringify(body ?? {}))

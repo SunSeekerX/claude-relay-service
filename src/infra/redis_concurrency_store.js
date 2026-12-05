@@ -9,6 +9,20 @@ import { RedisLua } from './redis_lua.js'
 // 均经同一单例解析。含原子性 Lua 脚本（逐字保留）。
 // ===
 
+const ensureConcurrencyCommands = (client) => {
+  if (!client || typeof client.defineCommand !== 'function') {
+    return false
+  }
+  if (!client._crsConcurrencyCmdsDefined) {
+    client.defineCommand('crsConcurrencyIncr', { numberOfKeys: 1, lua: RedisLua.concurrency.incr })
+    client.defineCommand('crsConcurrencyRefresh', { numberOfKeys: 1, lua: RedisLua.concurrency.refreshLease })
+    client.defineCommand('crsConcurrencyDecr', { numberOfKeys: 1, lua: RedisLua.concurrency.decr })
+    client.defineCommand('crsConcurrencyGet', { numberOfKeys: 1, lua: RedisLua.concurrency.get })
+    client._crsConcurrencyCmdsDefined = true
+  }
+  return true
+}
+
 export const attach = (redisClient) => {
   // 获取并发配置
   redisClient._getConcurrencyConfig = function () {
@@ -68,7 +82,9 @@ export const attach = (redisClient) => {
       const expireAt = now + lease * 1000
       const ttl = TTL.concurrencyLeaseMs(lease, cleanupGraceSeconds)
 
-      const count = await this.client.eval(RedisLua.concurrency.incr, 1, key, requestId, expireAt, now, ttl)
+      const count = ensureConcurrencyCommands(this.client)
+        ? await this.client.crsConcurrencyIncr(key, requestId, expireAt, now, ttl)
+        : await this.client.eval(RedisLua.concurrency.incr, 1, key, requestId, expireAt, now, ttl)
       logger.database(`Incremented concurrency for key ${apiKeyId}: ${count} (request ${requestId})`)
       return count
     } catch (error) {
@@ -91,7 +107,9 @@ export const attach = (redisClient) => {
       const expireAt = now + lease * 1000
       const ttl = TTL.concurrencyLeaseMs(lease, cleanupGraceSeconds)
 
-      const refreshed = await this.client.eval(RedisLua.concurrency.refreshLease, 1, key, requestId, expireAt, now, ttl)
+      const refreshed = ensureConcurrencyCommands(this.client)
+        ? await this.client.crsConcurrencyRefresh(key, requestId, expireAt, now, ttl)
+        : await this.client.eval(RedisLua.concurrency.refreshLease, 1, key, requestId, expireAt, now, ttl)
       if (refreshed === 1) {
         logger.debug(`Refreshed concurrency lease for key ${apiKeyId} (request ${requestId})`)
       }
@@ -108,7 +126,9 @@ export const attach = (redisClient) => {
       const key = RedisKeys.concurrency.byKey(apiKeyId)
       const now = Date.now()
 
-      const count = await this.client.eval(RedisLua.concurrency.decr, 1, key, requestId || '', now)
+      const count = ensureConcurrencyCommands(this.client)
+        ? await this.client.crsConcurrencyDecr(key, requestId || '', now)
+        : await this.client.eval(RedisLua.concurrency.decr, 1, key, requestId || '', now)
       logger.database(`Decremented concurrency for key ${apiKeyId}: ${count} (request ${requestId || 'n/a'})`)
       return count
     } catch (error) {
@@ -123,12 +143,47 @@ export const attach = (redisClient) => {
       const key = RedisKeys.concurrency.byKey(apiKeyId)
       const now = Date.now()
 
-      const count = await this.client.eval(RedisLua.concurrency.get, 1, key, now)
+      const count = ensureConcurrencyCommands(this.client)
+        ? await this.client.crsConcurrencyGet(key, now)
+        : await this.client.eval(RedisLua.concurrency.get, 1, key, now)
       return parseInt(count || 0)
     } catch (error) {
       logger.error('Failed to get concurrency:', error)
       return 0
     }
+  }
+
+  // 批量获取多个并发键的当前并发数（单次 pipeline + EVALSHA，避免 N 次串行 RTT）
+  redisClient.batchGetConcurrency = async function (compositeKeys) {
+    const result = new Map()
+    if (!Array.isArray(compositeKeys) || compositeKeys.length === 0) {
+      return result
+    }
+    const now = Date.now()
+    if (typeof this.client?.pipeline !== 'function') {
+      await Promise.all(
+        compositeKeys.map(async (compositeKey) => {
+          result.set(compositeKey, await this.getConcurrency(compositeKey))
+        }),
+      )
+      return result
+    }
+    const useCmd = ensureConcurrencyCommands(this.client)
+    const pipeline = this.client.pipeline()
+    for (const compositeKey of compositeKeys) {
+      const key = RedisKeys.concurrency.byKey(compositeKey)
+      if (useCmd && typeof pipeline.crsConcurrencyGet === 'function') {
+        pipeline.crsConcurrencyGet(key, now)
+      } else {
+        pipeline.eval(RedisLua.concurrency.get, 1, key, now)
+      }
+    }
+    const rows = await pipeline.exec()
+    for (let i = 0; i < compositeKeys.length; i++) {
+      const [err, val] = rows?.[i] || []
+      result.set(compositeKeys[i], !err ? parseInt(val || 0) : 0)
+    }
+    return result
   }
 
   // Claude Console 账户并发控制（复用现有并发机制）

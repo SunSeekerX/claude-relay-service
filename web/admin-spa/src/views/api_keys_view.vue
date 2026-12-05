@@ -14,6 +14,15 @@
 
         <!-- Tab Content -->
         <RelayRoutesPanel v-if="activeTab === 'routes'" />
+        <QuotaChangeHistoryPanel
+          v-else-if="activeTab === 'quotaChanges'"
+          ref="quotaHistoryPanelRef"
+          :initial-key-id="quotaHistoryFocusKeyId"
+          :initial-key-name="quotaHistoryFocusKeyName"
+          @edit-key="openEditKeyFromHistory"
+          @key-filter-change="handleQuotaHistoryKeyFilterChange"
+          @locate-key="handleLocateKeyFromHistory"
+        />
         <!-- 活跃 API Keys Tab Panel -->
         <div v-if="activeTab === 'active'" class="tab-panel">
           <div class="admin-toolbar">
@@ -117,7 +126,10 @@
             <!-- 右侧：操作按钮组 -->
             <div class="admin-actions">
               <!-- 刷新按钮 -->
-              <button class="btn btn-secondary" @click="credentialHistory.open()">Key 轨迹</button>
+              <button class="btn btn-secondary" type="button" @click="onApiKeyTabChange('quotaChanges')">
+                <i class="i-lucide-scroll-text mr-1" />额度变化
+              </button>
+              <button class="btn btn-secondary" type="button" @click="credentialHistory.open()">Key 轨迹</button>
               <button
                 class="group relative flex items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-4 py-2 text-sm font-medium text-gray-700 shadow-sm transition-all duration-200 hover:border-gray-300 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200 dark:hover:border-gray-500 sm:w-auto"
                 :disabled="apiKeysLoading"
@@ -375,7 +387,7 @@
           </div>
 
           <!-- 桌面端表格视图 -->
-          <div v-else class="table-wrapper hidden md:block">
+          <div v-else-if="!isMobile" class="table-wrapper">
             <VirtualTable  class="table-container table-container--scroll" fill-height mobile-fill :row-key="key => key.id" :rows="paginatedApiKeys">
 <table class="w-full">
                 <thead
@@ -555,6 +567,14 @@
                             @click.stop="copyText(key.name)"
                           >
                             {{ key.name }}
+                          </div>
+                          <!-- 备注说明 -->
+                          <div
+                            v-if="key.description"
+                            class="mt-0.5 max-w-[240px] truncate text-sm text-gray-500 dark:text-gray-400"
+                            :title="key.description"
+                          >
+                            {{ key.description }}
                           </div>
                           <!-- 显示所有者信息 -->
                           <div
@@ -1392,8 +1412,8 @@
 </VirtualTable>
           </div>
 
-          <!-- 移动端卡片视图 -->
-          <div v-if="!apiKeysLoading && sortedApiKeys.length > 0" class="space-y-3 md:hidden">
+          <!-- 移动端卡片视图（仅移动端断点挂载，避免桌面端隐藏渲染 100 张重卡片导致数秒卡顿） -->
+          <div v-if="isMobile && !apiKeysLoading && sortedApiKeys.length > 0" class="space-y-3">
             <div
               v-for="key in paginatedApiKeys"
               :key="key.id"
@@ -1418,6 +1438,13 @@
                     >
                       {{ key.name }}
                     </h4>
+                    <p
+                      v-if="key.description"
+                      class="mt-0.5 max-w-[240px] truncate text-sm text-gray-500 dark:text-gray-400"
+                      :title="key.description"
+                    >
+                      {{ key.description }}
+                    </p>
                     <p class="mt-0.5 text-sm text-gray-500 dark:text-gray-400">
                       {{ key.id }}
                     </p>
@@ -2337,6 +2364,15 @@
                       <td class="operations-column operations-cell px-3 py-3">
                         <div class="flex items-center gap-2">
                           <button
+                            class="rounded-lg bg-purple-50 px-3 py-1.5 text-sm font-medium text-purple-600 transition-colors hover:bg-purple-100 dark:bg-purple-900/30 dark:text-purple-300 dark:hover:bg-purple-900/50"
+                            title="查看变更记录"
+                            type="button"
+                            @click="openChangeHistoryModal(key)"
+                          >
+                            <i class="i-lucide-scroll-text mr-1" />
+                            记录
+                          </button>
+                          <button
                             v-if="key.canRestore"
                             class="rounded-lg bg-green-50 px-3 py-1.5 text-sm font-medium text-green-600 transition-colors hover:bg-green-100 dark:bg-green-900/30 dark:text-green-400 dark:hover:bg-green-900/50"
                             title="恢复 API Key"
@@ -2406,6 +2442,7 @@
       :api-key-name="changeHistoryApiKey?.name || ''"
       :key-id="changeHistoryApiKey.id"
       @close="showChangeHistoryModal = false"
+      @open-unified="openUnifiedQuotaHistory"
     />
 
     <NewApiKeyModal
@@ -2430,6 +2467,7 @@
 
     <!-- 过期时间编辑弹窗 -->
     <ExpiryEditModal
+      v-if="expiryModalMounted"
       ref="expiryEditModalRef"
       :api-key="editingExpiryKey || { id: null, expiresAt: null, name: '' }"
       :show="!!editingExpiryKey"
@@ -2438,6 +2476,7 @@
     />
 
     <UsageDetailModal
+      v-if="usageDetailModalMounted"
       :api-key="selectedApiKeyForDetail || {}"
       :show="showUsageDetailModal"
       @close="showUsageDetailModal = false"
@@ -2453,6 +2492,7 @@
     />
 
     <TagManagementModal
+      v-if="tagManagementModalMounted"
       :show="showTagManagementModal"
       @close="showTagManagementModal = false"
       @updated="loadApiKeys"
@@ -2473,41 +2513,61 @@
 
 <script setup>
 import SegmentedTabs from '@/components/common/segmented_tabs.vue'
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { defineAsyncComponent, ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { showToast, copyText, formatNumber, formatDate } from '@/libs/tools'
 import { formatLocalDate, formatLocalDateTime, toLocalDateString } from '@/libs/time'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
-import RelayRoutesPanel from '@/components/api_keys/relay_routes_panel.vue'
+import { useIsMobileViewport } from '@/libs/use_viewport'
+import { loadApiKeyAccountLookup } from '@/libs/account_lookup_cache'
 
 import * as httpApis from '@/libs/http_apis'
 import { useAuthStore } from '@/stores/auth'
-import * as XLSX from 'xlsx-js-style'
 import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
-import CreateApiKeyModal from '@/components/api_keys/create_api_key_modal.vue'
-import EditApiKeyModal from '@/components/api_keys/edit_api_key_modal.vue'
-import RenewApiKeyModal from '@/components/api_keys/renew_api_key_modal.vue'
-import QuickAdjustModal from '@/components/api_keys/quick_adjust_modal.vue'
-import ChangeHistoryModal from '@/components/api_keys/change_history_modal.vue'
 import CredentialHistoryModal from '@/components/api_keys/credential_history_modal.vue'
 import RotateKeyModal from '@/components/api_keys/rotate_key_modal.vue'
-import NewApiKeyModal from '@/components/api_keys/new_api_key_modal.vue'
-import BatchApiKeyModal from '@/components/api_keys/batch_api_key_modal.vue'
-import BatchEditApiKeyModal from '@/components/api_keys/batch_edit_api_key_modal.vue'
-import ExpiryEditModal from '@/components/api_keys/expiry_edit_modal.vue'
-import UsageDetailModal from '@/components/api_keys/usage_detail_modal.vue'
-import ApiKeyUsageRecordsDialog from '@/components/api_keys/api_key_usage_records_dialog.vue'
-import TagManagementModal from '@/components/api_keys/tag_management_modal.vue'
 import LimitProgressBar from '@/components/api_keys/limit_progress_bar.vue'
 import CustomDropdown from '@/components/common/custom_dropdown.vue'
 import AppSwitch from '@/components/common/app_switch.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 
+// 重型弹窗与非默认页签按需异步加载，缩短首屏模块加载与解析耗时
+const RelayRoutesPanel = defineAsyncComponent(() => import('@/components/api_keys/relay_routes_panel.vue'))
+const QuotaChangeHistoryPanel = defineAsyncComponent(
+  () => import('@/components/api_keys/quota_change_history_panel.vue')
+)
+const CreateApiKeyModal = defineAsyncComponent(() => import('@/components/api_keys/create_api_key_modal.vue'))
+const EditApiKeyModal = defineAsyncComponent(() => import('@/components/api_keys/edit_api_key_modal.vue'))
+const RenewApiKeyModal = defineAsyncComponent(() => import('@/components/api_keys/renew_api_key_modal.vue'))
+const QuickAdjustModal = defineAsyncComponent(() => import('@/components/api_keys/quick_adjust_modal.vue'))
+const ChangeHistoryModal = defineAsyncComponent(() => import('@/components/api_keys/change_history_modal.vue'))
+const NewApiKeyModal = defineAsyncComponent(() => import('@/components/api_keys/new_api_key_modal.vue'))
+const BatchApiKeyModal = defineAsyncComponent(() => import('@/components/api_keys/batch_api_key_modal.vue'))
+const BatchEditApiKeyModal = defineAsyncComponent(() => import('@/components/api_keys/batch_edit_api_key_modal.vue'))
+const ExpiryEditModal = defineAsyncComponent(() => import('@/components/api_keys/expiry_edit_modal.vue'))
+const UsageDetailModal = defineAsyncComponent(() => import('@/components/api_keys/usage_detail_modal.vue'))
+const ApiKeyUsageRecordsDialog = defineAsyncComponent(
+  () => import('@/components/api_keys/api_key_usage_records_dialog.vue')
+)
+const TagManagementModal = defineAsyncComponent(() => import('@/components/api_keys/tag_management_modal.vue'))
+
 // 响应式数据
+const route = useRoute()
+const router = useRouter()
 const authStore = useAuthStore()
+const isMobile = useIsMobileViewport()
+const activeTabLoaded = ref(false)
+const usedModelsLoaded = ref(false)
+const expiryModalMounted = ref(false)
+const usageDetailModalMounted = ref(false)
+const tagManagementModalMounted = ref(false)
 const apiKeys = ref([])
+const quotaHistoryPanelRef = ref(null)
+const quotaHistoryFocusKeyId = ref('')
+const quotaHistoryFocusKeyName = ref('')
 
 const apiKeySectionTabs = computed(() => [
   {
@@ -2520,8 +2580,36 @@ const apiKeySectionTabs = computed(() => [
     label: '已删除 API Keys',
     badge: deletedPagination.value.total > 0 ? deletedPagination.value.total : null
   },
+  { key: 'quotaChanges', label: '额度变化' },
   { key: 'routes', label: '调用入口' }
 ])
+
+const resolveTabFromQuery = (rawTab) => {
+  if (rawTab === 'quota-changes' || rawTab === 'quotaChanges') return 'quotaChanges'
+  if (rawTab === 'deleted') return 'deleted'
+  if (rawTab === 'routes') return 'routes'
+  return 'active'
+}
+
+const syncTabQuery = (tabKey, keyId = '') => {
+  const nextQuery = { ...route.query }
+  if (tabKey === 'quotaChanges') {
+    nextQuery.tab = 'quota-changes'
+    if (keyId) nextQuery.keyId = keyId
+    else delete nextQuery.keyId
+  } else if (tabKey === 'deleted' || tabKey === 'routes') {
+    nextQuery.tab = tabKey
+    delete nextQuery.keyId
+  } else {
+    delete nextQuery.tab
+    delete nextQuery.keyId
+  }
+  const sameTab = (route.query.tab || '') === (nextQuery.tab || '')
+  const sameKeyId = (route.query.keyId || '') === (nextQuery.keyId || '')
+  if (!sameTab || !sameKeyId) {
+    router.replace({ query: nextQuery }).catch(() => {})
+  }
+}
 
 const mobileStatsPeriodLabel = computed(() => {
   if (globalDateFilter.type === 'custom') return '自定义范围统计'
@@ -2536,10 +2624,77 @@ const mobileStatsPeriodLabel = computed(() => {
 
 const onApiKeyTabChange = (key) => {
   if (key === 'deleted') {
+    syncTabQuery('deleted')
     loadDeletedApiKeys()
     return
   }
   activeTab.value = key
+  syncTabQuery(key, key === 'quotaChanges' ? quotaHistoryFocusKeyId.value : '')
+  if (key === 'active' && !activeTabLoaded.value) {
+    ensureActiveTabLoaded()
+  }
+}
+
+const handleQuotaHistoryKeyFilterChange = (keyId) => {
+  quotaHistoryFocusKeyId.value = keyId || ''
+  if (!keyId) quotaHistoryFocusKeyName.value = ''
+  if (activeTab.value === 'quotaChanges') {
+    syncTabQuery('quotaChanges', quotaHistoryFocusKeyId.value)
+  }
+}
+
+const openUnifiedQuotaHistory = ({ keyId = '', keyName = '' } = {}) => {
+  quotaHistoryFocusKeyId.value = keyId || ''
+  quotaHistoryFocusKeyName.value = keyName || ''
+  activeTab.value = 'quotaChanges'
+  syncTabQuery('quotaChanges', quotaHistoryFocusKeyId.value)
+}
+
+const openEditKeyFromHistory = async (keyId) => {
+  if (!keyId) return
+  const local = apiKeys.value.find((item) => item.id === keyId)
+  if (local) {
+    openEditApiKeyModal(local)
+    return
+  }
+  try {
+    const response = await httpApis.getApiKeyDetailApi(keyId)
+    if (!isOk(response) || !response.data) {
+      showToast(msgOf(response, '获取 API Key 详情失败'), 'error')
+      return
+    }
+    if (response.data.isDeleted) {
+      showToast('该 API Key 已删除，请先恢复后再编辑', 'warning')
+      return
+    }
+    openEditApiKeyModal(response.data)
+  } catch (error) {
+    showToast(error?.message || '获取 API Key 详情失败', 'error')
+  }
+}
+
+const handleLocateKeyFromHistory = ({ keyId, keyName, isDeleted } = {}) => {
+  const targetSearch = (keyName || keyId || '').trim()
+  if (isDeleted) {
+    deletedSearchKeyword.value = targetSearch
+    deletedSearchApplied.value = targetSearch
+    deletedCurrentPage.value = 1
+    syncTabQuery('deleted')
+    loadDeletedApiKeys()
+    return
+  }
+  activeTab.value = 'active'
+  syncTabQuery('active')
+  selectedStatusFilter.value = ''
+  selectedTagFilter.value = ''
+  selectedModels.value = []
+  searchMode.value = 'apiKey'
+  searchKeyword.value = targetSearch
+  activeTabLoaded.value = true
+  if (!usedModelsLoaded.value) void loadUsedModels()
+  if (!accountsLoaded.value) void loadAccounts()
+  fetchCostSortStatus()
+  applyImmediateSearch()
 }
 
 // 获取 LDAP 启用状态
@@ -2664,7 +2819,7 @@ const searchKeyword = ref('')
 const searchMode = ref('apiKey')
 const exactKeyMatch = ref(null)
 const searchModeOptions = computed(() => [
-  { value: 'apiKey', label: '按名称/Key', icon: 'i-lucide-search' },
+  { value: 'apiKey', label: '按名称/备注/Key', icon: 'i-lucide-search' },
   { value: 'exactKey', label: '按完整Key', icon: 'i-lucide-key-round' },
   { value: 'bindingAccount', label: '按所属账号', icon: 'i-lucide-badge-check' }
 ])
@@ -2675,7 +2830,9 @@ const searchInputPlaceholder = computed(() => {
   if (searchMode.value === 'bindingAccount') {
     return '搜索所属账号...'
   }
-  return isLdapEnabled.value ? '搜索名称、所有者或粘贴完整 Key...' : '搜索名称或粘贴完整 Key...'
+  return isLdapEnabled.value
+    ? '搜索名称、备注、拥有者或粘贴完整 Key...'
+    : '搜索名称、备注或粘贴完整 Key...'
 })
 const hasActiveFilters = computed(
   () =>
@@ -2846,129 +3003,16 @@ const paginatedApiKeys = computed(() => {
   return apiKeys.value
 })
 
-// 加载账户列表（支持缓存和强制刷新）
+// 加载账户列表（复用跨页面 60s 模块级缓存与并发去重，支持强制刷新）
 const loadAccounts = async (forceRefresh = false) => {
-  // 如果已加载且不强制刷新，则跳过
   if (accountsLoaded.value && !forceRefresh) {
     return
   }
 
   accountsLoading.value = true
   try {
-    const [
-      claudeData,
-      claudeConsoleData,
-      geminiData,
-      geminiApiData,
-      openaiData,
-      openaiResponsesData,
-      bedrockData,
-      droidData,
-      groupsData
-    ] = await Promise.all([
-      httpApis.getClaudeAccountsApi(),
-      httpApis.getClaudeConsoleAccountsApi(),
-      httpApis.getGeminiAccountsApi(),
-      httpApis.getGeminiApiAccountsApi(),
-      httpApis.getOpenAIAccountsApi(),
-      httpApis.getOpenAIResponsesAccountsApi(),
-      httpApis.getBedrockAccountsApi(),
-      httpApis.getDroidAccountsApi(),
-      httpApis.getAccountGroupsApi()
-    ])
-
-    // 合并Claude OAuth账户和Claude Console账户
-    const claudeAccounts = []
-
-    if (isOk(claudeData)) {
-      claudeData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-oauth',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (isOk(claudeConsoleData)) {
-      claudeConsoleData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-console',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    accounts.value.claude = claudeAccounts
-
-    // 合并 Gemini OAuth 和 Gemini API 账户
-    const geminiAccounts = []
-
-    if (isOk(geminiData)) {
-      ;(geminiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (isOk(geminiApiData)) {
-      // 保存原始 Gemini-API 账号列表供子组件初始化使用
-      accounts.value.geminiApi = (geminiApiData.data || []).map((account) => ({
-        ...account,
-        platform: 'gemini-api',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-      // 同时添加到合并列表
-      accounts.value.geminiApi.forEach((account) => {
-        geminiAccounts.push(account)
-      })
-    }
-
-    accounts.value.gemini = geminiAccounts
-
-    if (isOk(openaiData)) {
-      accounts.value.openai = (openaiData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(openaiResponsesData)) {
-      accounts.value.openaiResponses = (openaiResponsesData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(bedrockData)) {
-      accounts.value.bedrock = (bedrockData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(droidData)) {
-      accounts.value.droid = (droidData.data || []).map((account) => ({
-        ...account,
-        platform: 'droid',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(groupsData)) {
-      // 处理分组数据
-      const allGroups = groupsData.data || []
-      accounts.value.claudeGroups = allGroups.filter((g) => g.platform === 'claude')
-      accounts.value.geminiGroups = allGroups.filter((g) => g.platform === 'gemini')
-      accounts.value.openaiGroups = allGroups.filter((g) => g.platform === 'openai')
-      accounts.value.droidGroups = allGroups.filter((g) => g.platform === 'droid')
-    }
-
-    // 标记账号数据已加载
+    const snapshot = await loadApiKeyAccountLookup({ forceRefresh })
+    accounts.value = { ...snapshot }
     accountsLoaded.value = true
   } catch {
     // 静默处理错误
@@ -2979,6 +3023,7 @@ const loadAccounts = async (forceRefresh = false) => {
 
 // 加载已使用的模型列表
 const loadUsedModels = async () => {
+  usedModelsLoaded.value = true
   try {
     const data = await httpApis.getApiKeyUsedModelsApi()
     if (isOk(data)) {
@@ -4437,6 +4482,9 @@ const handleQuickAdjustSuccess = (updates = {}) => {
   if (updates.totalCostLimit !== undefined) {
     localKey.totalCostLimit = updates.totalCostLimit
   }
+  if (updates.prepaidBalance !== undefined) {
+    localKey.prepaidBalance = updates.prepaidBalance
+  }
   if (updates.expiresAt !== undefined) {
     localKey.expiresAt = updates.expiresAt
     changedFields.push('expiresAt')
@@ -4504,6 +4552,9 @@ const handleEditSuccess = () => {
   // 关闭由子组件退出动画驱动（requestClose → after-leave → emit('close')）
   showToast('API Key 更新成功', 'success')
   loadApiKeys()
+  if (quotaHistoryPanelRef.value) {
+    quotaHistoryPanelRef.value.refresh()
+  }
 }
 
 // 处理续期成功
@@ -5193,9 +5244,10 @@ const jumpToDeletedExactKey = () => {
   loadDeletedApiKeys()
 }
 
-// 导出数据到Excel
-const exportToExcel = () => {
+// 导出数据到Excel（按需异步加载 xlsx-js-style，避免首屏加载 3MB+ 导出库）
+const exportToExcel = async () => {
   try {
+    const XLSX = await import('xlsx-js-style')
     // 准备导出的数据 - 简化版本
     const exportData = sortedApiKeys.value.map((key) => {
       // 获取当前时间段的数据
@@ -5566,19 +5618,64 @@ watch(apiKeys, () => {
   updateSelectAllState()
 })
 
-onMounted(async () => {
-  // 获取费用排序索引状态（不阻塞，会自动调度后续刷新）
+watch(editingExpiryKey, (val) => {
+  if (val) expiryModalMounted.value = true
+})
+watch(showUsageDetailModal, (val) => {
+  if (val) usageDetailModalMounted.value = true
+})
+watch(showTagManagementModal, (val) => {
+  if (val) tagManagementModalMounted.value = true
+})
+
+const ensureActiveTabLoaded = async () => {
+  if (activeTabLoaded.value) return
+  activeTabLoaded.value = true
+  // 费用排序索引、已用模型列表与关联账号全部并行不阻塞主列表
   fetchCostSortStatus()
-
-  // 先加载 API Keys（优先显示列表）
-  // supported-clients 由 Create/Edit 模态框按需加载，无需预加载
-  await Promise.all([loadApiKeys(), loadUsedModels()])
-
-  // 初始化全选状态
+  if (!usedModelsLoaded.value) void loadUsedModels()
+  void loadAccounts()
+  await loadApiKeys()
   updateSelectAllState()
+}
 
-  // 异步加载账号数据（不阻塞页面显示）
-  loadAccounts()
+watch(
+  () => [route.query.tab, route.query.keyId],
+  ([rawTab, rawKeyId]) => {
+    const nextTab = resolveTabFromQuery(rawTab)
+    if (nextTab === 'quotaChanges') {
+      quotaHistoryFocusKeyId.value = typeof rawKeyId === 'string' ? rawKeyId : ''
+      if (!quotaHistoryFocusKeyId.value) quotaHistoryFocusKeyName.value = ''
+      activeTab.value = 'quotaChanges'
+    } else if (nextTab === 'deleted' && activeTab.value !== 'deleted') {
+      loadDeletedApiKeys()
+    } else if (nextTab !== activeTab.value) {
+      activeTab.value = nextTab
+      if (nextTab === 'active' && !activeTabLoaded.value) {
+        ensureActiveTabLoaded()
+      }
+    }
+  }
+)
+
+onMounted(async () => {
+  const initialTab = resolveTabFromQuery(route.query.tab)
+  if (initialTab === 'quotaChanges') {
+    quotaHistoryFocusKeyId.value = typeof route.query.keyId === 'string' ? route.query.keyId : ''
+    activeTab.value = 'quotaChanges'
+    return
+  }
+  if (initialTab === 'routes') {
+    activeTab.value = 'routes'
+    return
+  }
+  if (initialTab === 'deleted') {
+    await loadDeletedApiKeys()
+    return
+  }
+
+  // 默认活跃页签：主列表、已用模型、账号映射与费用排序状态并行启动，互不串行阻塞
+  await ensureActiveTabLoaded()
 })
 
 // 组件卸载时清理定时器

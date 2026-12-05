@@ -14,7 +14,9 @@ const encodings = new Map()
 parentPort.on('message', async ({ texts, model, tokenizer, asset, assetRoot, validateOnly }) => {
   try {
     const applied = asset ? await loadAppliedTokenizer(asset, tokenizer, assetRoot) : null
-    setCtokVocabularyFiles(applied?.ctokFiles ?? {})
+    if (tokenizer === 'claude_ctok' || (validateOnly && applied?.ctokFiles)) {
+      setCtokVocabularyFiles(applied?.ctokFiles ?? {})
+    }
     if (validateOnly) {
       if (applied?.ctokFiles) {
         for (const referenceModel of ['claude-opus-4-5', 'claude-opus-4-7']) {

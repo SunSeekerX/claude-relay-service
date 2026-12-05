@@ -16,6 +16,7 @@ import {
   adminSessionIssuePolicy,
   assertAdminSessionActive,
 } from './admin_login_settings_service.js'
+import { notifySecurityAlert } from '../webhook/webhook_alert_service.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -207,6 +208,15 @@ router.post(
     await redis.deleteSession(token)
 
     logger.success(`Admin password changed successfully for user: ${updatedUsername}`)
+
+    void notifySecurityAlert('admin_credentials_changed', {
+      actor: sessionData.username,
+      newUsername: updatedUsername,
+      ip: req.ip,
+      reason: '管理员账户密码或用户名已修改',
+    }).catch((error) => {
+      logger.warn('Failed to send admin credentials changed alert:', error)
+    })
 
     return ok({ newUsername: updatedUsername }, '密码修改成功，请重新登录')
   }),

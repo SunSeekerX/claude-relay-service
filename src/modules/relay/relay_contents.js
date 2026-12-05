@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import stringSimilarity from 'string-similarity'
 import { env } from '../../../config/env.js'
 // Auto-generated from @anthropic-ai/claude-code v1.0.123
@@ -302,134 +303,196 @@ const promptEntries = Object.entries(promptMap)
  * @param {string} template
  * @returns {string|null}
  */
-const getTrailingPlaceholderAnchor = (template) => {
-  const trimmed = template.trimEnd()
-  if (!trimmed.endsWith(PLACEHOLDER_TOKEN)) {
-    return null
+const buildBigramStats = (noSpace) => {
+  const len = noSpace.length
+  if (len < 2) {
+    return { keys: new Int32Array(0), counts: new Int32Array(0), total: 0 }
   }
-
-  const placeholderIndex = trimmed.lastIndexOf(PLACEHOLDER_TOKEN)
-  if (placeholderIndex < 0) {
-    return null
+  const freq = new Map()
+  for (let i = 0; i < len - 1; i++) {
+    const key = (noSpace.charCodeAt(i) << 16) | noSpace.charCodeAt(i + 1)
+    const prev = freq.get(key)
+    freq.set(key, prev === undefined ? 1 : prev + 1)
   }
-
-  const anchorStart = Math.max(0, placeholderIndex - TRAILING_PLACEHOLDER_ANCHOR_LENGTH)
-  const anchor = trimmed.slice(anchorStart, placeholderIndex)
-  const normalizedAnchor = collapseWhitespace(anchor)
-
-  return normalizedAnchor || null
+  const keys = new Int32Array(freq.size)
+  const counts = new Int32Array(freq.size)
+  let idx = 0
+  for (const [k, c] of freq) {
+    keys[idx] = k
+    counts[idx] = c
+    idx += 1
+  }
+  return { keys, counts, total: len - 1 }
 }
 
-/**
- * @param {string} rawValue
- * @param {string} template
- * @returns {string}
- */
-const trimRawValueByTrailingPlaceholder = (rawValue, template) => {
-  if (!rawValue) {
-    return rawValue
+const buildBigramMap = (noSpace) => {
+  const map = new Map()
+  for (let i = 0; i < noSpace.length - 1; i++) {
+    const key = (noSpace.charCodeAt(i) << 16) | noSpace.charCodeAt(i + 1)
+    const prev = map.get(key)
+    map.set(key, prev === undefined ? 1 : prev + 1)
   }
-
-  const trimmedTemplate = template.trimEnd()
-  if (!trimmedTemplate.endsWith(PLACEHOLDER_TOKEN)) {
-    return rawValue
-  }
-
-  const placeholderIndex = trimmedTemplate.lastIndexOf(PLACEHOLDER_TOKEN)
-  if (placeholderIndex < 0) {
-    return rawValue
-  }
-
-  const anchorStart = Math.max(0, placeholderIndex - TRAILING_PLACEHOLDER_ANCHOR_LENGTH)
-  const anchorSegment = trimmedTemplate.slice(anchorStart, placeholderIndex)
-  if (!anchorSegment.trim()) {
-    return rawValue
-  }
-
-  const directIndex = rawValue.indexOf(anchorSegment)
-  if (directIndex !== -1) {
-    return rawValue.slice(0, directIndex + anchorSegment.length)
-  }
-
-  const pattern = toFlexibleWhitespacePattern(anchorSegment)
-  if (!pattern) {
-    return rawValue
-  }
-
-  const regex = new RegExp(pattern)
-  const match = regex.exec(rawValue)
-  if (match && typeof match.index === 'number') {
-    return rawValue.slice(0, match.index + match[0].length)
-  }
-
-  return rawValue
+  return map
 }
 
-/**
- * @param {string} normalizedValue
- * @param {string} template
- * @returns {string}
- */
-const trimTrailingPlaceholder = (normalizedValue, template) => {
-  const anchor = getTrailingPlaceholderAnchor(template)
-  if (!anchor) {
-    return normalizedValue
-  }
-
-  const matchIndex = normalizedValue.lastIndexOf(anchor)
-  if (matchIndex === -1) {
-    return normalizedValue
-  }
-
-  return normalizedValue.slice(0, matchIndex + anchor.length).trim()
-}
-
-/**
- * @param {string} normalizedValue
- * @param {string} template
- * @param {string} normalizedTemplate
- * @returns {string}
- */
-const normalizeValueForTemplate = (normalizedValue, template, normalizedTemplate) => {
-  const trimmedTemplate = template.trimEnd()
-  const trimmedValue = trimTrailingPlaceholder(normalizedValue, trimmedTemplate)
-  const parts = trimmedTemplate.split(PLACEHOLDER_TOKEN).map((part) => collapseWhitespace(part))
-
-  if (parts.length <= 1) {
-    return trimmedValue
-  }
-
-  if (matchesTemplateIgnoringPlaceholders(trimmedValue, parts)) {
-    return normalizedTemplate
-  }
-
-  return trimmedValue
-}
-
-/**
- * @param {string} normalizedValue
- * @param {string[]} parts
- * @returns {boolean}
- */
-const matchesTemplateIgnoringPlaceholders = (normalizedValue, parts) => {
-  const valueNoSpace = normalizedValue.replace(/\s+/g, '')
-  let cursor = 0
-
-  for (const part of parts) {
-    if (!part) {
-      continue
+// 启动时预编译所有 29 条模板的正则、片段与 bigram 频率表，避免每次请求重复编译与分配
+const compiledTemplates = promptEntries
+  .map(([templateId, templateText]) => {
+    const normalizedTemplate = normalizedPromptMap[templateId]
+    if (!normalizedTemplate) {
+      return null
     }
+    const trimmedTemplate = templateText.trimEnd()
+    let rawAnchorSegment = null
+    let rawAnchorRegex = null
+    let normalizedTrailingAnchor = null
+    if (trimmedTemplate.endsWith(PLACEHOLDER_TOKEN)) {
+      const placeholderIndex = trimmedTemplate.lastIndexOf(PLACEHOLDER_TOKEN)
+      if (placeholderIndex >= 0) {
+        const anchorStart = Math.max(0, placeholderIndex - TRAILING_PLACEHOLDER_ANCHOR_LENGTH)
+        const segment = trimmedTemplate.slice(anchorStart, placeholderIndex)
+        if (segment.trim()) {
+          rawAnchorSegment = segment
+          const pattern = toFlexibleWhitespacePattern(segment)
+          if (pattern) {
+            rawAnchorRegex = new RegExp(pattern)
+          }
+          const collapsedAnchor = collapseWhitespace(segment)
+          if (collapsedAnchor) {
+            normalizedTrailingAnchor = collapsedAnchor
+          }
+        }
+      }
+    }
+    const rawParts = trimmedTemplate.split(PLACEHOLDER_TOKEN)
+    const hasPlaceholders = rawParts.length > 1
+    const partsNoSpace = hasPlaceholders
+      ? rawParts.map((part) => collapseWhitespace(part).replace(/\s+/g, '')).filter(Boolean)
+      : null
+    let fullMatchRegex = null
+    if (templateText.includes(PLACEHOLDER_TOKEN)) {
+      const parts = templateText.split(PLACEHOLDER_TOKEN).map((part) => collapseWhitespace(part))
+      const pattern = parts.map((part) => (part ? escapeRegex(part) : '')).join('(.+?)')
+      if (pattern) {
+        fullMatchRegex = new RegExp(`^${pattern}$`, 'i')
+      }
+    }
+    const noSpace = normalizedTemplate.replace(/\s+/g, '')
+    const bigrams = buildBigramStats(noSpace)
+    return {
+      templateId,
+      normalizedTemplate,
+      rawAnchorSegment,
+      rawAnchorRegex,
+      normalizedTrailingAnchor,
+      hasPlaceholders,
+      partsNoSpace,
+      fullMatchRegex,
+      noSpace,
+      bigramKeys: bigrams.keys,
+      bigramCounts: bigrams.counts,
+      bigramTotal: bigrams.total,
+    }
+  })
+  .filter(Boolean)
 
-    const partNoSpace = part.replace(/\s+/g, '')
-    const index = valueNoSpace.indexOf(partNoSpace, cursor)
+const matchesPartsNoSpace = (valueNoSpace, partsNoSpace) => {
+  let cursor = 0
+  for (let i = 0; i < partsNoSpace.length; i++) {
+    const part = partsNoSpace[i]
+    const index = valueNoSpace.indexOf(part, cursor)
     if (index === -1) {
       return false
     }
-
-    cursor = index + partNoSpace.length
+    cursor = index + part.length
   }
-
   return true
+}
+
+const SIMILARITY_CACHE_MAX = 512
+const SIMILARITY_CACHE_TTL_MS = 10 * 60 * 1000
+const SIMILARITY_CACHE_MAX_MASKED_CHARS = 16384
+const SIMILARITY_CACHE_MAX_UNMATCHED_MASKED_CHARS = 4096
+const SIMILARITY_CACHE_MAX_TOTAL_CHARS = 512 * 1024
+const similarityResultCache = new Map()
+let similarityCacheTotalChars = 0
+
+const getSimilarityCacheKey = (rawValue) => {
+  if (rawValue.length <= 256) {
+    return `s:${rawValue}`
+  }
+  return `h:${rawValue.length}:${crypto.createHash('sha256').update(rawValue).digest('base64')}`
+}
+
+const deleteSimilarityCacheEntry = (key) => {
+  const existing = similarityResultCache.get(key)
+  if (!existing) {
+    return
+  }
+  similarityResultCache.delete(key)
+  similarityCacheTotalChars = Math.max(0, similarityCacheTotalChars - existing.chars)
+}
+
+const setSimilarityCacheEntry = (key, result, now) => {
+  const maskedLen = result.maskedRaw ? result.maskedRaw.length : 0
+  if (maskedLen > SIMILARITY_CACHE_MAX_MASKED_CHARS) {
+    return
+  }
+  if (result.bestScore < SYSTEM_PROMPT_THRESHOLD && maskedLen > SIMILARITY_CACHE_MAX_UNMATCHED_MASKED_CHARS) {
+    return
+  }
+  const entryChars = key.length + maskedLen
+  if (entryChars > SIMILARITY_CACHE_MAX_TOTAL_CHARS) {
+    return
+  }
+  deleteSimilarityCacheEntry(key)
+  while (
+    similarityResultCache.size >= SIMILARITY_CACHE_MAX ||
+    similarityCacheTotalChars + entryChars > SIMILARITY_CACHE_MAX_TOTAL_CHARS
+  ) {
+    const oldestKey = similarityResultCache.keys().next().value
+    if (oldestKey === undefined) {
+      break
+    }
+    deleteSimilarityCacheEntry(oldestKey)
+  }
+  similarityResultCache.set(key, {
+    result,
+    chars: entryChars,
+    expiresAt: now + SIMILARITY_CACHE_TTL_MS,
+  })
+  similarityCacheTotalChars += entryChars
+}
+
+const computeSimilarityScore = (valueNoSpace, getBigramMap, template, currentBest) => {
+  const targetNoSpace = template.noSpace
+  if (valueNoSpace === targetNoSpace) {
+    return 1
+  }
+  const valueLen = valueNoSpace.length
+  const targetLen = targetNoSpace.length
+  if (valueLen < 2 || targetLen < 2) {
+    return 0
+  }
+  const valueBigrams = valueLen - 1
+  const targetBigrams = template.bigramTotal
+  const totalBigrams = valueBigrams + targetBigrams
+  // Dice 上界剪枝：最大可能分数不超过当前最优时直接跳过
+  const minBigrams = valueBigrams < targetBigrams ? valueBigrams : targetBigrams
+  if ((2.0 * minBigrams) / totalBigrams <= currentBest) {
+    return 0
+  }
+  const inputMap = getBigramMap()
+  const { bigramKeys, bigramCounts } = template
+  let intersectionSize = 0
+  for (let i = 0; i < bigramKeys.length; i++) {
+    const inputCount = inputMap.get(bigramKeys[i])
+    if (inputCount !== undefined) {
+      const tplCount = bigramCounts[i]
+      intersectionSize += inputCount < tplCount ? inputCount : tplCount
+    }
+  }
+  return (2.0 * intersectionSize) / totalBigrams
 }
 
 /**
@@ -438,32 +501,110 @@ const matchesTemplateIgnoringPlaceholders = (normalizedValue, parts) => {
  */
 export const bestSimilarityByTemplates = (value) => {
   const rawValue = typeof value === 'string' ? value : ''
+  const now = Date.now()
+  const cacheKey = getSimilarityCacheKey(rawValue)
+  const cached = similarityResultCache.get(cacheKey)
+  if (cached !== undefined) {
+    if (now <= cached.expiresAt) {
+      // LRU 提升最近访问项
+      similarityResultCache.delete(cacheKey)
+      similarityResultCache.set(cacheKey, cached)
+      return { ...cached.result }
+    }
+    deleteSimilarityCacheEntry(cacheKey)
+  }
+
   const normalizedValue = normalizePrompt(rawValue)
+  const baseNoSpace = normalizedValue.replace(/\s+/g, '')
+  let baseBigramMap = null
+  const getBaseBigramMap = () => {
+    if (baseBigramMap === null) {
+      baseBigramMap = buildBigramMap(baseNoSpace)
+    }
+    return baseBigramMap
+  }
+
   let bestScore = 0
   /** @type {PromptId|undefined} */
   let bestTemplateId
   let maskedRaw = normalizedValue
 
-  for (const [templateId, templateText] of promptEntries) {
-    const normalizedTemplate = normalizedPromptMap[templateId]
-    if (!normalizedTemplate) {
+  for (let i = 0; i < compiledTemplates.length; i++) {
+    const tpl = compiledTemplates[i]
+    let preparedValue = normalizedValue
+    let preparedNoSpace = baseNoSpace
+    let getMap = getBaseBigramMap
+
+    if (tpl.rawAnchorSegment !== null && rawValue) {
+      let trimmedRaw = rawValue
+      const directIndex = rawValue.indexOf(tpl.rawAnchorSegment)
+      if (directIndex !== -1) {
+        trimmedRaw = rawValue.slice(0, directIndex + tpl.rawAnchorSegment.length)
+      } else if (tpl.rawAnchorRegex !== null) {
+        const match = tpl.rawAnchorRegex.exec(rawValue)
+        if (match && typeof match.index === 'number') {
+          trimmedRaw = rawValue.slice(0, match.index + match[0].length)
+        }
+      }
+      if (trimmedRaw !== rawValue) {
+        preparedValue = normalizePrompt(trimmedRaw)
+        preparedNoSpace = null
+      }
+    }
+
+    if (tpl.normalizedTrailingAnchor !== null) {
+      const matchIndex = preparedValue.lastIndexOf(tpl.normalizedTrailingAnchor)
+      if (matchIndex !== -1) {
+        const sliced = preparedValue.slice(0, matchIndex + tpl.normalizedTrailingAnchor.length).trim()
+        if (sliced !== preparedValue) {
+          preparedValue = sliced
+          preparedNoSpace = null
+        }
+      }
+    }
+
+    if (!preparedValue) {
       continue
     }
 
-    const trimmedRawValue = trimRawValueByTrailingPlaceholder(rawValue, templateText)
-    const normalizedPreparedInput = normalizePrompt(trimmedRawValue)
-    const preparedValue = normalizeValueForTemplate(normalizedPreparedInput, templateText, normalizedTemplate)
-    const { score } = simple(preparedValue, normalizedTemplate, SYSTEM_PROMPT_THRESHOLD)
+    if (preparedNoSpace === null) {
+      preparedNoSpace = preparedValue.replace(/\s+/g, '')
+      let localMap = null
+      getMap = () => {
+        if (localMap === null) {
+          localMap = buildBigramMap(preparedNoSpace)
+        }
+        return localMap
+      }
+    }
+
+    let score
+    if (tpl.hasPlaceholders && matchesPartsNoSpace(preparedNoSpace, tpl.partsNoSpace)) {
+      preparedValue = tpl.normalizedTemplate
+      score = 1
+    } else {
+      score = computeSimilarityScore(preparedNoSpace, getMap, tpl, bestScore)
+    }
 
     if (score > bestScore) {
       bestScore = score
-      bestTemplateId = templateId
+      bestTemplateId = tpl.templateId
       maskedRaw = preparedValue
+      if (bestScore === 1) {
+        break
+      }
     }
   }
 
-  return { bestScore, templateId: bestTemplateId, maskedRaw, threshold: SYSTEM_PROMPT_THRESHOLD }
+  const result = { bestScore, templateId: bestTemplateId, maskedRaw, threshold: SYSTEM_PROMPT_THRESHOLD }
+  setSimilarityCacheEntry(cacheKey, result, now)
+  return { ...result }
 }
+
+export const getSimilarityCacheStats = () => ({
+  size: similarityResultCache.size,
+  totalChars: similarityCacheTotalChars,
+})
 
 /**
  * @param {unknown} value
@@ -476,21 +617,10 @@ export const normalizeSystemText = (value) => {
 
   const collapsed = collapseWhitespace(value)
 
-  for (const [promptId, template] of Object.entries(promptMap)) {
-    if (!template.includes(PLACEHOLDER_TOKEN)) {
-      continue
-    }
-
-    const parts = template.split(PLACEHOLDER_TOKEN).map((part) => collapseWhitespace(part))
-    const pattern = parts.map((part) => (part ? escapeRegex(part) : '')).join('(.+?)')
-
-    if (!pattern) {
-      continue
-    }
-
-    const regex = new RegExp(`^${pattern}$`, 'i')
-    if (regex.test(collapsed)) {
-      return normalizedPromptMap[promptId]
+  for (let i = 0; i < compiledTemplates.length; i++) {
+    const tpl = compiledTemplates[i]
+    if (tpl.fullMatchRegex && tpl.fullMatchRegex.test(collapsed)) {
+      return tpl.normalizedTemplate
     }
   }
 

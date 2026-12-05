@@ -21,12 +21,20 @@ import {
   HttpError,
 } from '../../common/http_result.js'
 import { parseObjectBody } from '../../common/parse_body.js'
+import { createAdminAuditMiddleware } from '../admin/admin_audit_service.js'
 export const router = express.Router()
 
-router.get('/api-keys/:keyId/credential-history', authenticateUser, asyncRoute('换 Key 记录查询失败', (req) => {
-  const { page, pageSize, sortOrder } = req.query
-  return queryCustomerCredentialHistory({ keyId: req.params.keyId, userId: req.user.id, page, pageSize, sortOrder })
-}))
+// 覆盖 /users 下的管理员写操作（跳过普通用户自助接口）
+router.use(createAdminAuditMiddleware({ pathPrefix: '/users', onlyAdmin: true }))
+
+router.get(
+  '/api-keys/:keyId/credential-history',
+  authenticateUser,
+  asyncRoute('换 Key 记录查询失败', (req) => {
+    const { page, pageSize, sortOrder } = req.query
+    return queryCustomerCredentialHistory({ keyId: req.params.keyId, userId: req.user.id, page, pageSize, sortOrder })
+  }),
+)
 
 router.post(
   '/api-keys/:keyId/regenerate',

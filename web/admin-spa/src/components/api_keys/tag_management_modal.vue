@@ -289,13 +289,22 @@ watch(
   () => props.show,
   (val) => {
     if (val) {
-      if (!releaseMainEsc) releaseMainEsc = registerModalEscape(handleClose)
+      if (!releaseMainEsc) {
+        releaseMainEsc = registerModalEscape(() => {
+          handleClose()
+          return true
+        })
+      }
       confirmingTag.value = null
       newTagInput.value = ''
       loadTags()
-    } else if (releaseMainEsc) {
-      releaseMainEsc()
-      releaseMainEsc = null
+    } else {
+      showRenameModal.value = false
+      showDeleteConfirm.value = false
+      if (releaseMainEsc) {
+        releaseMainEsc()
+        releaseMainEsc = null
+      }
     }
   },
   { immediate: true }
@@ -306,6 +315,7 @@ watch(showRenameModal, (open) => {
     if (!releaseRenameEsc) {
       releaseRenameEsc = registerModalEscape(() => {
         showRenameModal.value = false
+        return true
       })
     }
   } else if (releaseRenameEsc) {

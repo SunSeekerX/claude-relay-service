@@ -321,8 +321,10 @@ export const countTokens = async ({ model, content, accessToken, proxy, projectI
   }
 
   try {
-    logger.debug(`Sending countTokens request to: ${apiUrl}`)
-    logger.debug(`Request body: ${JSON.stringify(requestBody, null, 2)}`)
+    if (logger.isDebugEnabled?.()) {
+      logger.debug(`Sending countTokens request to: ${apiUrl}`)
+      logger.debug(`Request body: ${JSON.stringify(requestBody, null, 2)}`)
+    }
     const response = await axios(axiosConfig)
 
     // 返回符合Gemini API格式的响应

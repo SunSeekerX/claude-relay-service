@@ -2,30 +2,46 @@ import { assertModelAccess } from './relay_model_access.js'
 import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
 import { getRequestRouteFormat } from './relay_routing_contract.js'
 
-const rewriteModelFields = (value, requestedModel) => {
+const rewriteModelFieldsWithStatus = (value, requestedModel) => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return value
+    return { value, changed: false }
+  }
+  const hasTop = typeof value.model === 'string' && value.model !== requestedModel
+  const hasMsg = Boolean(
+    value.message && typeof value.message.model === 'string' && value.message.model !== requestedModel,
+  )
+  const hasResp = Boolean(
+    value.response && typeof value.response.model === 'string' && value.response.model !== requestedModel,
+  )
+  if (!hasTop && !hasMsg && !hasResp) {
+    return { value, changed: false }
   }
   const result = { ...value }
-  if (typeof result.model === 'string') {
+  if (hasTop) {
     result.model = requestedModel
   }
-  if (result.message && typeof result.message.model === 'string') {
+  if (hasMsg) {
     result.message = { ...result.message, model: requestedModel }
   }
-  if (result.response && typeof result.response.model === 'string') {
+  if (hasResp) {
     result.response = { ...result.response, model: requestedModel }
   }
-  return result
+  return { value: result, changed: true }
 }
 
+const rewriteModelFields = (value, requestedModel) => rewriteModelFieldsWithStatus(value, requestedModel).value
+
 export const rewriteRouteModelFrame = (frame, requestedModel) => {
+  // 98%+ 的 SSE delta 帧不含 "model" 字段，直接跳过 JSON.parse/stringify
+  if (typeof frame !== 'string' || !frame.includes('"model"')) {
+    return frame
+  }
   const event = parseSSEEvent(frame)
   if (event.type !== 'data') {
     return frame
   }
-  const rewritten = rewriteModelFields(event.data, requestedModel)
-  if (JSON.stringify(rewritten) === JSON.stringify(event.data)) {
+  const { value: rewritten, changed } = rewriteModelFieldsWithStatus(event.data, requestedModel)
+  if (!changed) {
     return frame
   }
   const lines = frame.replace(/(?:\r\n|\n|\r){2}$/, '').split(/\r\n|\n|\r/)

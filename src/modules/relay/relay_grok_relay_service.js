@@ -32,6 +32,7 @@ import { pricingService } from '../pricing/pricing_service.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { createStreamBackpressure, isStreamWritable } from '../../common/stream_helper.js'
+import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
 import * as xaiHelper from '../../common/xai_helper.js'
 import { applyFilteredResponseHeaders, pickGrokPassthroughHeaders } from './relay_header_filter.js'
 import { isNonProtocolUpstreamBody, handleNonProtocolUpstream } from './relay_upstream_protocol_guard.js'
@@ -457,6 +458,9 @@ class GrokRelayService {
           options.httpAgent = proxyResolution.agent
           options.httpsAgent = proxyResolution.agent
           options.proxy = false
+        } else {
+          options.httpsAgent =
+            options.responseType === 'stream' ? getHttpsAgentForStream() : getHttpsAgentForNonStream()
         }
         return options
       }

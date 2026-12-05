@@ -1,7 +1,13 @@
 <template>
   <div class="accounts-container admin-list-page">
     <!-- 去掉内层 .card：外层 MainLayout 已是卡片，避免卡片套卡片 -->
-    <SegmentedTabs class="mb-3" :model-value="activeView" :tabs="[{key:'accounts',label:'账户列表',icon:'i-lucide-circle-user'},{key:'groups',label:'账户分组',icon:'i-lucide-layers'}]" variant="underline" @update:model-value="switchAccountView" />
+    <SegmentedTabs
+      class="mb-3"
+      :model-value="activeView"
+      :tabs="accountSectionTabs"
+      variant="underline"
+      @update:model-value="switchAccountView"
+    />
 
     <div v-show="activeView === 'accounts'" class="relative">
       <div class="mb-3 flex flex-col gap-2 sm:gap-3">
@@ -165,6 +171,17 @@
             >
               <i class="i-lucide-rotate-ccw text-gray-500 dark:text-gray-400" />
               <span>重置筛选</span>
+            </button>
+
+            <!-- 批量运维按钮（常显，未选时禁用） -->
+            <button
+              class="group relative flex items-center justify-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm font-medium text-blue-700 shadow-sm transition-all duration-200 hover:border-blue-300 hover:bg-blue-100 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50 dark:border-blue-700 dark:bg-blue-900/30 dark:text-blue-300 dark:hover:bg-blue-900/50 sm:w-auto"
+              :disabled="selectedAccounts.length === 0"
+              type="button"
+              @click="openBatchOperationsModal"
+            >
+              <i class="i-lucide-sliders-horizontal relative text-blue-600 dark:text-blue-400" />
+              <span class="relative">批量运维 ({{ selectedAccounts.length }})</span>
             </button>
 
             <!-- 批量删除按钮（常显，未选时禁用） -->
@@ -347,7 +364,7 @@
       </div>
 
       <!-- 桌面端表格视图 -->
-      <div v-else class="table-wrapper hidden md:block">
+      <div v-else-if="!isMobile" class="table-wrapper">
         <VirtualTable  class="table-container table-container--scroll" fill-height mobile-fill :row-key="account => account.id" :rows="paginatedAccounts">
 <table class="w-full">
             <thead
@@ -1568,8 +1585,8 @@
 </VirtualTable>
       </div>
 
-      <!-- 移动端卡片视图 -->
-      <div v-if="!accountsLoading && sortedAccounts.length > 0" class="space-y-3 md:hidden">
+      <!-- 移动端卡片视图（仅移动端断点挂载，避免桌面端隐藏渲染大量卡片 DOM） -->
+      <div v-if="isMobile && !accountsLoading && sortedAccounts.length > 0" class="space-y-3">
         <div
           v-for="account in paginatedAccounts"
           :key="account.id"
@@ -2114,6 +2131,11 @@
       <GroupManagementModal inline @refresh="handleGroupManagementRefresh" />
     </div>
 
+    <!-- 跨账户错误汇总视图 -->
+    <div v-if="activeView === 'errorHistory'" class="relative flex min-h-0 flex-1 flex-col">
+      <GlobalErrorHistoryPanel @open-account-history="openErrorHistoryFromGlobal" />
+    </div>
+
     <!-- 添加账户模态框 -->
     <AccountForm
       v-if="showCreateAccountModal && (!newAccountPlatform || newAccountPlatform !== 'ccr')"
@@ -2223,6 +2245,15 @@
       :show="showMigrationModal"
       @close="showMigrationModal = false"
       @imported="handleMigrationImported"
+    />
+
+    <!-- 批量运维弹窗 -->
+    <BatchAccountOperationsModal
+      :account-groups="accountGroups"
+      :selected-accounts="selectedAccountObjects"
+      :show="showBatchOperationsModal"
+      @close="showBatchOperationsModal = false"
+      @completed="handleBatchOperationsCompleted"
     />
 
     <!-- 账户统计弹窗 -->
@@ -2382,6 +2413,7 @@ import { showToast, copyText, formatNumber, formatRelativeTime } from '@/libs/to
 import { formatLocalDate } from '@/libs/time'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
+import { useIsMobileViewport } from '@/libs/use_viewport'
 
 import * as httpApis from '@/libs/http_apis'
 import AccountForm from '@/components/accounts/account_form.vue'
@@ -2399,7 +2431,11 @@ import GroupManagementModal from '@/components/accounts/group_management_modal.v
 import BalanceDisplay from '@/components/accounts/balance_display.vue'
 import AccountBalanceScriptModal from '@/components/accounts/account_balance_script_modal.vue'
 import AccountMigrationModal from '@/components/accounts/account_migration_modal.vue'
+import BatchAccountOperationsModal from '@/components/accounts/batch_account_operations_modal.vue'
+import GlobalErrorHistoryPanel from '@/components/accounts/global_error_history_panel.vue'
 import AppTooltip from '@/components/common/app_tooltip.vue'
+
+const isMobile = useIsMobileViewport()
 
 // 确认弹窗状态
 const showConfirmModal = ref(false)
@@ -2588,6 +2624,16 @@ const openErrorHistory = (account) => {
   showErrorHistoryModal.value = true
 }
 
+const openErrorHistoryFromGlobal = ({ accountType, accountId, accountName }) => {
+  if (!accountType || !accountId) return
+  errorHistoryTarget.value = {
+    accountType,
+    accountId,
+    accountName: accountName || accountId
+  }
+  showErrorHistoryModal.value = true
+}
+
 // 账号使用详情弹窗状态
 const showAccountUsageModal = ref(false)
 const accountUsageLoading = ref(false)
@@ -2627,18 +2673,62 @@ const showAccountStatsModal = ref(false)
 // 账户导入/导出弹窗状态
 const showMigrationModal = ref(false)
 
-// 账户管理页内子 tab：'accounts'(账户列表) | 'groups'(账户分组)
+// 批量运维弹窗状态
+const showBatchOperationsModal = ref(false)
+const selectedAccountObjects = computed(() => {
+  if (selectedAccounts.value.length === 0) return []
+  const accountsMap = new Map(accounts.value.map((item) => [item.id, item]))
+  return selectedAccounts.value.map((id) => accountsMap.get(id)).filter(Boolean)
+})
+
+const openBatchOperationsModal = () => {
+  if (selectedAccountObjects.value.length === 0) {
+    showToast('请先勾选要操作的账户', 'warning')
+    return
+  }
+  showBatchOperationsModal.value = true
+}
+
+const handleBatchOperationsCompleted = async (payload = {}) => {
+  const { operation, failedIds = [], changed = false } = payload
+  if (operation === 'groups' && changed) {
+    groupsLoaded.value = false
+    groupMembersLoaded.value = false
+  }
+  if (changed || operation === 'test') {
+    await loadAccounts(true)
+  }
+  if (Array.isArray(failedIds) && failedIds.length > 0) {
+    const validIds = new Set(accounts.value.map((acc) => acc.id))
+    selectedAccounts.value = failedIds.filter((id) => validIds.has(id))
+  } else if (changed || operation === 'test') {
+    selectedAccounts.value = []
+  }
+  updateSelectAllState()
+}
+
+// 账户管理页内子 tab：'accounts'(账户列表) | 'groups'(账户分组) | 'errorHistory'(错误汇总)
+const accountSectionTabs = [
+  { key: 'accounts', label: '账户列表', icon: 'i-lucide-circle-user' },
+  { key: 'groups', label: '账户分组', icon: 'i-lucide-layers' },
+  { key: 'errorHistory', label: '错误汇总', icon: 'i-lucide-triangle-alert' }
+]
+const resolveAccountTabFromQuery = (tab) => {
+  if (tab === 'groups') return 'groups'
+  if (tab === 'errorHistory') return 'errorHistory'
+  return 'accounts'
+}
 const route = useRoute()
 const router = useRouter()
-const activeView = ref(route.query.tab === 'groups' ? 'groups' : 'accounts')
+const activeView = ref(resolveAccountTabFromQuery(route.query.tab))
 const switchAccountView = (view) => {
   if (activeView.value === view) {
     return
   }
   activeView.value = view
   const query = { ...route.query }
-  if (view === 'groups') {
-    query.tab = 'groups'
+  if (view === 'groups' || view === 'errorHistory') {
+    query.tab = view
   } else {
     delete query.tab
   }
@@ -2648,7 +2738,7 @@ const switchAccountView = (view) => {
 watch(
   () => route.query.tab,
   (tab) => {
-    activeView.value = tab === 'groups' ? 'groups' : 'accounts'
+    activeView.value = resolveAccountTabFromQuery(tab)
   }
 )
 

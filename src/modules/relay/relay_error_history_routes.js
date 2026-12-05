@@ -18,6 +18,45 @@ const parseOptionalTime = (value, fieldName) => {
 }
 
 router.get(
+  '/accounts/error-history',
+  authenticateAdmin,
+  asyncRoute('Failed to get global error history', async (req) => {
+    const page = req.query.page !== undefined && req.query.page !== '' ? Number(req.query.page) : 1
+    const pageSize = req.query.pageSize !== undefined && req.query.pageSize !== '' ? Number(req.query.pageSize) : 20
+    const startTime = parseOptionalTime(req.query.startTime, 'startTime')
+    const endTime = parseOptionalTime(req.query.endTime, 'endTime')
+    if (startTime && endTime && Date.parse(startTime) > Date.parse(endTime)) {
+      throw badRequest('startTime must be <= endTime')
+    }
+    const sortOrder =
+      typeof req.query.sortOrder === 'string' && req.query.sortOrder.trim() ? req.query.sortOrder.trim() : 'desc'
+
+    return upstreamErrorHelper.queryGlobalErrorHistory({
+      page,
+      pageSize,
+      accountType: typeof req.query.accountType === 'string' ? req.query.accountType : '',
+      accountId: typeof req.query.accountId === 'string' ? req.query.accountId : '',
+      status: typeof req.query.status === 'string' ? req.query.status : '',
+      errorType: typeof req.query.errorType === 'string' ? req.query.errorType : '',
+      search: typeof req.query.search === 'string' ? req.query.search : '',
+      startTime: startTime || '',
+      endTime: endTime || '',
+      sortOrder,
+    })
+  }),
+)
+
+router.delete(
+  '/accounts/error-history',
+  authenticateAdmin,
+  asyncRoute('Failed to clear global error history', async (req) => {
+    const accountType = typeof req.query.accountType === 'string' ? req.query.accountType.trim() : ''
+    const result = await upstreamErrorHelper.clearGlobalErrorHistory({ accountType })
+    return ok(result)
+  }),
+)
+
+router.get(
   '/accounts/:accountType/:accountId/error-history',
   authenticateAdmin,
   asyncRoute('Failed to get error history', async (req) => {

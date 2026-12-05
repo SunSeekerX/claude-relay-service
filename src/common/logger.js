@@ -14,6 +14,16 @@ import { consoleLogFormat } from '../../config/logging.js'
 import { createStartupProgress, formatConsoleEntry } from './console_output.js'
 import { maskToken } from './token_mask.js'
 
+// eslint-disable-next-line no-control-regex
+const UNSAFE_JSON_VALUE_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF]/
+// eslint-disable-next-line no-control-regex
+const UNSAFE_JSON_VALUE_GLOBAL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uD800-\uDFFF]/g
+// eslint-disable-next-line no-control-regex
+const UNSAFE_JSON_KEY_RE = /[\u0000-\u001F\u007F]/
+// eslint-disable-next-line no-control-regex
+const UNSAFE_JSON_KEY_GLOBAL_RE = /[\u0000-\u001F\u007F]/g
+const SKIPPED_CONSTRUCTORS = new Set(['Socket', 'TLSSocket', 'HTTPParser', 'IncomingMessage', 'ServerResponse'])
+
 // 安全的 JSON 序列化函数，处理循环引用和特殊字符
 const safeStringify = (obj, maxDepth = Infinity) => {
   const seen = new WeakSet()
@@ -23,21 +33,12 @@ const safeStringify = (obj, maxDepth = Infinity) => {
       return '[Max Depth Reached]'
     }
 
-    // 处理字符串值，清理可能导致JSON解析错误的特殊字符
+    // 处理字符串值，快路径跳过不含控制字符/孤立代理对的常见字符串
     if (typeof value === 'string') {
-      try {
-        // 移除或转义可能导致JSON解析错误的字符
-        const cleanValue = value
-          // eslint-disable-next-line no-control-regex
-          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '') // 移除控制字符
-          .replace(/[\uD800-\uDFFF]/g, '') // 移除孤立的代理对字符
-          // eslint-disable-next-line no-control-regex
-          .replace(/\u0000/g, '') // 移除NUL字节
-
-        return cleanValue
-      } catch (error) {
-        return '[Invalid String Data]'
+      if (!UNSAFE_JSON_VALUE_RE.test(value)) {
+        return value
       }
+      return value.replace(UNSAFE_JSON_VALUE_GLOBAL_RE, '')
     }
 
     if (value !== null && typeof value === 'object') {
@@ -47,26 +48,22 @@ const safeStringify = (obj, maxDepth = Infinity) => {
       seen.add(value)
 
       // 过滤掉常见的循环引用对象
-      if (value.constructor) {
-        const constructorName = value.constructor.name
-        if (['Socket', 'TLSSocket', 'HTTPParser', 'IncomingMessage', 'ServerResponse'].includes(constructorName)) {
-          return `[${constructorName} Object]`
-        }
+      const constructorName = value.constructor?.name
+      if (constructorName && SKIPPED_CONSTRUCTORS.has(constructorName)) {
+        return `[${constructorName} Object]`
       }
 
       // 递归处理对象属性
       if (Array.isArray(value)) {
         return value.map((item, index) => replacer(index, item, depth + 1))
-      } else {
-        const result = {}
-        for (const [k, v] of Object.entries(value)) {
-          // 确保键名也是安全的
-          // eslint-disable-next-line no-control-regex
-          const safeKey = typeof k === 'string' ? k.replace(/[\u0000-\u001F\u007F]/g, '') : k
-          result[safeKey] = replacer(safeKey, v, depth + 1)
-        }
-        return result
       }
+      const result = {}
+      for (const [k, v] of Object.entries(value)) {
+        const safeKey =
+          typeof k === 'string' && UNSAFE_JSON_KEY_RE.test(k) ? k.replace(UNSAFE_JSON_KEY_GLOBAL_RE, '') : k
+        result[safeKey] = replacer(safeKey, v, depth + 1)
+      }
+      return result
     }
 
     return value
@@ -120,28 +117,24 @@ const safeStringify = (obj, maxDepth = Infinity) => {
   }
 }
 
+const EMOJI_OR_WS_RE =
+  /[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{E0020}-\u{E007F}]|[\u{FE00}-\u{FE0F}]|\u{200D}|\u{20E3}|[ \t]{2,}|^[ \t]+/mu
+const EMOJI_STRIP_RE =
+  /[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{E0020}-\u{E007F}]|[\u{FE00}-\u{FE0F}]|\u{200D}|\u{20E3}/gu
+
 // 去掉 emoji / 杂项符号（日志纯文本，避免终端乱码与噪音）
 const stripEmoji = (value) => {
   if (value === null || value === undefined) {
     return ''
   }
   const text = String(value)
-  return (
-    text
-      // 常见 emoji 与符号补充区
-      .replace(/[\u{1F000}-\u{1FFFF}]/gu, '')
-      // 杂项符号 / 丁巴特 / 箭头等常当 emoji 用的 BMP 段
-      .replace(/[\u{2600}-\u{27BF}]/gu, '')
-      // 键帽/肤色等修饰
-      .replace(/[\u{FE00}-\u{FE0F}]/gu, '')
-      .replace(/\u{200D}/gu, '')
-      .replace(/\u{20E3}/gu, '')
-      // 标签字符（旗类）
-      .replace(/[\u{E0020}-\u{E007F}]/gu, '')
-      // 剥完后残留的多空格收成单空格，去掉行首空白
-      .replace(/[ \t]{2,}/g, ' ')
-      .replace(/^[ \t]+/gm, '')
-  )
+  if (!EMOJI_OR_WS_RE.test(text)) {
+    return text
+  }
+  return text
+    .replace(EMOJI_STRIP_RE, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/^[ \t]+/gm, '')
 }
 
 const startupProgress = createStartupProgress((message, metadata) => logger.info(message, metadata))
@@ -433,10 +426,10 @@ const createRotateTransport = (filename, level = null) => {
 const dailyRotateFileTransport = createRotateTransport('claude-relay-%DATE%.log')
 const errorFileTransport = createRotateTransport('claude-relay-error-%DATE%.log', 'error')
 
-// 创建专门的安全日志记录器
+// 创建专门的安全日志记录器（由 transport 负责格式化，避免重复跑两次 fileFormat）
 const securityLogger = winston.createLogger({
   level: 'warn',
-  format: fileFormat,
+  format: winston.format((info) => info)(),
   transports: [createRotateTransport('claude-relay-security-%DATE%.log', 'warn')],
   silent: false,
 })
@@ -482,10 +475,10 @@ const authDetailLogger = winston.createLogger({
   silent: false,
 })
 
-// 增强的 Winston logger
+// 增强的 Winston logger（format 下沉到各 transport，避免 logger 与 file transport 重复执行 fileFormat）
 export const logger = winston.createLogger({
   level: env.LOG_LEVEL || config.logging.level,
-  format: fileFormat,
+  format: winston.format((info) => info)(),
   transports: [
     // 文件输出
     dailyRotateFileTransport,
@@ -581,7 +574,10 @@ logger.security = (message, metadata = {}) => {
 }
 
 logger.database = (message, metadata = {}) => {
-  logger.debug(message, { type: 'database', ...metadata })
+  if (!logger.isDebugEnabled()) {
+    return logger
+  }
+  return logger.debug(message, { type: 'database', ...metadata })
 }
 
 logger.performance = (message, metadata = {}) => {
@@ -609,6 +605,9 @@ logger.timer = (label) => {
   }
 }
 
+// 暴露控制台日志格式，供中间件按格式决定是否生成详细控制台摘要
+logger.consoleLogFormat = consoleLogFormat
+
 // 日志统计
 logger.stats = {
   requests: 0,
@@ -616,9 +615,17 @@ logger.stats = {
   warnings: 0,
 }
 
-// 重写原始方法以统计
+// 重写原始方法以统计，并在非 debug 级别短路 debug 避免无意义格式化开销
 const originalError = logger.error
 const originalWarn = logger.warn
+const originalDebug = logger.debug
+
+logger.debug = function (message, ...args) {
+  if (!this.isDebugEnabled()) {
+    return this
+  }
+  return originalDebug.call(this, message, ...args)
+}
 
 logger.error = function (message, ...args) {
   logger.stats.errors++

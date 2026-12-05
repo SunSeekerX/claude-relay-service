@@ -100,6 +100,9 @@ class PricingService {
     this.fallbackFile = path.join(process.cwd(), 'resources', 'model-pricing', 'model_prices_and_context_window.json')
     this.localHashFile = path.join(this.dataDir, 'model_pricing.sha256')
     this.pricingData = null
+    this._modelPricingCache = new Map()
+    this._modelPricingCacheSource = null
+    this._contextThresholdsCache = new WeakMap()
     this.lastUpdated = null
     this.updateInterval = 24 * 60 * 60 * 1000 // 24小时
     this.hashCheckInterval = 10 * 60 * 1000 // 10分钟哈希校验
@@ -282,6 +285,13 @@ class PricingService {
   // 从定价字段名里解析该模型有哪些长上下文档阈值（input_cost_per_token_above_272k_tokens → 272000）。
   // 不写死 272000：阈值随模型变，从数据推导才不会漏掉上游新增的档位
   _extractContextThresholds(pricing) {
+    if (!pricing || typeof pricing !== 'object') {
+      return []
+    }
+    const cached = this._contextThresholdsCache.get(pricing)
+    if (cached !== undefined) {
+      return cached
+    }
     const thresholds = new Set()
     for (const field of Object.keys(pricing)) {
       const matched = field.match(/_above_(\d+)k_tokens/)
@@ -289,7 +299,9 @@ class PricingService {
         thresholds.add(Number(matched[1]) * 1000)
       }
     }
-    return Array.from(thresholds).sort((a, b) => b - a)
+    const sorted = Array.from(thresholds).sort((a, b) => b - a)
+    this._contextThresholdsCache.set(pricing, sorted)
+    return sorted
   }
 
   // 按「长上下文档 × service_tier 档」取价，逐级回退。litellm 字段命名
@@ -954,17 +966,41 @@ class PricingService {
       return null
     }
 
+    // pricingData 引用变化（重新加载/测试注入）时自动失效查找缓存
+    if (this._modelPricingCacheSource !== this.pricingData) {
+      this._modelPricingCache.clear()
+      this._modelPricingCacheSource = this.pricingData
+    }
+
     // 尝试直接匹配
     if (this.pricingData[modelName]) {
       logger.debug(`Found exact pricing match for ${modelName}`)
       return this.pricingData[modelName]
     }
 
-    // basename 双查（vendor/foo → foo）
     const baseName = modelNameBasename(modelName)
+    const isGrokMedia = Boolean(
+      GROK_MEDIA_FALLBACK_PRICING[modelName] ||
+      (baseName && baseName !== modelName && GROK_MEDIA_FALLBACK_PRICING[baseName]),
+    )
+    if (!isGrokMedia && this._modelPricingCache.has(modelName)) {
+      return this._modelPricingCache.get(modelName)
+    }
+
+    const cacheAndReturn = (value) => {
+      if (!isGrokMedia) {
+        if (this._modelPricingCache.size >= 2048) {
+          this._modelPricingCache.clear()
+        }
+        this._modelPricingCache.set(modelName, value)
+      }
+      return value
+    }
+
+    // basename 双查（vendor/foo → foo）
     if (baseName && baseName !== modelName && this.pricingData[baseName]) {
       logger.debug(`Found pricing for ${modelName} via basename: ${baseName}`)
-      return this.pricingData[baseName]
+      return cacheAndReturn(this.pricingData[baseName])
     }
     if (baseName && baseName !== modelName && GROK_MEDIA_FALLBACK_PRICING[baseName]) {
       logger.debug(`Using bundled Grok media fallback pricing for basename ${baseName}`)
@@ -1051,7 +1087,7 @@ class PricingService {
       const normalizedKey = key.toLowerCase().replace(/[_-]/g, '')
       if (normalizedKey.includes(normalizedModel) || normalizedModel.includes(normalizedKey)) {
         logger.debug(`Found pricing for ${modelName} using fuzzy match: ${key}`)
-        return value
+        return cacheAndReturn(value)
       }
     }
 
@@ -1063,13 +1099,13 @@ class PricingService {
       for (const [key, value] of Object.entries(this.pricingData)) {
         if (key.includes(coreModel) || key.replace('anthropic.', '').includes(coreModel)) {
           logger.debug(`Found pricing for ${modelName} using Bedrock core model match: ${key}`)
-          return value
+          return cacheAndReturn(value)
         }
       }
     }
 
     logger.debug(`No pricing found for model: ${modelName}`)
-    return null
+    return cacheAndReturn(null)
   }
 
   // 确保价格对象包含缓存价格

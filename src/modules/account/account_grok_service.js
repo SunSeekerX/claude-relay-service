@@ -33,7 +33,7 @@ const OAUTH_SESSION_TTL_SECONDS = Math.floor((xaiHelper.XAI_DEFAULTS.sessionTtlM
 
 setInterval(
   () => {
-    encryptor.clearCache()
+    encryptor.cleanupCache()
     logger.info('Grok decrypt cache cleanup completed', encryptor.getStats())
   },
   10 * 60 * 1000,

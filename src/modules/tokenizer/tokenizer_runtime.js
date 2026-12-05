@@ -6,15 +6,17 @@ import { loadBpeDefinition } from './tokenizer_bpe.js'
 import { tokenizerConfig } from '../../../config/tokenizers.js'
 import { tokenizerAssetPath } from '../../common/compat_tokenizer_path.js'
 
-let cached = null
+const MAX_CACHED_TOKENIZERS = 8
+const cachedTokenizers = new Map()
 
 export const loadAppliedTokenizer = async (asset, tokenizer, root = tokenizerConfig.dataRoot) => {
   const key = JSON.stringify([tokenizer, asset, root])
-  if (cached?.key === key) {
-    return cached.value
+  const hit = cachedTokenizers.get(key)
+  if (hit) {
+    cachedTokenizers.delete(key)
+    cachedTokenizers.set(key, hit)
+    return hit
   }
-  cached?.value.dispose?.()
-  cached = null
   const files = new Map()
   for (const file of asset.files) {
     const filename = tokenizerAssetPath(file, root)
@@ -80,6 +82,12 @@ export const loadAppliedTokenizer = async (asset, tokenizer, root = tokenizerCon
   if (value.count) {
     value.count('hello')
   }
-  cached = { key, value }
+  if (cachedTokenizers.size >= MAX_CACHED_TOKENIZERS) {
+    const oldestKey = cachedTokenizers.keys().next().value
+    const oldestVal = cachedTokenizers.get(oldestKey)
+    cachedTokenizers.delete(oldestKey)
+    oldestVal?.dispose?.()
+  }
+  cachedTokenizers.set(key, value)
   return value
 }

@@ -3,6 +3,9 @@ import _fs_ns from 'node:fs'
 import crypto from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { redis } from '../src/infra/redis.js'
+import { RedisKeys } from '../src/infra/redis_key.js'
+import { importWebBackup } from '../src/modules/admin/admin_backup_import_service.js'
+import { validateWebBackup } from '../src/modules/admin/admin_backup_schema.js'
 import { logger } from '../src/common/logger.js'
 import readline from 'node:readline'
 import { config } from '../config/config.js'
@@ -13,6 +16,54 @@ import { config } from '../config/config.js'
 
 const fs = _fs_ns.promises
 const SCAN_COUNT = 200
+
+const serializeHashValue = (value) => (typeof value === 'object' ? JSON.stringify(value) : String(value))
+
+const writeHashToPipeline = (pipeline, redisKey, obj) => {
+  for (const [field, value] of Object.entries(obj)) {
+    if (value === undefined || value === null) {
+      continue
+    }
+    pipeline.hset(redisKey, field, serializeHashValue(value))
+  }
+}
+
+export const validateBackupArchive = (importDataObj) => {
+  if (!importDataObj || typeof importDataObj !== 'object') {
+    return { valid: false, reason: '备份文件不是有效的 JSON 对象' }
+  }
+  if (!importDataObj.metadata || typeof importDataObj.metadata !== 'object') {
+    return { valid: false, reason: '备份文件格式无效（缺少 metadata 字段）' }
+  }
+  if (!importDataObj.data || typeof importDataObj.data !== 'object') {
+    return { valid: false, reason: '备份文件格式无效（缺少 data 字段）' }
+  }
+  if (importDataObj.metadata.format === 'admin-web-backup') {
+    try {
+      validateWebBackup(importDataObj)
+    } catch (error) {
+      return { valid: false, reason: error.message }
+    }
+  }
+  return { valid: true }
+}
+
+const shouldImportOnConflict = async ({ exists, forceOverwrite, skipConflicts, label, confirmFn, stats }) => {
+  if (!exists || forceOverwrite) {
+    return true
+  }
+  if (skipConflicts) {
+    logger.warn(`跳过已存在的 ${label}`)
+    stats.skipped++
+    return false
+  }
+  const overwrite = await confirmFn(`${label} 已存在，是否覆盖？`)
+  if (!overwrite) {
+    stats.skipped++
+    return false
+  }
+  return true
+}
 
 // 解析布尔标志（正确处理 --decrypt=false / --decrypt=0 / --decrypt=true）
 const parseBooleanFlag = (value, defaultValue) => {
@@ -907,6 +958,327 @@ function showHelp() {
 `)
 }
 
+export const importBackupPayload = async (
+  importDataObj,
+  { forceOverwrite = false, skipConflicts = false, confirmFn = askConfirmation } = {},
+) => {
+  if (importDataObj?.metadata?.format === 'admin-web-backup') {
+    return importWebBackup(importDataObj, { forceOverwrite, skipConflicts, confirmFn })
+  }
+  const validation = validateBackupArchive(importDataObj)
+  if (!validation.valid) {
+    throw new Error(validation.reason)
+  }
+
+  const stats = {
+    imported: 0,
+    skipped: 0,
+    errors: 0,
+  }
+  const isSanitized = Boolean(importDataObj.metadata.sanitized)
+  const isDecrypted = Boolean(importDataObj.metadata.decrypted)
+  const { data } = importDataObj
+
+  // 导入 API Keys
+  if (Array.isArray(data.apiKeys)) {
+    logger.info('\n正在导入 API Keys...')
+    for (const apiKey of data.apiKeys) {
+      if (!apiKey || !apiKey.id) {
+        continue
+      }
+      try {
+        const exists = await redis.client.exists(`apikey:${apiKey.id}`)
+        const allowed = await shouldImportOnConflict({
+          exists,
+          forceOverwrite,
+          skipConflicts,
+          label: `API Key "${apiKey.name || apiKey.id}" (${apiKey.id})`,
+          confirmFn,
+          stats,
+        })
+        if (!allowed) {
+          continue
+        }
+
+        const { usageStats } = apiKey
+        const apiKeyData = { ...apiKey }
+        delete apiKeyData.usageStats
+
+        let hashedApiKey = null
+        if (apiKeyData.apiKey && isPlaintextApiKey(apiKeyData.apiKey)) {
+          hashedApiKey = hashApiKey(apiKeyData.apiKey)
+          logger.info(`检测到明文 API Key，已自动计算哈希: ${apiKey.name} (${apiKey.id})`)
+        } else if (apiKeyData.apiKey) {
+          hashedApiKey = apiKeyData.apiKey
+        }
+
+        if (hashedApiKey) {
+          apiKeyData.apiKey = hashedApiKey
+        }
+
+        const pipeline = redis.client.pipeline()
+        writeHashToPipeline(pipeline, `apikey:${apiKey.id}`, apiKeyData)
+        await pipeline.exec()
+
+        if (!isSanitized && hashedApiKey) {
+          await redis.client.hset('apikey:hash_map', hashedApiKey, apiKey.id)
+        }
+
+        if (usageStats) {
+          await importUsageStats(apiKey.id, usageStats)
+        }
+
+        logger.success(`已导入 API Key: ${apiKey.name} (${apiKey.id})`)
+        stats.imported++
+      } catch (error) {
+        logger.error(`导入 API Key ${apiKey.id} 失败:`, error.message)
+        stats.errors++
+      }
+    }
+  }
+
+  // 导入 Claude 账户
+  const importedClaudeIds = new Set()
+  if (Array.isArray(data.claudeAccounts)) {
+    logger.info('\n正在导入 Claude 账户...')
+    for (const account of data.claudeAccounts) {
+      if (!account || !account.id) {
+        continue
+      }
+      importedClaudeIds.add(account.id)
+      try {
+        const exists = await redis.client.exists(`claude:account:${account.id}`)
+        const allowed = await shouldImportOnConflict({
+          exists,
+          forceOverwrite,
+          skipConflicts,
+          label: `Claude 账户 "${account.name || account.id}" (${account.id})`,
+          confirmFn,
+          stats,
+        })
+        if (!allowed) {
+          continue
+        }
+
+        const accountData = { ...account }
+        if (isDecrypted && !isSanitized) {
+          if (accountData.email) {
+            accountData.email = encryptClaudeData(accountData.email)
+          }
+          if (accountData.password) {
+            accountData.password = encryptClaudeData(accountData.password)
+          }
+          if (accountData.accessToken) {
+            accountData.accessToken = encryptClaudeData(accountData.accessToken)
+          }
+          if (accountData.refreshToken) {
+            accountData.refreshToken = encryptClaudeData(accountData.refreshToken)
+          }
+          if (accountData.claudeAiOauth) {
+            const oauthStr =
+              typeof accountData.claudeAiOauth === 'object'
+                ? JSON.stringify(accountData.claudeAiOauth)
+                : accountData.claudeAiOauth
+            accountData.claudeAiOauth = encryptClaudeData(oauthStr)
+          }
+        }
+
+        if (typeof accountData.claudeAiOauth === 'object' && accountData.claudeAiOauth !== null) {
+          accountData.claudeAiOauth = JSON.stringify(accountData.claudeAiOauth)
+        }
+        const modelSettings = Object.fromEntries(
+          ['modelCatalog', 'supportedModels', 'modelIdentityVersion']
+            .filter((field) => Object.hasOwn(accountData, field))
+            .map((field) => [field, accountData[field]]),
+        )
+        await redis.setClaudeAccount(account.id, accountData, modelSettings)
+
+        logger.success(`已导入 Claude 账户: ${account.name} (${account.id})`)
+        stats.imported++
+      } catch (error) {
+        logger.error(`导入 Claude 账户 ${account.id} 失败:`, error.message)
+        stats.errors++
+      }
+    }
+  }
+
+  // 导入 Gemini 账户
+  const importedGeminiIds = new Set()
+  if (Array.isArray(data.geminiAccounts)) {
+    logger.info('\n正在导入 Gemini 账户...')
+    for (const account of data.geminiAccounts) {
+      if (!account || !account.id) {
+        continue
+      }
+      importedGeminiIds.add(account.id)
+      try {
+        const exists = await redis.client.exists(`gemini_account:${account.id}`)
+        const allowed = await shouldImportOnConflict({
+          exists,
+          forceOverwrite,
+          skipConflicts,
+          label: `Gemini 账户 "${account.name || account.id}" (${account.id})`,
+          confirmFn,
+          stats,
+        })
+        if (!allowed) {
+          continue
+        }
+
+        const accountData = { ...account }
+        if (isDecrypted && !isSanitized) {
+          if (accountData.geminiOauth) {
+            const oauthStr =
+              typeof accountData.geminiOauth === 'object'
+                ? JSON.stringify(accountData.geminiOauth)
+                : accountData.geminiOauth
+            accountData.geminiOauth = encryptGeminiData(oauthStr)
+          }
+          if (accountData.accessToken) {
+            accountData.accessToken = encryptGeminiData(accountData.accessToken)
+          }
+          if (accountData.refreshToken) {
+            accountData.refreshToken = encryptGeminiData(accountData.refreshToken)
+          }
+        }
+
+        const pipeline = redis.client.pipeline()
+        writeHashToPipeline(pipeline, `gemini_account:${account.id}`, accountData)
+        await pipeline.exec()
+        if (typeof redis.client.sadd === 'function') {
+          await redis.client.sadd(RedisKeys.accounts.geminiIndex, account.id)
+          await redis.client.del(RedisKeys.emptyMarker(RedisKeys.accounts.geminiIndex))
+        }
+
+        logger.success(`已导入 Gemini 账户: ${account.name} (${account.id})`)
+        stats.imported++
+      } catch (error) {
+        logger.error(`导入 Gemini 账户 ${account.id} 失败:`, error.message)
+        stats.errors++
+      }
+    }
+  }
+
+  // 导入管理员账户
+  if (Array.isArray(data.admins)) {
+    logger.info('\n正在导入管理员账户...')
+    for (const admin of data.admins) {
+      if (!admin || !admin.id) {
+        continue
+      }
+      try {
+        const exists = await redis.client.exists(`admin:${admin.id}`)
+        const allowed = await shouldImportOnConflict({
+          exists,
+          forceOverwrite,
+          skipConflicts,
+          label: `管理员 "${admin.username || admin.id}" (${admin.id})`,
+          confirmFn,
+          stats,
+        })
+        if (!allowed) {
+          continue
+        }
+
+        const pipeline = redis.client.pipeline()
+        writeHashToPipeline(pipeline, `admin:${admin.id}`, admin)
+        await pipeline.exec()
+
+        if (admin.username) {
+          await redis.client.set(`admin_username:${admin.username}`, admin.id)
+        }
+
+        logger.success(`已导入管理员: ${admin.username} (${admin.id})`)
+        stats.imported++
+      } catch (error) {
+        logger.error(`导入管理员 ${admin.id} 失败:`, error.message)
+        stats.errors++
+      }
+    }
+  }
+
+  // 导入全局模型统计
+  if (data.globalModelStats) {
+    logger.info('\n正在导入全局模型统计...')
+    try {
+      const globalStats = data.globalModelStats
+      const pipeline = redis.client.pipeline()
+      let globalStatCount = 0
+
+      if (globalStats.monthlyMonths && globalStats.monthlyMonths.length > 0) {
+        for (const month of globalStats.monthlyMonths) {
+          pipeline.sadd('usage:model:monthly:months', month)
+        }
+      }
+
+      if (globalStats.globalTotal) {
+        for (const [field, value] of Object.entries(globalStats.globalTotal)) {
+          pipeline.hset('usage:global:total', field, value)
+        }
+      }
+
+      if (globalStats.globalDaily) {
+        for (const [date, dailyData] of Object.entries(globalStats.globalDaily)) {
+          for (const [field, value] of Object.entries(dailyData)) {
+            pipeline.hset(`usage:global:daily:${date}`, field, value)
+          }
+        }
+      }
+
+      if (globalStats.globalMonthly) {
+        for (const [month, monthlyData] of Object.entries(globalStats.globalMonthly)) {
+          for (const [field, value] of Object.entries(monthlyData)) {
+            pipeline.hset(`usage:global:monthly:${month}`, field, value)
+          }
+        }
+      }
+
+      if (globalStats.daily) {
+        for (const [date, models] of Object.entries(globalStats.daily)) {
+          for (const [model, modelData] of Object.entries(models)) {
+            for (const [field, value] of Object.entries(modelData)) {
+              pipeline.hset(`usage:model:daily:${model}:${date}`, field, value)
+            }
+            globalStatCount++
+          }
+        }
+      }
+
+      if (globalStats.monthly) {
+        for (const [month, models] of Object.entries(globalStats.monthly)) {
+          for (const [model, modelData] of Object.entries(models)) {
+            for (const [field, value] of Object.entries(modelData)) {
+              pipeline.hset(`usage:model:monthly:${model}:${month}`, field, value)
+            }
+            globalStatCount++
+          }
+          pipeline.sadd('usage:model:monthly:months', month)
+        }
+      }
+
+      if (globalStats.hourly) {
+        for (const [hour, models] of Object.entries(globalStats.hourly)) {
+          for (const [model, modelData] of Object.entries(models)) {
+            for (const [field, value] of Object.entries(modelData)) {
+              pipeline.hset(`usage:model:hourly:${model}:${hour}`, field, value)
+            }
+            globalStatCount++
+          }
+        }
+      }
+
+      await pipeline.exec()
+      logger.success(`已导入 ${globalStatCount} 条全局模型统计`)
+      stats.imported += globalStatCount
+    } catch (error) {
+      logger.error('导入全局模型统计失败:', error.message)
+      stats.errors++
+    }
+  }
+
+  return stats
+}
+
 // 导入数据
 async function importData(cliOptions) {
   const startedAt = Date.now()
@@ -928,8 +1300,9 @@ async function importData(cliOptions) {
     const importDataObj = JSON.parse(fileContent)
 
     // 验证文件格式
-    if (!importDataObj.metadata || !importDataObj.data) {
-      logger.error('备份文件格式无效（缺少 metadata 或 data 字段）')
+    const validation = validateBackupArchive(importDataObj)
+    if (!validation.valid) {
+      logger.error(validation.reason)
       process.exitCode = 1
       return
     }
@@ -960,6 +1333,38 @@ async function importData(cliOptions) {
     if (importDataObj.data.geminiAccounts) {
       console.log(`Gemini 账户: ${importDataObj.data.geminiAccounts.length}`)
     }
+    if (importDataObj.data.accounts && typeof importDataObj.data.accounts === 'object') {
+      const otherAccounts = Object.entries(importDataObj.data.accounts)
+        .filter(([k]) => k !== 'claude' && k !== 'gemini')
+        .reduce((sum, [, list]) => sum + (Array.isArray(list) ? list.length : 0), 0)
+      if (otherAccounts > 0) {
+        console.log(`其他平台账户: ${otherAccounts}`)
+      }
+    }
+    if (Array.isArray(importDataObj.data.accountGroups) && importDataObj.data.accountGroups.length > 0) {
+      console.log(`账户分组: ${importDataObj.data.accountGroups.length}`)
+    }
+    if (Array.isArray(importDataObj.data.paymentBalanceLedger) && importDataObj.data.paymentBalanceLedger.length > 0) {
+      console.log(`预付费资金账本: ${importDataObj.data.paymentBalanceLedger.length}`)
+    }
+    if (Array.isArray(importDataObj.data.paymentPlans) && importDataObj.data.paymentPlans.length > 0) {
+      console.log(`充值商品: ${importDataObj.data.paymentPlans.length}`)
+    }
+    if (Array.isArray(importDataObj.data.paymentProviders) && importDataObj.data.paymentProviders.length > 0) {
+      console.log(`支付渠道: ${importDataObj.data.paymentProviders.length}`)
+    }
+    if (Array.isArray(importDataObj.data.paymentOrders) && importDataObj.data.paymentOrders.length > 0) {
+      console.log(`支付订单: ${importDataObj.data.paymentOrders.length}`)
+    }
+    if (Array.isArray(importDataObj.data.quotaCards) && importDataObj.data.quotaCards.length > 0) {
+      console.log(`额度卡: ${importDataObj.data.quotaCards.length}`)
+    }
+    if (Array.isArray(importDataObj.data.redemptions) && importDataObj.data.redemptions.length > 0) {
+      console.log(`兑换记录: ${importDataObj.data.redemptions.length}`)
+    }
+    if (importDataObj.data.systemConfigs && typeof importDataObj.data.systemConfigs === 'object') {
+      console.log(`系统配置项: ${Object.keys(importDataObj.data.systemConfigs).length}`)
+    }
     if (importDataObj.data.admins) {
       console.log(`管理员账户: ${importDataObj.data.admins.length}`)
     }
@@ -976,341 +1381,11 @@ async function importData(cliOptions) {
     await redis.connect()
     logger.success('已连接 Redis')
 
-    const stats = {
-      imported: 0,
-      skipped: 0,
-      errors: 0,
-    }
-
-    // 导入 API Keys
-    if (importDataObj.data.apiKeys) {
-      logger.info('\n正在导入 API Keys...')
-      for (const apiKey of importDataObj.data.apiKeys) {
-        try {
-          const exists = await redis.client.exists(`apikey:${apiKey.id}`)
-
-          if (exists && !forceOverwrite) {
-            if (skipConflicts) {
-              logger.warn(`跳过已存在的 API Key: ${apiKey.name} (${apiKey.id})`)
-              stats.skipped++
-              continue
-            } else {
-              const overwrite = await askConfirmation(`API Key "${apiKey.name}" (${apiKey.id}) 已存在，是否覆盖？`)
-              if (!overwrite) {
-                stats.skipped++
-                continue
-              }
-            }
-          }
-
-          // 保存使用统计数据以便单独导入
-          const { usageStats } = apiKey
-
-          // 从apiKey对象中删除usageStats字段，避免存储到主键中
-          const apiKeyData = { ...apiKey }
-          delete apiKeyData.usageStats
-
-          // 检查并处理API Key哈希
-          let plainTextApiKey = null
-          let hashedApiKey = null
-
-          if (apiKeyData.apiKey && isPlaintextApiKey(apiKeyData.apiKey)) {
-            // 如果是明文API Key，保存明文并计算哈希
-            plainTextApiKey = apiKeyData.apiKey
-            hashedApiKey = hashApiKey(plainTextApiKey)
-            logger.info(`检测到明文 API Key，已自动计算哈希: ${apiKey.name} (${apiKey.id})`)
-          } else if (apiKeyData.apiKey) {
-            // 如果已经是哈希值，直接使用
-            hashedApiKey = apiKeyData.apiKey
-          }
-
-          // API Key字段始终存储哈希值
-          if (hashedApiKey) {
-            apiKeyData.apiKey = hashedApiKey
-          }
-
-          // 使用 hset 存储到哈希表
-          const pipeline = redis.client.pipeline()
-          for (const [field, value] of Object.entries(apiKeyData)) {
-            pipeline.hset(`apikey:${apiKey.id}`, field, value)
-          }
-          await pipeline.exec()
-
-          // 更新哈希映射：hash_map的key必须是哈希值
-          if (!importDataObj.metadata.sanitized && hashedApiKey) {
-            await redis.client.hset('apikey:hash_map', hashedApiKey, apiKey.id)
-          }
-
-          // 导入使用统计数据
-          if (usageStats) {
-            await importUsageStats(apiKey.id, usageStats)
-          }
-
-          logger.success(`已导入 API Key: ${apiKey.name} (${apiKey.id})`)
-          stats.imported++
-        } catch (error) {
-          logger.error(`导入 API Key ${apiKey.id} 失败:`, error.message)
-          stats.errors++
-        }
-      }
-    }
-
-    // 导入 Claude 账户
-    if (importDataObj.data.claudeAccounts) {
-      logger.info('\n正在导入 Claude 账户...')
-      for (const account of importDataObj.data.claudeAccounts) {
-        try {
-          const exists = await redis.client.exists(`claude:account:${account.id}`)
-
-          if (exists && !forceOverwrite) {
-            if (skipConflicts) {
-              logger.warn(`跳过已存在的 Claude 账户: ${account.name} (${account.id})`)
-              stats.skipped++
-              continue
-            } else {
-              const overwrite = await askConfirmation(
-                `Claude 账户 "${account.name}" (${account.id}) 已存在，是否覆盖？`,
-              )
-              if (!overwrite) {
-                stats.skipped++
-                continue
-              }
-            }
-          }
-
-          // 复制账户数据以避免修改原始数据
-          const accountData = { ...account }
-
-          // 如果数据已解密且不是脱敏数据，需要重新加密
-          if (importDataObj.metadata.decrypted && !importDataObj.metadata.sanitized) {
-            if (accountData.email) {
-              accountData.email = encryptClaudeData(accountData.email)
-            }
-            if (accountData.password) {
-              accountData.password = encryptClaudeData(accountData.password)
-            }
-            if (accountData.accessToken) {
-              accountData.accessToken = encryptClaudeData(accountData.accessToken)
-            }
-            if (accountData.refreshToken) {
-              accountData.refreshToken = encryptClaudeData(accountData.refreshToken)
-            }
-            if (accountData.claudeAiOauth) {
-              // 如果是对象，先序列化再加密
-              const oauthStr =
-                typeof accountData.claudeAiOauth === 'object'
-                  ? JSON.stringify(accountData.claudeAiOauth)
-                  : accountData.claudeAiOauth
-              accountData.claudeAiOauth = encryptClaudeData(oauthStr)
-            }
-          }
-
-          if (typeof accountData.claudeAiOauth === 'object') {
-            accountData.claudeAiOauth = JSON.stringify(accountData.claudeAiOauth)
-          }
-          const modelSettings = Object.fromEntries(
-            ['modelCatalog', 'supportedModels', 'modelIdentityVersion']
-              .filter((field) => Object.hasOwn(accountData, field))
-              .map((field) => [field, accountData[field]]),
-          )
-          await redis.setClaudeAccount(account.id, accountData, modelSettings)
-
-          logger.success(`已导入 Claude 账户: ${account.name} (${account.id})`)
-          stats.imported++
-        } catch (error) {
-          logger.error(`导入 Claude 账户 ${account.id} 失败:`, error.message)
-          stats.errors++
-        }
-      }
-    }
-
-    // 导入 Gemini 账户
-    if (importDataObj.data.geminiAccounts) {
-      logger.info('\n正在导入 Gemini 账户...')
-      for (const account of importDataObj.data.geminiAccounts) {
-        try {
-          const exists = await redis.client.exists(`gemini_account:${account.id}`)
-
-          if (exists && !forceOverwrite) {
-            if (skipConflicts) {
-              logger.warn(`跳过已存在的 Gemini 账户: ${account.name} (${account.id})`)
-              stats.skipped++
-              continue
-            } else {
-              const overwrite = await askConfirmation(
-                `Gemini 账户 "${account.name}" (${account.id}) 已存在，是否覆盖？`,
-              )
-              if (!overwrite) {
-                stats.skipped++
-                continue
-              }
-            }
-          }
-
-          // 复制账户数据以避免修改原始数据
-          const accountData = { ...account }
-
-          // 如果数据已解密且不是脱敏数据，需要重新加密
-          if (importDataObj.metadata.decrypted && !importDataObj.metadata.sanitized) {
-            if (accountData.geminiOauth) {
-              const oauthStr =
-                typeof accountData.geminiOauth === 'object'
-                  ? JSON.stringify(accountData.geminiOauth)
-                  : accountData.geminiOauth
-              accountData.geminiOauth = encryptGeminiData(oauthStr)
-            }
-            if (accountData.accessToken) {
-              accountData.accessToken = encryptGeminiData(accountData.accessToken)
-            }
-            if (accountData.refreshToken) {
-              accountData.refreshToken = encryptGeminiData(accountData.refreshToken)
-            }
-          }
-
-          // 使用 hset 存储到哈希表
-          const pipeline = redis.client.pipeline()
-          for (const [field, value] of Object.entries(accountData)) {
-            pipeline.hset(`gemini_account:${account.id}`, field, value)
-          }
-          await pipeline.exec()
-
-          logger.success(`已导入 Gemini 账户: ${account.name} (${account.id})`)
-          stats.imported++
-        } catch (error) {
-          logger.error(`导入 Gemini 账户 ${account.id} 失败:`, error.message)
-          stats.errors++
-        }
-      }
-    }
-
-    // 导入管理员账户
-    if (importDataObj.data.admins) {
-      logger.info('\n正在导入管理员账户...')
-      for (const admin of importDataObj.data.admins) {
-        try {
-          const exists = await redis.client.exists(`admin:${admin.id}`)
-
-          if (exists && !forceOverwrite) {
-            if (skipConflicts) {
-              logger.warn(`跳过已存在的管理员: ${admin.username} (${admin.id})`)
-              stats.skipped++
-              continue
-            } else {
-              const overwrite = await askConfirmation(`管理员 "${admin.username}" (${admin.id}) 已存在，是否覆盖？`)
-              if (!overwrite) {
-                stats.skipped++
-                continue
-              }
-            }
-          }
-
-          // 使用 hset 存储到哈希表
-          const pipeline = redis.client.pipeline()
-          for (const [field, value] of Object.entries(admin)) {
-            pipeline.hset(`admin:${admin.id}`, field, value)
-          }
-          await pipeline.exec()
-
-          // 更新用户名映射
-          if (admin.username) {
-            await redis.client.set(`admin_username:${admin.username}`, admin.id)
-          }
-
-          logger.success(`已导入管理员: ${admin.username} (${admin.id})`)
-          stats.imported++
-        } catch (error) {
-          logger.error(`导入管理员 ${admin.id} 失败:`, error.message)
-          stats.errors++
-        }
-      }
-    }
-
-    // 导入全局模型统计
-    if (importDataObj.data.globalModelStats) {
-      logger.info('\n正在导入全局模型统计...')
-      try {
-        const globalStats = importDataObj.data.globalModelStats
-        const pipeline = redis.client.pipeline()
-        let globalStatCount = 0
-
-        // 导入月份索引
-        if (globalStats.monthlyMonths && globalStats.monthlyMonths.length > 0) {
-          for (const month of globalStats.monthlyMonths) {
-            pipeline.sadd('usage:model:monthly:months', month)
-          }
-        }
-
-        // 导入全局统计
-        if (globalStats.globalTotal) {
-          for (const [field, value] of Object.entries(globalStats.globalTotal)) {
-            pipeline.hset('usage:global:total', field, value)
-          }
-        }
-
-        // 导入全局每日统计
-        if (globalStats.globalDaily) {
-          for (const [date, data] of Object.entries(globalStats.globalDaily)) {
-            for (const [field, value] of Object.entries(data)) {
-              pipeline.hset(`usage:global:daily:${date}`, field, value)
-            }
-          }
-        }
-
-        // 导入全局每月统计
-        if (globalStats.globalMonthly) {
-          for (const [month, data] of Object.entries(globalStats.globalMonthly)) {
-            for (const [field, value] of Object.entries(data)) {
-              pipeline.hset(`usage:global:monthly:${month}`, field, value)
-            }
-          }
-        }
-
-        // 导入每日统计
-        if (globalStats.daily) {
-          for (const [date, models] of Object.entries(globalStats.daily)) {
-            for (const [model, data] of Object.entries(models)) {
-              for (const [field, value] of Object.entries(data)) {
-                pipeline.hset(`usage:model:daily:${model}:${date}`, field, value)
-              }
-              globalStatCount++
-            }
-          }
-        }
-
-        // 导入每月统计
-        if (globalStats.monthly) {
-          for (const [month, models] of Object.entries(globalStats.monthly)) {
-            for (const [model, data] of Object.entries(models)) {
-              for (const [field, value] of Object.entries(data)) {
-                pipeline.hset(`usage:model:monthly:${model}:${month}`, field, value)
-              }
-              globalStatCount++
-            }
-            // 同时更新月份索引（兼容旧格式导出文件）
-            pipeline.sadd('usage:model:monthly:months', month)
-          }
-        }
-
-        // 导入每小时统计
-        if (globalStats.hourly) {
-          for (const [hour, models] of Object.entries(globalStats.hourly)) {
-            for (const [model, data] of Object.entries(models)) {
-              for (const [field, value] of Object.entries(data)) {
-                pipeline.hset(`usage:model:hourly:${model}:${hour}`, field, value)
-              }
-              globalStatCount++
-            }
-          }
-        }
-
-        await pipeline.exec()
-        logger.success(`已导入 ${globalStatCount} 条全局模型统计`)
-        stats.imported += globalStatCount
-      } catch (error) {
-        logger.error('导入全局模型统计失败:', error.message)
-        stats.errors++
-      }
-    }
+    const stats = await importBackupPayload(importDataObj, {
+      forceOverwrite,
+      skipConflicts,
+      confirmFn: askConfirmation,
+    })
 
     // 显示导入结果
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2)
@@ -1327,6 +1402,9 @@ async function importData(cliOptions) {
     }
   } catch (error) {
     logger.error('导入失败:', error)
+    if (error.progress) {
+      console.error(`已完成对象：${error.progress.completed.join('、')}；失败对象：${error.progress.failedEntity}`)
+    }
     process.exitCode = 1
   } finally {
     await redis.disconnect()

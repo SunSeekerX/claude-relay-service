@@ -211,17 +211,121 @@
             />
           </div>
 
-          <div>
-            <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300">
+          <div class="space-y-3">
+            <label class="block text-sm font-semibold text-gray-700 dark:text-gray-300">
               总费用限制 (美元)
             </label>
+            <CuteOptionCards
+              v-model="totalCostMode"
+              :columns="3"
+              :options="totalCostModeOptions"
+              size="sm"
+            />
+            <div v-if="totalCostMode === 'fixed'">
+              <input
+                v-model="form.totalCostLimit"
+                class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-800 dark:text-gray-200"
+                min="0"
+                placeholder="输入统一固定总额度 (0 表示无限制)"
+                step="0.01"
+                type="number"
+              />
+            </div>
+            <div v-else-if="totalCostMode === 'delta'" class="space-y-2">
+              <div class="flex flex-wrap gap-2">
+                <button
+                  v-for="preset in costDeltaPresets"
+                  :key="preset"
+                  class="rounded-lg px-3 py-1 text-sm font-medium transition-colors"
+                  :class="
+                    preset > 0
+                      ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900/30 dark:text-emerald-300 dark:hover:bg-emerald-900/50'
+                      : 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-900/30 dark:text-rose-300 dark:hover:bg-rose-900/50'
+                  "
+                  type="button"
+                  @click="form.totalCostLimitDelta = String(preset)"
+                >
+                  {{ preset > 0 ? `+$${preset}` : `-$${Math.abs(preset)}` }}
+                </button>
+                <button
+                  class="rounded-lg bg-gray-100 px-3 py-1 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                  type="button"
+                  @click="form.totalCostLimitDelta = ''"
+                >
+                  清空
+                </button>
+              </div>
+              <input
+                v-model="form.totalCostLimitDelta"
+                class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-800 dark:text-gray-200"
+                placeholder="正数增加、负数扣减（例如 50 或 -20）"
+                step="0.01"
+                type="number"
+              />
+              <p class="text-sm text-gray-500 dark:text-gray-400">
+                在各后付费 Key 原总额度上相对增减；负向扣减受已用额度保护，预付费或无限制 Key
+                将记入失败列表而不影响其他 Key。
+              </p>
+            </div>
+          </div>
+
+          <!-- 批量延长有效期 -->
+          <div class="space-y-2">
+            <label class="block text-sm font-semibold text-gray-700 dark:text-gray-300">
+              批量延长有效期 (留空不修改)
+            </label>
+            <div class="flex flex-wrap gap-2">
+              <button
+                v-for="days in extendDayPresets"
+                :key="days"
+                class="rounded-lg bg-gray-100 px-3 py-1 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                type="button"
+                @click="applyExtendPreset(days)"
+              >
+                +{{ days }} 天
+              </button>
+              <button
+                class="rounded-lg bg-gray-100 px-3 py-1 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                type="button"
+                @click="form.extendAmount = ''"
+              >
+                清空
+              </button>
+            </div>
+            <div class="flex gap-2">
+              <input
+                v-model="form.extendAmount"
+                class="form-input flex-1 border-transparent dark:border-transparent dark:bg-gray-800 dark:text-gray-200"
+                min="0"
+                placeholder="留空表示不延长"
+                step="1"
+                type="number"
+              />
+              <div class="w-28">
+                <CustomDropdown
+                  v-model="form.extendUnit"
+                  accent="blue"
+                  :options="extendUnitOptions"
+                  placeholder="单位"
+                />
+              </div>
+            </div>
+            <p class="text-sm text-gray-500 dark:text-gray-400">
+              在各 Key 当前过期时间上顺延（已过期则从当前起算，不会自动解除手动禁用状态）。
+            </p>
+          </div>
+
+          <!-- 操作备注 -->
+          <div>
+            <label class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300">
+              操作备注 (可选)
+            </label>
             <input
-              v-model="form.totalCostLimit"
+              v-model="form.reason"
               class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-800 dark:text-gray-200"
-              min="0"
-              placeholder="不修改 (0 表示无限制)"
-              step="0.01"
-              type="number"
+              maxlength="200"
+              placeholder="可选，记录本次批量操作原因（最多 200 字，写入变更历史）"
+              type="text"
             />
           </div>
 
@@ -510,6 +614,21 @@ const localAccounts = ref({
 const newTag = ref('')
 const availableTags = ref([])
 const tagOperation = ref('none') // 'replace', 'add', 'remove', 'none'
+const totalCostMode = ref('none') // 'none', 'fixed', 'delta'
+
+const totalCostModeOptions = [
+  { value: 'none', label: '不修改', icon: 'i-lucide-minus' },
+  { value: 'fixed', label: '统一设为固定值', icon: 'i-lucide-equal' },
+  { value: 'delta', label: '相对增减 (+/-)', icon: 'i-lucide-diff' }
+]
+
+const costDeltaPresets = [10, 50, 100, -10, -50]
+const extendDayPresets = [7, 30, 90]
+const extendUnitOptions = [
+  { value: 'hours', label: '小时' },
+  { value: 'days', label: '天' },
+  { value: 'months', label: '月' }
+]
 
 const tagOperationOptions = [
   { value: 'replace', label: '替换标签', description: '用新标签覆盖原有标签', icon: 'i-lucide-refresh-cw' },
@@ -569,6 +688,10 @@ const form = reactive({
   concurrencyLimit: '',
   dailyCostLimit: '',
   totalCostLimit: '',
+  totalCostLimitDelta: '',
+  extendAmount: '',
+  extendUnit: 'days',
+  reason: '',
   weeklyOpusCostLimit: '', // 新增Claude周费用限制
   weeklyResetDay: '',
   weeklyResetHour: '',
@@ -634,6 +757,11 @@ const selectTag = (tag) => {
 
 const removeTag = (index) => {
   form.tags.splice(index, 1)
+}
+
+const applyExtendPreset = (days) => {
+  form.extendAmount = String(days)
+  form.extendUnit = 'days'
 }
 
 // 刷新账号列表
@@ -797,8 +925,33 @@ const batchUpdateApiKeys = async (closeAfter = false) => {
     if (form.dailyCostLimit !== '' && form.dailyCostLimit !== null) {
       updates.dailyCostLimit = parseFloat(form.dailyCostLimit)
     }
-    if (form.totalCostLimit !== '' && form.totalCostLimit !== null) {
+    if (totalCostMode.value === 'fixed' && form.totalCostLimit !== '' && form.totalCostLimit !== null) {
       updates.totalCostLimit = parseFloat(form.totalCostLimit)
+    } else if (
+      totalCostMode.value === 'delta' &&
+      form.totalCostLimitDelta !== '' &&
+      form.totalCostLimitDelta !== null
+    ) {
+      const delta = Number(form.totalCostLimitDelta)
+      if (!Number.isFinite(delta) || delta === 0) {
+        showToast('相对增减额度必须为非零数字', 'warning')
+        loading.value = false
+        return
+      }
+      updates.totalCostLimitDelta = delta
+    }
+    if (form.extendAmount !== '' && form.extendAmount !== null) {
+      const extendAmount = Number(form.extendAmount)
+      if (!Number.isFinite(extendAmount) || extendAmount <= 0) {
+        showToast('延长有效期数量必须为大于 0 的数字', 'warning')
+        loading.value = false
+        return
+      }
+      updates.extendAmount = extendAmount
+      updates.extendUnit = form.extendUnit || 'days'
+    }
+    if (form.reason && form.reason.trim()) {
+      updates.reason = form.reason.trim()
     }
     if (form.weeklyOpusCostLimit !== '' && form.weeklyOpusCostLimit !== null) {
       updates.weeklyOpusCostLimit = parseFloat(form.weeklyOpusCostLimit)
@@ -887,7 +1040,9 @@ const batchUpdateApiKeys = async (closeAfter = false) => {
         showToast(`成功批量编辑 ${successCount} 个 API Keys`, 'success')
 
         if (failedCount > 0) {
-          const errorMessages = errors.map((e) => `${e.keyId}: ${e.error}`).join('\n')
+          const errorMessages = (errors || [])
+            .map((e) => (typeof e === 'string' ? e : `${e.keyId}: ${e.error}`))
+            .join('\n')
           showToast(`${failedCount} 个编辑失败:\n${errorMessages}`, 'warning')
         }
       } else {

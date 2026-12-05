@@ -394,7 +394,7 @@ class WebhookService {
     return (
       `## ${title}\n\n` +
       `> **服务**: Claude Relay Service\n` +
-      `> **时间**: ${new Date().toLocaleString('zh-CN', { timeZone: this.timezone })}\n\n${details}`
+      `> **时间**: ${this.formatDisplayTimestamp(data?.timestamp)}\n\n${details}`
     )
   }
 
@@ -405,8 +405,7 @@ class WebhookService {
     const details = this.formatNotificationDetails(data)
 
     return (
-      `#### 服务: Claude Relay Service\n` +
-      `#### 时间: ${new Date().toLocaleString('zh-CN', { timeZone: this.timezone })}\n\n${details}`
+      `#### 服务: Claude Relay Service\n` + `#### 时间: ${this.formatDisplayTimestamp(data?.timestamp)}\n\n${details}`
     )
   }
 
@@ -414,7 +413,9 @@ class WebhookService {
    * 格式化飞书消息
    */
   formatMessageForFeishu(type, data) {
-    return this.formatNotificationDetails(data)
+    const details = this.formatNotificationDetails(data)
+    const timeText = `**时间**: ${this.formatDisplayTimestamp(data?.timestamp)}`
+    return details ? `${details}\n${timeText}` : timeText
   }
 
   /**
@@ -423,8 +424,9 @@ class WebhookService {
   formatMessageForSlack(type, data) {
     const title = this.getNotificationTitle(type)
     const details = this.formatNotificationDetails(data)
+    const timeText = `**时间**: ${this.formatDisplayTimestamp(data?.timestamp)}`
 
-    return `*${title}*\n${details}`
+    return details ? `*${title}*\n${details}\n${timeText}` : `*${title}*\n${timeText}`
   }
 
   /**
@@ -487,7 +489,7 @@ class WebhookService {
    */
   formatMessageForTelegram(type, data) {
     const title = this.getNotificationTitle(type)
-    const timestamp = new Date().toLocaleString('zh-CN', { timeZone: this.timezone })
+    const timestamp = this.formatDisplayTimestamp(data?.timestamp)
     const details = this.buildNotificationDetails(data)
 
     const lines = [`${title}`, '服务: Claude Relay Service']
@@ -572,79 +574,122 @@ class WebhookService {
   }
 
   /**
+   * 格式化展示时间（避免无效时间戳显示 Invalid Date）
+   */
+  formatDisplayTimestamp(timestamp) {
+    const parsed = timestamp ? new Date(timestamp) : new Date()
+    const target = Number.isNaN(parsed.getTime()) ? new Date() : parsed
+    return target.toLocaleString('zh-CN', { timeZone: this.timezone })
+  }
+
+  /**
+   * 转义邮件 HTML 特殊字符
+   */
+  escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+  }
+
+  /**
    * 格式化Bark消息
    */
   formatMessageForBark(type, data) {
-    const lines = []
-
-    if (data.accountName) {
-      lines.push(`账号: ${data.accountName}`)
-    }
-
-    if (data.platform) {
-      lines.push(`平台: ${data.platform}`)
-    }
-
-    if (data.status) {
-      lines.push(`状态: ${data.status}`)
-    }
-
-    if (data.errorCode) {
-      lines.push(`错误: ${data.errorCode}`)
-    }
-
-    if (data.reason) {
-      lines.push(`原因: ${data.reason}`)
-    }
-
-    if (data.message) {
-      lines.push(`消息: ${data.message}`)
-    }
-
-    if (data.quota) {
-      lines.push(`剩余配额: ${data.quota.remaining}/${data.quota.total}`)
-    }
-
-    if (data.usage) {
-      lines.push(`使用率: ${data.usage}%`)
-    }
+    const lines = this.buildNotificationDetails(data).map((detail) => `${detail.label}: ${detail.value}`)
 
     // 添加服务标识和时间戳
     lines.push(`\n服务: Claude Relay Service`)
-    lines.push(`时间: ${new Date().toLocaleString('zh-CN', { timeZone: this.timezone })}`)
+    lines.push(`时间: ${this.formatDisplayTimestamp(data?.timestamp)}`)
 
     return lines.join('\n')
   }
 
   /**
-   * 构建通知详情数据
+   * 构建通知详情数据（各平台共用单一字段口径，避免缺字段或显示 undefined）
    */
   buildNotificationDetails(data) {
+    if (!data || typeof data !== 'object') {
+      return []
+    }
+
     const details = []
 
+    if (data.title) {
+      details.push({ label: '事件', value: String(data.title), inline: false })
+    }
     if (data.accountName) {
-      details.push({ label: '账号', value: data.accountName })
+      details.push({ label: '账号', value: String(data.accountName), inline: true })
+    }
+    if (data.keyName) {
+      details.push({ label: 'API Key', value: String(data.keyName), inline: true })
+    }
+    if (data.component) {
+      details.push({ label: '组件', value: String(data.component), inline: true })
     }
     if (data.platform) {
-      details.push({ label: '平台', value: data.platform })
+      details.push({ label: '平台', value: String(data.platform), inline: true })
+    }
+    if (Array.isArray(data.platforms) && data.platforms.length > 0) {
+      details.push({ label: '涉及平台', value: data.platforms.join(', '), inline: false })
+    }
+    if (data.totalAccounts !== undefined && data.totalAccounts !== null) {
+      details.push({ label: '恢复账户数', value: String(data.totalAccounts), inline: true })
+    }
+    if (data.actor) {
+      details.push({ label: '操作人', value: String(data.actor), inline: true })
+    }
+    if (data.newUsername && data.newUsername !== data.actor) {
+      details.push({ label: '新用户名', value: String(data.newUsername), inline: true })
+    }
+    if (data.ip) {
+      details.push({ label: '来源 IP', value: String(data.ip), isCode: true, inline: true })
+    }
+    if (data.peer && data.peer !== data.ip) {
+      details.push({ label: '对端地址', value: String(data.peer), isCode: true, inline: true })
+    }
+    if (data.retryAfter !== undefined && data.retryAfter !== null) {
+      details.push({ label: '锁定冷却', value: `${data.retryAfter} 秒`, inline: true })
+    }
+    if (data.failCount !== undefined && data.failCount !== null) {
+      details.push({ label: '连续失败次数', value: String(data.failCount), inline: true })
     }
     if (data.status) {
-      details.push({ label: '状态', value: data.status, color: this.getStatusColor(data.status) })
+      details.push({
+        label: '状态',
+        value: String(data.status),
+        color: this.getStatusColor(data.status),
+        inline: true,
+      })
     }
     if (data.errorCode) {
-      details.push({ label: '错误代码', value: data.errorCode, isCode: true })
+      details.push({ label: '错误代码', value: String(data.errorCode), isCode: true, inline: false })
+    }
+    if (data.errorMessage) {
+      details.push({ label: '错误信息', value: String(data.errorMessage), isCode: true, inline: false })
     }
     if (data.reason) {
-      details.push({ label: '原因', value: data.reason })
+      details.push({ label: '原因', value: String(data.reason), inline: false })
+    }
+    if (data.usageText) {
+      details.push({ label: '用量', value: String(data.usageText), inline: true })
+    }
+    if (data.remainingText) {
+      details.push({ label: '剩余', value: String(data.remainingText), inline: true })
+    }
+    if (data.expiresAt) {
+      details.push({ label: '到期时间', value: String(data.expiresAt), inline: true })
     }
     if (data.message) {
-      details.push({ label: '消息', value: data.message })
+      details.push({ label: '消息', value: String(data.message), inline: false })
     }
-    if (data.quota) {
-      details.push({ label: '配额', value: `${data.quota.remaining}/${data.quota.total}` })
+    if (data.quota && data.quota.remaining !== undefined && data.quota.total !== undefined) {
+      details.push({ label: '配额', value: `${data.quota.remaining}/${data.quota.total}`, inline: true })
     }
-    if (data.usage) {
-      details.push({ label: '使用率', value: `${data.usage}%` })
+    if (data.usage !== undefined && data.usage !== null && !data.usageText) {
+      details.push({ label: '使用率', value: `${data.usage}%`, inline: true })
     }
 
     return details
@@ -655,13 +700,13 @@ class WebhookService {
    */
   formatMessageForEmail(type, data) {
     const title = this.getNotificationTitle(type)
-    const timestamp = new Date().toLocaleString('zh-CN', { timeZone: this.timezone })
+    const timestamp = this.formatDisplayTimestamp(data?.timestamp)
     const details = this.buildNotificationDetails(data)
 
     let content = `
       <div style="max-width: 600px; margin: 0 auto; font-family: Arial, sans-serif;">
         <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; border-radius: 8px 8px 0 0;">
-          <h1 style="margin: 0; font-size: 24px;">${title}</h1>
+          <h1 style="margin: 0; font-size: 24px;">${this.escapeHtml(title)}</h1>
           <p style="margin: 10px 0 0 0; opacity: 0.9;">Claude Relay Service</p>
         </div>
         <div style="background: #f8f9fa; padding: 20px; border: 1px solid #e9ecef; border-top: none; border-radius: 0 0 8px 8px;">
@@ -670,12 +715,14 @@ class WebhookService {
 
     // 使用统一的详情数据渲染
     details.forEach((detail) => {
+      const safeLabel = this.escapeHtml(detail.label)
+      const safeValue = this.escapeHtml(detail.value)
       if (detail.isCode) {
-        content += `<p><strong>${detail.label}:</strong> <code style="background: #f1f3f4; padding: 2px 6px; border-radius: 4px;">${detail.value}</code></p>`
+        content += `<p><strong>${safeLabel}:</strong> <code style="background: #f1f3f4; padding: 2px 6px; border-radius: 4px;">${safeValue}</code></p>`
       } else if (detail.color) {
-        content += `<p><strong>${detail.label}:</strong> <span style="color: ${detail.color};">${detail.value}</span></p>`
+        content += `<p><strong>${safeLabel}:</strong> <span style="color: ${detail.color};">${safeValue}</span></p>`
       } else {
-        content += `<p><strong>${detail.label}:</strong> ${detail.value}</p>`
+        content += `<p><strong>${safeLabel}:</strong> ${safeValue}</p>`
       }
     })
 
@@ -697,7 +744,7 @@ class WebhookService {
    */
   formatMessageForEmailText(type, data) {
     const title = this.getNotificationTitle(type)
-    const timestamp = new Date().toLocaleString('zh-CN', { timeZone: this.timezone })
+    const timestamp = this.formatDisplayTimestamp(data?.timestamp)
     const details = this.buildNotificationDetails(data)
 
     let content = `${title}\n`
@@ -735,82 +782,20 @@ class WebhookService {
    * 格式化通知详情
    */
   formatNotificationDetails(data) {
-    const lines = []
-
-    if (data.accountName) {
-      lines.push(`**账号**: ${data.accountName}`)
-    }
-
-    if (data.platform) {
-      lines.push(`**平台**: ${data.platform}`)
-    }
-
-    if (data.platforms) {
-      lines.push(`**涉及平台**: ${data.platforms.join(', ')}`)
-    }
-
-    if (data.totalAccounts) {
-      lines.push(`**恢复账户数**: ${data.totalAccounts}`)
-    }
-
-    if (data.status) {
-      lines.push(`**状态**: ${data.status}`)
-    }
-
-    if (data.errorCode) {
-      lines.push(`**错误代码**: ${data.errorCode}`)
-    }
-
-    if (data.reason) {
-      lines.push(`**原因**: ${data.reason}`)
-    }
-
-    if (data.message) {
-      lines.push(`**消息**: ${data.message}`)
-    }
-
-    if (data.quota) {
-      lines.push(`**剩余配额**: ${data.quota.remaining}/${data.quota.total}`)
-    }
-
-    if (data.usage) {
-      lines.push(`**使用率**: ${data.usage}%`)
-    }
-
-    return lines.join('\n')
+    return this.buildNotificationDetails(data)
+      .map((detail) => `**${detail.label}**: ${detail.value}`)
+      .join('\n')
   }
 
   /**
    * 格式化Discord字段
    */
   formatNotificationFields(data) {
-    const fields = []
-
-    if (data.accountName) {
-      fields.push({ name: '账号', value: data.accountName, inline: true })
-    }
-
-    if (data.platform) {
-      fields.push({ name: '平台', value: data.platform, inline: true })
-    }
-
-    if (data.status) {
-      fields.push({ name: '状态', value: data.status, inline: true })
-    }
-
-    if (data.errorCode) {
-      fields.push({ name: '错误代码', value: data.errorCode, inline: false })
-    }
-
-    if (data.reason) {
-      fields.push({ name: '原因', value: data.reason, inline: false })
-    }
-
-    if (data.message) {
-      fields.push({ name: '消息', value: data.message, inline: false })
-    }
-
-    return fields
+    return this.buildNotificationDetails(data).map((detail) => ({
+      name: detail.label,
+      value: detail.value.length > 1000 ? `${detail.value.slice(0, 997)}...` : detail.value,
+      inline: Boolean(detail.inline),
+    }))
   }
 
   /**

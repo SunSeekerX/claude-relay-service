@@ -262,29 +262,88 @@
 
     <!-- ④ 订单 -->
     <div v-show="activeTab === 'orders'" class="space-y-3">
+      <!-- 筛选结果统计摘要条 -->
+      <div
+        class="rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 shadow-sm dark:border-gray-700 dark:bg-gray-900"
+      >
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 text-sm text-gray-600 dark:text-gray-300"
+        >
+          <div class="flex flex-wrap items-center gap-x-5 gap-y-1">
+            <span class="inline-flex items-center gap-1 whitespace-nowrap">
+              <span>匹配笔数：</span>
+              <strong class="font-semibold tabular-nums text-gray-900 dark:text-gray-100">
+                {{ orderSummary.totalCount }} 笔
+              </strong>
+            </span>
+            <span class="inline-flex items-center gap-1 whitespace-nowrap">
+              <span>{{ orderSummary.paidScopePartial ? '本页净实付：' : '净实付：' }}</span>
+              <strong class="font-semibold tabular-nums text-blue-600 dark:text-blue-400">
+                ¥{{ formatMoney(orderNetPayAmount) }}
+              </strong>
+              <span
+                v-if="
+                  orderSummary.totalRefundedAmount > 0 ||
+                  orderSummary.totalPayAmount > orderSummary.totalPaidAmount
+                "
+                class="text-gray-500 dark:text-gray-400"
+              >
+                （已付 ¥{{ formatMoney(orderSummary.totalPaidAmount)
+                }}<template v-if="orderSummary.totalRefundedAmount > 0"
+                  >，已退 ¥{{ formatMoney(orderSummary.totalRefundedAmount) }}</template
+                ><template v-if="orderSummary.totalPayAmount > orderSummary.totalPaidAmount"
+                  >，总应付 ¥{{ formatMoney(orderSummary.totalPayAmount) }}</template
+                >）
+              </span>
+            </span>
+            <span class="inline-flex items-center gap-1 whitespace-nowrap">
+              <span>总额度：</span>
+              <strong class="font-semibold tabular-nums text-green-600 dark:text-green-400">
+                ${{ formatMoney(orderSummary.totalQuotaAmount) }}
+              </strong>
+            </span>
+          </div>
+          <span class="text-gray-500 dark:text-gray-400">
+            支持服务端全量检索与对账导出（单次最多 5000 条）
+          </span>
+        </div>
+      </div>
+
       <div class="admin-toolbar">
         <div class="admin-filter-group">
-          <div class="toolbar-search-wrap">
+          <div class="toolbar-search-wrap min-w-[260px]">
             <i class="input-affix-icon input-affix-icon--left i-lucide-search" />
             <input
               v-model.trim="orderSearch"
-              aria-label="筛选订单号或 Key"
+              aria-label="全量搜索订单号、商户单号、渠道单号或 Key"
               class="toolbar-search-input pr-8"
-              placeholder="当前页筛选订单号 / Key"
+              placeholder="全量搜索订单号 / 商户单号 / 渠道单号 / Key"
               type="text"
+              @keyup.enter="reloadOrders"
             />
             <button
               v-if="orderSearch"
-              aria-label="清空订单筛选"
+              aria-label="清空订单搜索"
               class="input-affix-icon input-affix-icon--right cursor-pointer text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
               title="清空"
               type="button"
-              @click="orderSearch = ''"
+              @click="clearOrderSearch"
             >
               <i class="i-lucide-x text-sm" />
             </button>
           </div>
-          <div class="w-40">
+          <div class="w-40 shrink-0">
+            <CustomDropdown
+              v-model="orderPaymentType"
+              accent="blue"
+              icon="i-lucide-credit-card"
+              :options="orderPaymentTypeOptions"
+              placeholder="全部方式"
+              size="sm"
+              @change="reloadOrders"
+            />
+          </div>
+          <div class="w-40 shrink-0">
             <CustomDropdown
               v-model="orderStatus"
               accent="blue"
@@ -295,9 +354,49 @@
               @change="reloadOrders"
             />
           </div>
+          <div class="w-[300px] max-w-full shrink-0">
+            <AppDateRangePicker
+              v-model="orderDateRange"
+              class="w-full"
+              clearable
+              presets="filter"
+              size="sm"
+              @update:model-value="reloadOrders"
+            />
+          </div>
+          <button
+            :class="BTN_SECONDARY"
+            :disabled="ordersLoading"
+            type="button"
+            @click="reloadOrders"
+          >
+            <i class="i-lucide-search mr-1" />查询
+          </button>
+          <button
+            :class="BTN_SECONDARY"
+            :disabled="ordersLoading || !hasOrderFilters"
+            type="button"
+            @click="resetOrderFilters"
+          >
+            重置
+          </button>
         </div>
         <div class="admin-actions">
-          <button :class="BTN_SECONDARY" :disabled="ordersLoading" type="button" @click="reloadOrders">
+          <button
+            :class="BTN_SECONDARY"
+            :disabled="ordersExporting"
+            type="button"
+            @click="exportOrdersCsv"
+          >
+            <i
+              :class="[
+                'mr-1',
+                ordersExporting ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-download'
+              ]"
+            />
+            {{ ordersExporting ? '导出中...' : '导出 CSV' }}
+          </button>
+          <button :class="BTN_SECONDARY" :disabled="ordersLoading" type="button" @click="loadOrders">
             <i :class="['mr-1', ordersLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw']" />刷新
           </button>
         </div>
@@ -310,7 +409,7 @@
         @current-change="handleOrderPageChange"
         @size-change="handleOrderSizeChange"
       />
-<VirtualTable class="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700" fill-height mobile-fill :row-key="o => o.id" :rows="displayedOrders">
+<VirtualTable class="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700" fill-height mobile-fill :row-key="o => o.id" :rows="orders">
 <table class="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
           <thead class="bg-gray-100 dark:bg-gray-700">
             <tr>
@@ -324,14 +423,14 @@
               <th :class="[TH, 'text-right']">操作</th>
             </tr>
           </thead>
-          <tbody v-if="ordersLoading && !displayedOrders.length" class="divide-y divide-gray-200 bg-white dark:divide-gray-700 dark:bg-gray-800"><tr>
+          <tbody v-if="ordersLoading && !orders.length" class="divide-y divide-gray-200 bg-white dark:divide-gray-700 dark:bg-gray-800"><tr>
               <td :class="TD_EMPTY" colspan="8">
                 <i class="i-lucide-loader-circle mr-1.5 inline-block animate-spin" />正在加载订单...
               </td>
             </tr></tbody>
-          <tbody v-else-if="!displayedOrders.length" class="divide-y divide-gray-200 bg-white dark:divide-gray-700 dark:bg-gray-800"><tr >
+          <tbody v-else-if="!orders.length" class="divide-y divide-gray-200 bg-white dark:divide-gray-700 dark:bg-gray-800"><tr >
               <td :class="TD_EMPTY" colspan="8">
-                {{ orderSearch ? '当前页没有匹配的订单' : '暂无订单' }}
+                {{ hasOrderFilters ? '没有符合筛选条件的订单' : '暂无订单' }}
               </td>
             </tr></tbody><VirtualTableRows v-else class="divide-y divide-gray-200 bg-white dark:divide-gray-700 dark:bg-gray-800" v-slot="{ row: o }"><tr  :key="o.id" class="hover:bg-gray-50 dark:hover:bg-gray-700/50">
               <td :class="[TD, 'font-mono']">
@@ -356,8 +455,8 @@
                   <i class="i-lucide-copy shrink-0 text-sm opacity-60" />
                 </button>
               </td>
-              <td :class="[TD, 'text-right']">{{ o.payAmount }} {{ o.currency }}</td>
-              <td :class="[TD, 'text-right text-green-600 dark:text-green-400']">
+              <td :class="[TD, 'text-right tabular-nums']">{{ o.payAmount }} {{ o.currency }}</td>
+              <td :class="[TD, 'text-right tabular-nums text-green-600 dark:text-green-400']">
                 ${{ o.quotaAmount }}
               </td>
               <td :class="TD">{{ paymentTypeLabel(o.paymentType) }}</td>
@@ -371,7 +470,17 @@
                   {{ orderStatusLabel(o.status) }}
                 </span>
               </td>
-              <td :class="[TD, 'text-gray-400']">{{ formatDateTime(o.createdAt) }}</td>
+              <td :class="[TD, 'tabular-nums text-gray-500 dark:text-gray-400']">
+                <button
+                  class="inline-flex items-center gap-1 hover:text-blue-600 dark:hover:text-blue-400"
+                  title="点击复制创建时间"
+                  type="button"
+                  @click="copyText(formatDateTime(o.createdAt), '已复制时间')"
+                >
+                  <span>{{ formatDateTime(o.createdAt) || '-' }}</span>
+                  <i class="i-lucide-copy shrink-0 text-sm opacity-50" />
+                </button>
+              </td>
               <td :class="[TD, 'text-right']">
                 <button :class="LINK" type="button" @click="openAudit(o)">审计</button>
                 <button
@@ -832,10 +941,12 @@ import { ref, reactive, computed, onMounted, watch } from 'vue'
 
 import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
+import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 import AppDialog from '@/components/common/app_dialog.vue'
 import AppPagination from '@/components/common/app_pagination.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import { isOk, msgOf } from '@/libs/http_envelope'
+import { localDateTimeInputToISOString } from '@/libs/time'
 import { copyText, showToast, formatDateTime } from '@/libs/tools'
 import {
   getPaymentConfigApi,
@@ -850,6 +961,7 @@ import {
   updatePaymentProviderApi,
   deletePaymentProviderApi,
   getPaymentOrdersAdminApi,
+  exportPaymentOrdersAdminApi,
   verifyPaymentOrderAdminApi,
   manualCompletePaymentOrderApi,
   refundPaymentOrderApi,
@@ -910,6 +1022,14 @@ const orderStatusOptions = [
   { value: 'expired', label: '已过期' },
   { value: 'cancelled', label: '已取消' },
   { value: 'failed', label: '失败' }
+]
+const orderPaymentTypeOptions = [
+  { value: '', label: '全部方式' },
+  { value: 'alipay', label: '支付宝' },
+  { value: 'wxpay', label: '微信支付' },
+  { value: 'stripe', label: 'Stripe/卡' },
+  { value: 'card', label: '银行卡' },
+  { value: 'mock', label: '测试通道' }
 ]
 // 各渠道配置字段表（字段模式按此渲染表单；JSON 模式占位提示也由它派生，单一事实源）
 // type 省略=普通文本，'password'=密钥框，'textarea'=多行（私钥/公钥）
@@ -1197,23 +1317,48 @@ const saveProvider = async (closeAfter = false) => {
 // ========== 订单 ==========
 const orders = ref([])
 const ordersLoading = ref(false)
+const ordersExporting = ref(false)
 const orderStatus = ref('')
+const orderPaymentType = ref('')
 const orderSearch = ref('')
+const orderDateRange = ref(null)
 const orderPage = ref(1)
 const orderPageSize = ref(20)
 const orderTotal = ref(0)
+// 已付款订单状态（排除 pending / expired / cancelled / failed 未支付订单）
+const PAID_ORDER_STATUSES = new Set(['paid', 'completed', 'refunding', 'refunded'])
+const isPaidOrder = (order) => PAID_ORDER_STATUSES.has(order?.status)
+const getOrderPaidAmount = (order) => {
+  if (!isPaidOrder(order)) return 0
+  const paid = Number(order?.paidAmount)
+  if (Number.isFinite(paid) && paid > 0) return paid
+  const pay = Number(order?.payAmount)
+  return Number.isFinite(pay) && pay > 0 ? pay : 0
+}
+
+const orderSummary = reactive({
+  totalCount: 0,
+  totalPayAmount: 0,
+  totalPaidAmount: 0,
+  totalRefundedAmount: 0,
+  netPayAmount: 0,
+  totalQuotaAmount: 0,
+  paidScopePartial: false
+})
 let orderReqSeq = 0
 
-const displayedOrders = computed(() => {
-  const keyword = orderSearch.value.trim().toLowerCase()
-  if (!keyword) return orders.value
-  return orders.value.filter((o) =>
-    [o.outTradeNo, o.apiKeyName, o.apiKeyId, o.tradeNo].some((v) =>
-      String(v ?? '')
-        .toLowerCase()
-        .includes(keyword)
-    )
+const hasOrderFilters = computed(() =>
+  Boolean(
+    orderSearch.value.trim() ||
+      orderStatus.value ||
+      orderPaymentType.value ||
+      (Array.isArray(orderDateRange.value) && orderDateRange.value.length === 2)
   )
+)
+
+const orderNetPayAmount = computed(() => {
+  const net = Number(orderSummary.netPayAmount) || 0
+  return Math.max(0, net)
 })
 
 const formatMoney = (value) => {
@@ -1221,19 +1366,100 @@ const formatMoney = (value) => {
   return Number.isFinite(num) ? num.toFixed(2) : '0.00'
 }
 
+const buildOrderQueryParams = (extra = {}) => {
+  const params = { ...extra }
+  if (orderStatus.value) params.status = orderStatus.value
+  if (orderPaymentType.value) params.paymentType = orderPaymentType.value
+  const keyword = orderSearch.value.trim()
+  if (keyword) params.search = keyword
+  if (Array.isArray(orderDateRange.value) && orderDateRange.value.length === 2) {
+    const startIso = localDateTimeInputToISOString(orderDateRange.value[0])
+    const endIso = localDateTimeInputToISOString(orderDateRange.value[1])
+    if (startIso) params.startTime = startIso
+    if (endIso) params.endTime = endIso
+  }
+  return params
+}
+
 const loadOrders = async () => {
   const seq = ++orderReqSeq
   ordersLoading.value = true
   try {
-    const res = await getPaymentOrdersAdminApi({
-      offset: (orderPage.value - 1) * orderPageSize.value,
-      limit: orderPageSize.value,
-      status: orderStatus.value
-    })
+    const res = await getPaymentOrdersAdminApi(
+      buildOrderQueryParams({
+        offset: (orderPage.value - 1) * orderPageSize.value,
+        limit: orderPageSize.value
+      })
+    )
     if (seq !== orderReqSeq) return
     if (isOk(res)) {
       orders.value = res.data?.orders || res.data || []
       orderTotal.value = res.data?.total ?? orders.value.length
+      const sum = res.data?.summary
+      const paidOrders = orders.value.filter(isPaidOrder)
+      const pagePaidAmount = paidOrders.reduce((acc, o) => acc + getOrderPaidAmount(o), 0)
+      const pageRefundedAmount = paidOrders.reduce(
+        (acc, o) => acc + (Number(o.refundedAmount) || 0),
+        0
+      )
+      if (sum && typeof sum === 'object') {
+        orderSummary.totalCount = Number(sum.totalCount) || 0
+        orderSummary.totalPayAmount = Number(sum.totalPayAmount) || 0
+        orderSummary.totalRefundedAmount = Number(sum.totalRefundedAmount) || 0
+        orderSummary.totalQuotaAmount = Number(sum.totalQuotaAmount) || 0
+        const hasServerPaidAmount =
+          sum.totalPaidAmount !== undefined &&
+          sum.totalPaidAmount !== null &&
+          Number.isFinite(Number(sum.totalPaidAmount))
+        const hasServerNetPayAmount =
+          sum.netPayAmount !== undefined &&
+          sum.netPayAmount !== null &&
+          Number.isFinite(Number(sum.netPayAmount))
+
+        if (hasServerPaidAmount) {
+          orderSummary.totalPaidAmount = Number(sum.totalPaidAmount)
+          orderSummary.netPayAmount = hasServerNetPayAmount
+            ? Math.max(0, Number(sum.netPayAmount))
+            : Math.max(0, orderSummary.totalPaidAmount - orderSummary.totalRefundedAmount)
+          orderSummary.paidScopePartial = false
+        } else if (orderStatus.value && !PAID_ORDER_STATUSES.has(orderStatus.value)) {
+          // 明确筛选未支付状态（pending / expired / cancelled / failed）时，实付与净实付恒为 0
+          orderSummary.totalPaidAmount = 0
+          orderSummary.netPayAmount = 0
+          orderSummary.paidScopePartial = false
+        } else if (orderStatus.value && PAID_ORDER_STATUSES.has(orderStatus.value)) {
+          // 明确筛选已付款状态时，后端汇总均为已付订单
+          orderSummary.totalPaidAmount = orderSummary.totalPayAmount
+          orderSummary.netPayAmount = Math.max(
+            0,
+            orderSummary.totalPaidAmount - orderSummary.totalRefundedAmount
+          )
+          orderSummary.paidScopePartial = false
+        } else if (orderTotal.value <= orders.value.length) {
+          // 未分页（全量已在当前响应中）：直接仅汇总已付款订单，排除未支付订单
+          orderSummary.totalPaidAmount = pagePaidAmount
+          orderSummary.netPayAmount = Math.max(0, pagePaidAmount - pageRefundedAmount)
+          orderSummary.paidScopePartial = false
+        } else {
+          // 多页混合状态且后端未单独返回已付总额时，仅汇总本页已付款订单，不将未支付订单计入净实付
+          orderSummary.totalPaidAmount = pagePaidAmount
+          orderSummary.netPayAmount = Math.max(0, pagePaidAmount - pageRefundedAmount)
+          orderSummary.paidScopePartial = true
+        }
+      } else {
+        orderSummary.totalCount = orderTotal.value
+        orderSummary.totalPayAmount = orders.value.reduce((acc, o) => acc + (Number(o.payAmount) || 0), 0)
+        orderSummary.totalPaidAmount = pagePaidAmount
+        orderSummary.totalRefundedAmount = pageRefundedAmount
+        orderSummary.netPayAmount = Math.max(0, pagePaidAmount - pageRefundedAmount)
+        orderSummary.totalQuotaAmount = orders.value.reduce(
+          (acc, o) => acc + (Number(o.quotaAmount) || 0),
+          0
+        )
+        orderSummary.paidScopePartial = orderTotal.value > orders.value.length
+      }
+    } else {
+      showToast(msgOf(res, '加载订单失败'), 'error')
     }
   } finally {
     if (seq === orderReqSeq) ordersLoading.value = false
@@ -1242,6 +1468,63 @@ const loadOrders = async () => {
 const reloadOrders = () => {
   orderPage.value = 1
   loadOrders()
+}
+const clearOrderSearch = () => {
+  orderSearch.value = ''
+  reloadOrders()
+}
+const resetOrderFilters = () => {
+  orderSearch.value = ''
+  orderStatus.value = ''
+  orderPaymentType.value = ''
+  orderDateRange.value = null
+  reloadOrders()
+}
+const filenameFromDisposition = (response, fallback) => {
+  const disposition = response.headers.get('content-disposition') || ''
+  const match = disposition.match(/filename="?([^"]+)"?/i)
+  return match ? decodeURIComponent(match[1]) : fallback
+}
+const exportOrdersCsv = async () => {
+  if (ordersExporting.value) return
+  ordersExporting.value = true
+  try {
+    const response = await exportPaymentOrdersAdminApi(buildOrderQueryParams({ format: 'csv' }))
+    if (!response || !response.ok) {
+      const text = response ? await response.text().catch(() => '') : ''
+      let message = text
+      try {
+        const parsed = JSON.parse(text)
+        message = parsed.msg || parsed.message || parsed.error || text
+      } catch {
+        // 非 JSON 响应，原样提示
+      }
+      showToast(message || '导出订单失败', 'error')
+      return
+    }
+    const blob = await response.blob()
+    const filename = filenameFromDisposition(response, 'payment-orders.csv')
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    const count = parseInt(response.headers.get('x-export-count') || '0', 10) || 0
+    const truncated = response.headers.get('x-export-truncated') === 'true'
+    showToast(
+      truncated
+        ? `已导出 ${count} 条订单（已达单次导出上限 5000 条，请缩小时间范围分批导出）`
+        : `已导出 ${count} 条订单`,
+      truncated ? 'warning' : 'success'
+    )
+  } catch (error) {
+    showToast(error?.message || '导出订单失败', 'error')
+  } finally {
+    ordersExporting.value = false
+  }
 }
 const handleOrderPageChange = (page) => {
   orderPage.value = page

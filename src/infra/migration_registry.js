@@ -14,4 +14,12 @@
 // legacyMarkerKey  存量旧 marker key(首次启动据此接管,避免现网重跑);无存量则省略
 // up            (redis) => Promise,迁移动作本体;必须幂等可重入,失败必须抛错
 
-export const registry = []
+export const registry = [
+  {
+    id: 'apikey_change_history_global_v1',
+    up: async (redis) => {
+      const { backfillGlobalChangeHistory } = await import('../modules/apikey/apikey_change_history_service.js')
+      await backfillGlobalChangeHistory(redis)
+    },
+  },
+]

@@ -7,7 +7,141 @@
 // - 改脚本只动此处;改 KEYS/ARGV 顺序必须同步改所有 eval 调用点
 // ===
 
+const changeHistoryLua = `
+local function assertType(key, expected)
+  local actual = redis.call('TYPE', key).ok
+  if actual ~= 'none' and actual ~= expected then
+    error('Unexpected Redis type for ' .. key .. ': ' .. actual)
+  end
+end
+local function assertHistoryTypes(listKey, indexKey, itemsKey)
+  assertType(listKey, 'list')
+  assertType(indexKey, 'zset')
+  assertType(itemsKey, 'hash')
+end
+local function fillKeySnapshot(record, key)
+  record.keyName = redis.call('HGET', key, 'name') or record.keyName or ''
+  record.ownerId = redis.call('HGET', key, 'userId') or record.ownerId or ''
+  record.ownerName = redis.call('HGET', key, 'userUsername') or redis.call('HGET', key, 'createdBy') or record.ownerName or ''
+end
+local function appendHistory(record, listKey, indexKey, itemsKey, nowMs, ttl, perLimit, allLimit, minTime, replacedId)
+  if record.time < minTime then return end
+  local payload = cjson.encode(record)
+  local kept = {payload}
+  for _, raw in ipairs(redis.call('LRANGE', listKey, 0, perLimit - 1)) do
+    local valid, old = pcall(cjson.decode, raw)
+    if valid and type(old) == 'table' and type(old.time) == 'string' and old.time >= minTime and old.id ~= record.id and old.id ~= replacedId and #kept < perLimit then
+      table.insert(kept, raw)
+    end
+  end
+  redis.call('DEL', listKey)
+  redis.call('RPUSH', listKey, unpack(kept))
+  redis.call('EXPIRE', listKey, ttl)
+  redis.call('ZADD', indexKey, record.timeMs or nowMs, record.id)
+  redis.call('HSET', itemsKey, record.id, payload)
+  while true do
+    local oldIds = redis.call('ZRANGEBYSCORE', indexKey, '-inf', '(' .. tostring(nowMs - ttl * 1000), 'LIMIT', 0, 100)
+    if #oldIds == 0 then break end
+    redis.call('ZREM', indexKey, unpack(oldIds))
+    redis.call('HDEL', itemsKey, unpack(oldIds))
+  end
+  local excess = redis.call('ZCARD', indexKey) - allLimit
+  while excess > 0 do
+    local oldIds = redis.call('ZRANGE', indexKey, 0, math.min(100, excess) - 1)
+    redis.call('ZREM', indexKey, unpack(oldIds))
+    redis.call('HDEL', itemsKey, unpack(oldIds))
+    excess = excess - #oldIds
+  end
+  redis.call('EXPIRE', indexKey, ttl)
+  redis.call('EXPIRE', itemsKey, ttl)
+end
+local function round6(value)
+  return math.floor(value * 1e6 + 0.5) / 1e6
+end
+`
+
+const costLimitChangeLua = (deduct) => `${changeHistoryLua}
+-- KEYS: key hash, consumed, revoke result, revoked hash, per-key history, history index, history items
+-- ARGV: amount, rejectDeleted, rejectUnlimited, record JSON or '', nowMs, ttl, perLimit, allLimit, minTime, revokedEntryId
+assertType(KEYS[1], 'hash')
+assertType(KEYS[2], 'string')
+local revokeId = ARGV[10]
+if revokeId ~= '' then
+  assertType(KEYS[3], 'string')
+  assertType(KEYS[4], 'hash')
+  local saved = redis.call('GET', KEYS[3])
+  if saved then
+    local valid, result = pcall(cjson.decode, saved)
+    if not valid or type(result) ~= 'table' then return cjson.encode({status='LEGACY_REVOKED'}) end
+    result.alreadyApplied = true
+    return cjson.encode(result)
+  end
+  if redis.call('HEXISTS', KEYS[4], revokeId) == 1 then return cjson.encode({status='LEGACY_REVOKED'}) end
+end
+if redis.call('EXISTS', KEYS[1]) == 0 then return cjson.encode({status='NOT_FOUND'}) end
+if ARGV[2] == '1' and redis.call('HGET', KEYS[1], 'isDeleted') == 'true' then return cjson.encode({status='DELETED'}) end
+if revokeId ~= '' and redis.call('HGET', KEYS[1], 'billingMode') == 'prepaid' then return cjson.encode({status='NOT_POSTPAID'}) end
+local amount = tonumber(ARGV[1])
+if not amount or amount <= 0 or amount ~= amount or amount * 1e6 >= 9007199254740991 then return cjson.encode({status='INVALID_AMOUNT'}) end
+amount = round6(amount)
+if amount <= 0 then return cjson.encode({status='INVALID_AMOUNT'}) end
+local current = tonumber(redis.call('HGET', KEYS[1], 'totalCostLimit') or '0')
+local used = tonumber(redis.call('GET', KEYS[2]) or '0')
+if not current or not used then return cjson.encode({status='INVALID_STORED_AMOUNT'}) end
+if current <= 0 and (${deduct ? 'true' : 'false'} or ARGV[3] == '1') then return cjson.encode({status='UNLIMITED', previousLimit=current}) end
+local actual = amount
+local nextLimit
+if ${deduct ? 'true' : 'false'} then
+  actual = round6(math.min(amount, math.max(0, current - used)))
+  if actual <= 0 then return cjson.encode({status='EXHAUSTED', previousLimit=current}) end
+  nextLimit = round6(current - actual)
+  if nextLimit <= 0 then return cjson.encode({status='WOULD_BECOME_UNLIMITED'}) end
+else
+  nextLimit = round6(current + amount)
+  if nextLimit * 1e6 >= 9007199254740991 then return cjson.encode({status='INVALID_AMOUNT'}) end
+end
+local record = nil
+if ARGV[4] ~= '' then
+  assertHistoryTypes(KEYS[5], KEYS[6], KEYS[7])
+  record = cjson.decode(ARGV[4])
+  fillKeySnapshot(record, KEYS[1])
+  record.before = {totalCostLimit=current}
+  record.after = {totalCostLimit=nextLimit}
+  record.delta = {amount=${deduct ? '-actual' : 'actual'}}
+end
+local result = {status='OK', previousLimit=current, newTotalCostLimit=nextLimit, actualDeducted=${deduct ? 'actual' : '0'}, alreadyApplied=false}
+if revokeId ~= '' then
+  result.revokeEntryId = record.id
+  result.entryId = revokeId
+  result.keyId = record.keyId
+  result.requestedAmount = amount
+end
+local encoded = cjson.encode(result)
+redis.call('HSET', KEYS[1], 'totalCostLimit', tostring(nextLimit))
+if record then appendHistory(record, KEYS[5], KEYS[6], KEYS[7], tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7]), tonumber(ARGV[8]), ARGV[9]) end
+if revokeId ~= '' then
+  redis.call('SET', KEYS[3], encoded, 'EX', ARGV[6])
+  redis.call('HSET', KEYS[4], revokeId, record.id)
+  redis.call('EXPIRE', KEYS[4], ARGV[6])
+end
+return encoded
+`
+
 export const RedisLua = {
+  index: {
+    // KEYS[1]=正式索引, KEYS[2]=临时集合; ARGV[1]=完整成员数, ARGV[2]=正式索引 TTL(空字符串表示永久)
+    publishRebuild: `
+if redis.call('SCARD', KEYS[2]) ~= tonumber(ARGV[1]) then
+  return redis.error_reply('Index rebuild expired or incomplete')
+end
+local count = redis.call('SUNIONSTORE', KEYS[1], KEYS[1], KEYS[2])
+if ARGV[2] ~= '' then
+  redis.call('EXPIRE', KEYS[1], ARGV[2])
+end
+redis.call('DEL', KEYS[2])
+return count
+`,
+  },
   systemUpdate: {
     compareTaskAndSet: `
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -113,6 +247,145 @@ if indexType ~= 'none' and indexType ~= 'zset' then return redis.error_reply('In
 redis.call('HSET', KEYS[1], 'lastUsedAt', ARGV[1])
 redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
 redis.call('EXPIRE', KEYS[1], ARGV[4])
+return 1
+`,
+    addTotalCostLimit: costLimitChangeLua(false),
+    deductTotalCostLimit: costLimitChangeLua(true),
+    appendChangeHistory: `${changeHistoryLua}
+assertHistoryTypes(KEYS[1], KEYS[2], KEYS[3])
+local record = cjson.decode(ARGV[1])
+appendHistory(record, KEYS[1], KEYS[2], KEYS[3], tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5]), ARGV[6])
+return 1
+`,
+    // 全局 API Key 变更流水原子写入 + 按年龄/容量分批有界裁剪 + TTL 续期
+    // KEYS[1]=index(ZSet), KEYS[2]=items(Hash)
+    // ARGV[1]=id, ARGV[2]=scoreMs, ARGV[3]=payload, ARGV[4]=maxEntries, ARGV[5]=ttlSeconds, ARGV[6]=onlyIfAbsent('1'|'0'), ARGV[7]=minScoreMs(可选)
+    appendChangeHistoryGlobal: `
+local id = ARGV[1]
+local score = tonumber(ARGV[2])
+local payload = ARGV[3]
+local maxEntries = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+local onlyIfAbsent = ARGV[6] == '1'
+local minScoreMs = tonumber(ARGV[7])
+if minScoreMs and minScoreMs > 0 then
+  local maxExpired = '(' .. ARGV[7]
+  while true do
+    local expiredIds = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', maxExpired, 'LIMIT', 0, 100)
+    if #expiredIds == 0 then break end
+    redis.call('ZREM', KEYS[1], unpack(expiredIds))
+    redis.call('HDEL', KEYS[2], unpack(expiredIds))
+  end
+end
+if minScoreMs and minScoreMs > 0 and score and score < minScoreMs then
+  return 0
+end
+if onlyIfAbsent and redis.call('HEXISTS', KEYS[2], id) == 1 then
+  return 0
+end
+redis.call('ZADD', KEYS[1], score, id)
+redis.call('HSET', KEYS[2], id, payload)
+if maxEntries and maxEntries > 0 then
+  local count = redis.call('ZCARD', KEYS[1])
+  if count > maxEntries then
+    local excess = count - maxEntries
+    local removed = 0
+    while removed < excess do
+      local batch = math.min(100, excess - removed)
+      local oldIds = redis.call('ZRANGE', KEYS[1], 0, batch - 1)
+      if #oldIds == 0 then break end
+      redis.call('ZREM', KEYS[1], unpack(oldIds))
+      redis.call('HDEL', KEYS[2], unpack(oldIds))
+      removed = removed + #oldIds
+    end
+  end
+end
+if ttl and ttl > 0 then
+  redis.call('EXPIRE', KEYS[1], ttl)
+  redis.call('EXPIRE', KEYS[2], ttl)
+end
+return 1
+`,
+  },
+  upstream: {
+    // 跨账户全局错误历史原子写入 + 分批有界裁剪 + TTL 续期
+    // KEYS[1]=index(ZSet), KEYS[2]=items(Hash)
+    // ARGV[1]=id, ARGV[2]=scoreMs, ARGV[3]=payload, ARGV[4]=maxEntries, ARGV[5]=ttlSeconds, ARGV[6]=onlyIfAbsent('1'|'0')
+    appendErrorHistoryGlobal: `
+local id = ARGV[1]
+local score = tonumber(ARGV[2])
+local payload = ARGV[3]
+local maxEntries = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+local onlyIfAbsent = ARGV[6] == '1'
+if onlyIfAbsent and redis.call('HEXISTS', KEYS[2], id) == 1 then
+  return 0
+end
+redis.call('ZADD', KEYS[1], score, id)
+redis.call('HSET', KEYS[2], id, payload)
+if maxEntries and maxEntries > 0 then
+  local count = redis.call('ZCARD', KEYS[1])
+  if count > maxEntries then
+    local excess = count - maxEntries
+    local removed = 0
+    while removed < excess do
+      local batch = math.min(100, excess - removed)
+      local oldIds = redis.call('ZRANGE', KEYS[1], 0, batch - 1)
+      if #oldIds == 0 then break end
+      redis.call('ZREM', KEYS[1], unpack(oldIds))
+      redis.call('HDEL', KEYS[2], unpack(oldIds))
+      removed = removed + #oldIds
+    end
+  end
+end
+if ttl and ttl > 0 then
+  redis.call('EXPIRE', KEYS[1], ttl)
+  redis.call('EXPIRE', KEYS[2], ttl)
+end
+return 1
+`,
+  },
+  adminAudit: {
+    // 全站管理操作审计原子写入 + 按年龄/容量分批有界裁剪 + TTL 续期
+    // KEYS[1]=index(ZSet), KEYS[2]=items(Hash)
+    // ARGV[1]=id, ARGV[2]=scoreMs, ARGV[3]=payload, ARGV[4]=maxEntries, ARGV[5]=ttlSeconds, ARGV[6]=minScoreMs(可选)
+    append: `
+local id = ARGV[1]
+local score = tonumber(ARGV[2])
+local payload = ARGV[3]
+local maxEntries = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+local minScoreMs = tonumber(ARGV[6])
+if minScoreMs and minScoreMs > 0 then
+  local maxExpired = '(' .. ARGV[6]
+  while true do
+    local expiredIds = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', maxExpired, 'LIMIT', 0, 100)
+    if #expiredIds == 0 then break end
+    redis.call('ZREM', KEYS[1], unpack(expiredIds))
+    redis.call('HDEL', KEYS[2], unpack(expiredIds))
+  end
+end
+redis.call('ZADD', KEYS[1], score, id)
+redis.call('HSET', KEYS[2], id, payload)
+if maxEntries and maxEntries > 0 then
+  local count = redis.call('ZCARD', KEYS[1])
+  if count > maxEntries then
+    local excess = count - maxEntries
+    local removed = 0
+    while removed < excess do
+      local batch = math.min(100, excess - removed)
+      local oldIds = redis.call('ZRANGE', KEYS[1], 0, batch - 1)
+      if #oldIds == 0 then break end
+      redis.call('ZREM', KEYS[1], unpack(oldIds))
+      redis.call('HDEL', KEYS[2], unpack(oldIds))
+      removed = removed + #oldIds
+    end
+  end
+end
+if ttl and ttl > 0 then
+  redis.call('EXPIRE', KEYS[1], ttl)
+  redis.call('EXPIRE', KEYS[2], ttl)
+end
 return 1
 `,
   },
@@ -333,16 +606,127 @@ end
 return 1
 `,
 
-    // 累加 + refId 幂等:已 applied 则不重复加,返回当前累计值(credit/refunded 共用)
-    addIdempotent: `
-if redis.call('SISMEMBER', KEYS[2], ARGV[2]) == 1 then
-  return redis.call('GET', KEYS[1]) or '0'
+    // 额度、首次计费切换、幂等回执与额度历史在同一脚本内落库。
+    // KEYS: credit, refunded, baseline, consumed, applied, tx, reversed, apiKey, operations, history, historyIndex, historyItems
+    // ARGV: signed amount, refId, fingerprint, history JSON, nowMs, ttl, perLimit, allLimit, minTime, txMax, allowPrepaidSwitch, tx metadata JSON
+    applyBalanceChange: `${changeHistoryLua}
+local types = {'string','string','string','string','set','list','hash','hash','hash','list','zset','hash'}
+for i, kind in ipairs(types) do assertType(KEYS[i], kind) end
+local refId = ARGV[2]
+local fingerprint = ARGV[3]
+local saved = redis.call('HGET', KEYS[9], refId)
+if saved then
+  local receipt = cjson.decode(saved)
+  if receipt.fingerprint ~= fingerprint then return cjson.encode({status='IDEMPOTENCY_CONFLICT'}) end
+  receipt.alreadyApplied = true
+  return cjson.encode(receipt)
 end
-redis.call('SADD', KEYS[2], ARGV[2])
-local nv = redis.call('INCRBYFLOAT', KEYS[1], ARGV[1])
-redis.call('RPUSH', KEYS[3], ARGV[3])
-redis.call('LTRIM', KEYS[3], -tonumber(ARGV[4]), -1)
-return nv
+if redis.call('EXISTS', KEYS[8]) == 0 then return cjson.encode({status='NOT_FOUND'}) end
+local switchMode = ARGV[11] == '1'
+if not switchMode and redis.call('HGET', KEYS[8], 'isDeleted') == 'true' then return cjson.encode({status='DELETED'}) end
+local mode = redis.call('HGET', KEYS[8], 'billingMode') or 'postpaid'
+if not switchMode and mode ~= 'prepaid' then return cjson.encode({status='NOT_PREPAID'}) end
+local amount = tonumber(ARGV[1])
+if not amount or amount == 0 or amount ~= amount or math.abs(amount) * 1e6 >= 9007199254740991 then return cjson.encode({status='INVALID_AMOUNT'}) end
+amount = round6(amount)
+if amount == 0 or (switchMode and amount < 0) then return cjson.encode({status='INVALID_AMOUNT'}) end
+local credit = tonumber(redis.call('GET', KEYS[1]) or '0')
+local refunded = tonumber(redis.call('GET', KEYS[2]) or '0')
+local consumed = tonumber(redis.call('GET', KEYS[4]) or '0')
+local baseline = tonumber(redis.call('GET', KEYS[3]) or '0')
+if not credit or not refunded or not consumed or not baseline then return cjson.encode({status='INVALID_STORED_AMOUNT'}) end
+if switchMode and mode ~= 'prepaid' then baseline = consumed end
+local before = round6(credit - refunded - math.max(0, consumed - baseline))
+local actual = amount
+local alreadyApplied = redis.call('SISMEMBER', KEYS[5], refId) == 1
+local legacy = false
+local previousHistory = nil
+local replacedId = nil
+local removeGlobalId = nil
+local record = cjson.decode(ARGV[4])
+local tx = cjson.decode(ARGV[12])
+if alreadyApplied then
+  local original = nil
+  for _, raw in ipairs(redis.call('LRANGE', KEYS[6], 0, -1)) do
+    local valid, item = pcall(cjson.decode, raw)
+    if valid and item.refId == refId and (item.type == 'credit' or item.type == 'reverse') then original = item; break end
+  end
+  if not original and not switchMode then return cjson.encode({status='LEGACY_RESULT_UNAVAILABLE'}) end
+  if original then
+    local originalAmount = tonumber(original.amount)
+    if original.type == 'reverse' then originalAmount = -originalAmount end
+    if originalAmount ~= amount or (not switchMode and original.reason ~= tx.reason) then return cjson.encode({status='IDEMPOTENCY_CONFLICT'}) end
+    record.meta = type(record.meta) == 'table' and record.meta or {}
+    record.meta.legacyTransactionTime = original.at
+  end
+  if amount < 0 then actual = -tonumber(redis.call('HGET', KEYS[7], refId) or '0') end
+  legacy = true
+  record.meta = type(record.meta) == 'table' and record.meta or {}
+  record.meta.recoveredLegacyResult = true
+  local oldId = switchMode and record.id or refId .. (amount > 0 and ':credit' or ':debit')
+  local oldRaw = redis.call('HGET', KEYS[12], oldId)
+  if oldRaw then
+    local valid, old = pcall(cjson.decode, oldRaw)
+    if valid and type(old) == 'table' and old.keyId == record.keyId then
+      previousHistory = old
+      previousHistory.timeMs = previousHistory.timeMs or tonumber(redis.call('ZSCORE', KEYS[11], oldId))
+      if oldId ~= record.id then removeGlobalId = oldId end
+    end
+  end
+  if not previousHistory then
+    for _, raw in ipairs(redis.call('LRANGE', KEYS[10], 0, tonumber(ARGV[7]) - 1)) do
+      local valid, old = pcall(cjson.decode, raw)
+      if valid and type(old) == 'table' and old.id == oldId and old.keyId == record.keyId then previousHistory = old; break end
+    end
+  end
+  if previousHistory then replacedId = oldId end
+elseif amount < 0 then
+  actual = -round6(math.min(-amount, math.max(0, before)))
+  if actual == 0 then return cjson.encode({status='INSUFFICIENT_BALANCE'}) end
+end
+local after = alreadyApplied and before or round6(before + actual)
+fillKeySnapshot(record, KEYS[8])
+record.before = legacy and cjson.null or {balance=before}
+record.after = legacy and cjson.null or {balance=after}
+record.delta = {amount=actual}
+if previousHistory then
+  previousHistory.id = record.id
+  record = previousHistory
+end
+local beforeReceipt = legacy and cjson.null or before
+local balanceReceipt = after
+if previousHistory then
+  if type(record.before) == 'table' and type(record.before.balance) == 'number' then beforeReceipt = record.before.balance end
+  if type(record.after) == 'table' and type(record.after.balance) == 'number' then balanceReceipt = record.after.balance end
+end
+tx.type = amount > 0 and 'credit' or 'reverse'
+tx.amount = math.abs(actual)
+tx.requestedAmount = math.abs(amount)
+tx.refId = refId
+tx.at = record.time
+local receipt = {status='OK', fingerprint=fingerprint, beforeBalance=beforeReceipt, balance=balanceReceipt, actualAmount=actual, requestedAmount=amount, alreadyApplied=alreadyApplied, history=record}
+local encoded = cjson.encode(receipt)
+if not alreadyApplied then
+  if actual > 0 then redis.call('SET', KEYS[1], tostring(round6(credit + actual)))
+  else
+    redis.call('SET', KEYS[2], tostring(round6(refunded - actual)))
+    redis.call('HSET', KEYS[7], refId, tostring(-actual))
+  end
+  redis.call('SADD', KEYS[5], refId)
+  redis.call('RPUSH', KEYS[6], cjson.encode(tx))
+  redis.call('LTRIM', KEYS[6], -tonumber(ARGV[10]), -1)
+end
+if switchMode and mode ~= 'prepaid' then
+  redis.call('SET', KEYS[3], tostring(baseline))
+  redis.call('HSET', KEYS[8], 'billingMode', 'prepaid')
+end
+redis.call('HSET', KEYS[9], refId, encoded)
+if removeGlobalId then
+  redis.call('ZREM', KEYS[11], removeGlobalId)
+  redis.call('HDEL', KEYS[12], removeGlobalId)
+end
+appendHistory(record, KEYS[10], KEYS[11], KEYS[12], tonumber(ARGV[5]), tonumber(ARGV[6]), tonumber(ARGV[7]), tonumber(ARGV[8]), ARGV[9], replacedId)
+return encoded
 `,
 
     // 退款回收(执行时裁剪)
@@ -936,6 +1320,59 @@ redis.call('HSET', KEYS[1],
   'schedulable', 'true',
   'errorMessage', '')
 return 1
+`,
+  },
+
+  // === 时间窗口限流（单 RTT 原子检查并计数） ===
+  rateLimit: {
+    // KEYS[1]=windowStart, KEYS[2]=requests, KEYS[3]=tokens, KEYS[4]=cost
+    // ARGV[1]=nowMs, ARGV[2]=windowDurationMs, ARGV[3]=rateLimitRequests, ARGV[4]=tokenLimit, ARGV[5]=rateLimitCost
+    // 返回 { status, windowStart, currentRequests, currentTokens, currentCost }
+    // status: 0=允许并已 INCR, 1=超出请求次数, 2=超出 token, 3=超出费用
+    checkAndIncr: `
+local now = tonumber(ARGV[1])
+local windowDuration = tonumber(ARGV[2])
+local reqLimit = tonumber(ARGV[3]) or 0
+local tokenLimit = tonumber(ARGV[4]) or 0
+local costLimit = tonumber(ARGV[5]) or 0
+
+local windowStartRaw = redis.call('GET', KEYS[1])
+local windowStart = windowStartRaw and tonumber(windowStartRaw) or nil
+local reset = false
+
+if not windowStart or (now - windowStart >= windowDuration) then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', windowDuration)
+  redis.call('SET', KEYS[2], '0', 'PX', windowDuration)
+  redis.call('SET', KEYS[3], '0', 'PX', windowDuration)
+  redis.call('SET', KEYS[4], '0', 'PX', windowDuration)
+  windowStart = now
+  reset = true
+end
+
+local currentRequests = 0
+local currentTokens = 0
+local currentCost = 0
+if not reset then
+  currentRequests = tonumber(redis.call('GET', KEYS[2]) or '0') or 0
+  currentTokens = tonumber(redis.call('GET', KEYS[3]) or '0') or 0
+  currentCost = tonumber(redis.call('GET', KEYS[4]) or '0') or 0
+end
+
+if reqLimit > 0 and currentRequests >= reqLimit then
+  return {1, tostring(windowStart), tostring(currentRequests), tostring(currentTokens), tostring(currentCost)}
+end
+if tokenLimit > 0 then
+  if currentTokens >= tokenLimit then
+    return {2, tostring(windowStart), tostring(currentRequests), tostring(currentTokens), tostring(currentCost)}
+  end
+elseif costLimit > 0 then
+  if currentCost >= costLimit then
+    return {3, tostring(windowStart), tostring(currentRequests), tostring(currentTokens), tostring(currentCost)}
+  end
+end
+
+local newRequests = redis.call('INCR', KEYS[2])
+return {0, tostring(windowStart), tostring(newRequests - 1), tostring(currentTokens), tostring(currentCost)}
 `,
   },
 }

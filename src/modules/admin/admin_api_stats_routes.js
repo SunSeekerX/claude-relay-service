@@ -6,6 +6,7 @@ import { logger } from '../../common/logger.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { isApiKeyDeleted, isApiKeyExpired } from '../apikey/apikey_status.js'
 import { rotateCredential, queryCustomerCredentialHistory } from '../apikey/apikey_credential_history.js'
+import { queryCustomerQuotaHistory } from '../apikey/apikey_change_history_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
@@ -40,6 +41,15 @@ router.post(
   asyncRoute('换 Key 记录查询失败', (req) => {
     const { apiKey, page, pageSize, sortOrder } = parseObjectBody(req.body, '换 Key 记录')
     return queryCustomerCredentialHistory({ apiKey, page, pageSize, sortOrder, ip: req.ip })
+  }),
+)
+
+// DEC_20261205_163302 客户自助端展示该 Key 全部额度变动，脱敏隐藏管理员名、内部来源与内部备注
+router.post(
+  '/api/key-quota-history',
+  asyncRoute('额度变动记录查询失败', (req) => {
+    const { apiKey, page, pageSize, sortOrder } = parseObjectBody(req.body, '额度变动记录')
+    return queryCustomerQuotaHistory({ apiKey, page, pageSize, sortOrder, ip: req.ip })
   }),
 )
 

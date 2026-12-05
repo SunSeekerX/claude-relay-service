@@ -10,6 +10,7 @@ import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { config as appConfig } from '../../../config/config.js'
 import * as commonHelper from '../../common/common_helper.js'
+import { parseStoredAccountModels } from '../../common/compat_account_models.js'
 const OAUTH_PROVIDER_GEMINI_CLI = 'gemini-cli'
 const OAUTH_PROVIDER_ANTIGRAVITY = 'antigravity'
 const KNOWN_OAUTH_PROVIDERS = [OAUTH_PROVIDER_GEMINI_CLI, OAUTH_PROVIDER_ANTIGRAVITY]
@@ -51,11 +52,19 @@ class UnifiedGeminiScheduler {
 
   // 模型支持检查（无 requestedModel 或未配置 supportedModels 时视为支持）
   _isGeminiModelSupported(account, requestedModel) {
-    if (!requestedModel || !account.supportedModels || account.supportedModels.length === 0) {
+    if (!requestedModel || !account?.supportedModels) {
+      return true
+    }
+    const models = Array.isArray(account.supportedModels)
+      ? account.supportedModels
+      : typeof account.supportedModels === 'string'
+        ? parseStoredAccountModels(account.supportedModels)
+        : []
+    if (models.length === 0) {
       return true
     }
     const normalizedModel = requestedModel.replace('models/', '')
-    return account.supportedModels.some((model) => model.replace('models/', '') === normalizedModel)
+    return models.some((model) => typeof model === 'string' && model.replace('models/', '') === normalizedModel)
   }
 
   // [人工决策-2026-06-03 14:51:27] Gemini OAuth token 失效统一处理(单一实现：共享池与 _isAccountAvailable 都调它,
@@ -349,6 +358,7 @@ class UnifiedGeminiScheduler {
 
     // 获取所有Gemini OAuth账户（共享池）
     const geminiAccounts = await geminiAccountService.getAllAccounts()
+    const geminiCandidates = []
     for (let account of geminiAccounts) {
       if (exclusiveMemberIds.has(account.id)) {
         continue
@@ -374,45 +384,53 @@ class UnifiedGeminiScheduler {
           continue
         }
 
-        // [人工决策-2026-06-02 23:30:05] 开关 ON：跳过 temp_unavailable / 限流自动暂停；模型/token 校验保留
-        if (!autoOff) {
-          const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(account.id, 'gemini')
-          if (isTempUnavailable) {
-            logger.debug(`Skipping Gemini account ${account.name} - temporarily unavailable`)
-            continue
-          }
-        }
-
         // 检查模型支持
-        if (requestedModel && account.supportedModels && account.supportedModels.length > 0) {
-          // 处理可能带有 models/ 前缀的模型名
-          const normalizedModel = requestedModel.replace('models/', '')
-          const modelSupported = account.supportedModels.some(
-            (model) => model.replace('models/', '') === normalizedModel,
-          )
-          if (!modelSupported) {
-            logger.debug(`Skipping Gemini account ${account.name} - doesn't support model ${requestedModel}`)
-            continue
-          }
+        if (!this._isGeminiModelSupported(account, requestedModel)) {
+          logger.debug(`Skipping Gemini account ${account.name} - doesn't support model ${requestedModel}`)
+          continue
         }
 
-        // 检查是否被限流（开关 ON 时跳过限流过滤）
-        const isRateLimited = autoOff ? false : await this.isAccountRateLimited(account.id)
-        if (!isRateLimited) {
-          availableAccounts.push({
-            ...account,
-            accountId: account.id,
-            accountType: 'gemini',
-            priority: parseInt(account.priority) || 50, // 默认优先级50
-            lastUsedAt: account.lastUsedAt || '0',
-          })
+        geminiCandidates.push({ account, autoOff })
+      }
+    }
+
+    const geminiTempMap =
+      geminiCandidates.some(({ autoOff }) => !autoOff) &&
+      typeof upstreamErrorHelper.batchIsTempUnavailable === 'function'
+        ? await upstreamErrorHelper.batchIsTempUnavailable(
+            geminiCandidates
+              .filter(({ autoOff }) => !autoOff)
+              .map(({ account }) => ({ accountId: account.id, accountType: 'gemini' })),
+          )
+        : null
+
+    for (const { account, autoOff } of geminiCandidates) {
+      if (!autoOff) {
+        const isTempUnavailable = geminiTempMap
+          ? Boolean(geminiTempMap.get(`gemini:${account.id}`))
+          : await upstreamErrorHelper.isTempUnavailable(account.id, 'gemini')
+        if (isTempUnavailable) {
+          logger.debug(`Skipping Gemini account ${account.name} - temporarily unavailable`)
+          continue
         }
+      }
+
+      const isRateLimited = autoOff ? false : await this.isAccountRateLimited(account.id, 'gemini', account)
+      if (!isRateLimited) {
+        availableAccounts.push({
+          ...account,
+          accountId: account.id,
+          accountType: 'gemini',
+          priority: parseInt(account.priority) || 50,
+          lastUsedAt: account.lastUsedAt || '0',
+        })
       }
     }
 
     // 如果允许调度 Gemini API 账户，则添加到可用列表
     if (allowApiAccounts) {
       const geminiApiAccounts = await geminiApiAccountService.getAllAccounts()
+      const geminiApiCandidates = []
       for (const account of geminiApiAccounts) {
         if (exclusiveMemberIds.has(account.id)) {
           continue
@@ -424,38 +442,45 @@ class UnifiedGeminiScheduler {
           commonHelper.isSchedulable(account.schedulable) &&
           (autoOff || account.status !== 'error')
         ) {
-          // 检查模型支持
-          if (requestedModel && account.supportedModels && account.supportedModels.length > 0) {
-            const normalizedModel = requestedModel.replace('models/', '')
-            const modelSupported = account.supportedModels.some(
-              (model) => model.replace('models/', '') === normalizedModel,
+          if (!this._isGeminiModelSupported(account, requestedModel)) {
+            logger.debug(`Skipping Gemini-API account ${account.name} - doesn't support model ${requestedModel}`)
+            continue
+          }
+          geminiApiCandidates.push({ account, autoOff })
+        }
+      }
+
+      const geminiApiTempMap =
+        geminiApiCandidates.some(({ autoOff }) => !autoOff) &&
+        typeof upstreamErrorHelper.batchIsTempUnavailable === 'function'
+          ? await upstreamErrorHelper.batchIsTempUnavailable(
+              geminiApiCandidates
+                .filter(({ autoOff }) => !autoOff)
+                .map(({ account }) => ({ accountId: account.id, accountType: 'gemini-api' })),
             )
-            if (!modelSupported) {
-              logger.debug(`Skipping Gemini-API account ${account.name} - doesn't support model ${requestedModel}`)
-              continue
-            }
-          }
+          : null
 
-          // [人工决策-2026-06-02 23:30:05] apikey 开关 ON：暴力打，跳过 temp_unavailable / 限流；模型校验保留
-          if (!autoOff) {
-            const isTempUnavailable = await upstreamErrorHelper.isTempUnavailable(account.id, 'gemini-api')
-            if (isTempUnavailable) {
-              logger.debug(`Skipping Gemini-API account ${account.name} - temporarily unavailable`)
-              continue
-            }
+      for (const { account, autoOff } of geminiApiCandidates) {
+        if (!autoOff) {
+          const isTempUnavailable = geminiApiTempMap
+            ? Boolean(geminiApiTempMap.get(`gemini-api:${account.id}`))
+            : await upstreamErrorHelper.isTempUnavailable(account.id, 'gemini-api')
+          if (isTempUnavailable) {
+            logger.debug(`Skipping Gemini-API account ${account.name} - temporarily unavailable`)
+            continue
           }
+        }
 
-          // 检查是否被限流（开关 ON 时跳过限流过滤）
-          const isRateLimited = autoOff ? false : await this.isAccountRateLimited(account.id)
-          if (!isRateLimited) {
-            availableAccounts.push({
-              ...account,
-              accountId: account.id,
-              accountType: 'gemini-api',
-              priority: parseInt(account.priority) || 50,
-              lastUsedAt: account.lastUsedAt || '0',
-            })
-          }
+        // 传入明确类型 'gemini-api' 与已加载账户，修复多余 miss 查 gemini 表 + 省去重复读取
+        const isRateLimited = autoOff ? false : await this.isAccountRateLimited(account.id, 'gemini-api', account)
+        if (!isRateLimited) {
+          availableAccounts.push({
+            ...account,
+            accountId: account.id,
+            accountType: 'gemini-api',
+            priority: parseInt(account.priority) || 50,
+            lastUsedAt: account.lastUsedAt || '0',
+          })
         }
       }
     }
@@ -497,7 +522,7 @@ class UnifiedGeminiScheduler {
           logger.info(`Gemini account ${accountId} is temporarily unavailable`)
           return false
         }
-        return !(await this.isAccountRateLimited(accountId))
+        return !(await this.isAccountRateLimited(accountId, 'gemini', currentAccount))
       } else if (accountType === 'gemini-api') {
         const account = await geminiApiAccountService.getAccount(accountId)
         if (!account || !commonHelper.isActive(account.isActive)) {
@@ -520,7 +545,7 @@ class UnifiedGeminiScheduler {
           logger.info(`Gemini account ${accountId} is temporarily unavailable`)
           return false
         }
-        return !(await this.isAccountRateLimited(accountId))
+        return !(await this.isAccountRateLimited(accountId, 'gemini-api', account))
       }
       return false
     } catch (error) {
@@ -577,6 +602,12 @@ class UnifiedGeminiScheduler {
   // 续期统一调度会话映射TTL（针对 unified_gemini_session_mapping:* 键），遵循会话配置
   async _extendSessionMappingTTL(sessionHash, oauthProvider = null) {
     try {
+      const ttlHours = appConfig.session.stickyTtlHours
+      const { renewalThresholdMinutes } = appConfig.session
+      if (!renewalThresholdMinutes) {
+        return true
+      }
+
       const client = redis.getClientSafe()
       const key = this._getSessionMappingKey(sessionHash, oauthProvider)
       if (!key) {
@@ -588,12 +619,6 @@ class UnifiedGeminiScheduler {
         return false
       }
       if (remainingTTL === -1) {
-        return true
-      }
-
-      const ttlHours = appConfig.session.stickyTtlHours
-      const { renewalThresholdMinutes } = appConfig.session
-      if (!renewalThresholdMinutes) {
         return true
       }
 
@@ -654,26 +679,42 @@ class UnifiedGeminiScheduler {
     }
   }
 
-  // 检查账户是否处于限流状态
-  async isAccountRateLimited(accountId, accountType = null) {
+  // 检查账户是否处于限流状态（支持传入已加载账户避免重复查 Redis）
+  async isAccountRateLimited(accountId, accountType = null, preloadedAccount = null) {
     try {
-      let account = null
+      let account = preloadedAccount
 
-      // 如果指定了账户类型，直接使用对应服务
-      if (accountType === 'gemini-api') {
-        account = await geminiApiAccountService.getAccount(accountId)
-      } else if (accountType === 'gemini') {
-        account = await geminiAccountService.getAccount(accountId)
-      } else {
-        // 未指定类型，先尝试 gemini，再尝试 gemini-api
-        account = await geminiAccountService.getAccount(accountId)
-        if (!account) {
+      if (!account) {
+        // 如果指定了账户类型，直接使用对应服务
+        if (accountType === 'gemini-api') {
           account = await geminiApiAccountService.getAccount(accountId)
+        } else if (accountType === 'gemini') {
+          account = await geminiAccountService.getAccount(accountId)
+        } else {
+          // 未指定类型，先尝试 gemini，再尝试 gemini-api
+          account = await geminiAccountService.getAccount(accountId)
+          if (!account) {
+            account = await geminiApiAccountService.getAccount(accountId)
+          }
         }
       }
 
       if (!account) {
         return false
+      }
+
+      if (account.rateLimitStatus && typeof account.rateLimitStatus === 'object') {
+        if (!account.rateLimitStatus.isRateLimited) {
+          return false
+        }
+        const limitedAt = account.rateLimitStatus.rateLimitedAt
+          ? new Date(account.rateLimitStatus.rateLimitedAt).getTime()
+          : 0
+        if (!limitedAt) {
+          return true
+        }
+        const rateLimitDuration = parseInt(account.rateLimitDuration) || 60
+        return Date.now() < limitedAt + rateLimitDuration * 60 * 1000
       }
 
       if (account.rateLimitStatus === 'limited' && account.rateLimitedAt) {

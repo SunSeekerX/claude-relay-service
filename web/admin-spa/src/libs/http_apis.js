@@ -193,6 +193,13 @@ const requestApiKeyList = (url, params, config = {}) => {
 
 export const getApiKeysWithParamsApi = (params, config = {}) =>
   requestApiKeyList('/admin/api-keys', params, config)
+export const getApiKeyDetailApi = (id) => request({ url: `/admin/api-keys/${id}`, method: 'GET' })
+export const getApiKeysChangeHistoryApi = (params, config = {}) =>
+  requestApiKeyList('/admin/api-keys/change-history', params, config)
+export const revokeApiKeyChangeHistoryApi = (entryId, data = {}) =>
+  request({ url: `/admin/api-keys/change-history/${encodeURIComponent(entryId)}/revoke`, method: 'POST', data })
+export const getCustomerKeyQuotaHistoryApi = (data) =>
+  request({ url: '/apiStats/api/key-quota-history', method: 'POST', data })
 export const createApiKeyApi = (data) => request({ url: '/admin/api-keys', method: 'POST', data })
 export const updateApiKeyApi = (id, data) =>
   request({ url: `/admin/api-keys/${id}`, method: 'PUT', data })
@@ -458,6 +465,10 @@ export const getAccountBalanceApi = (id, params) =>
   request({ url: `/admin/accounts/${id}/balance`, method: 'GET', params })
 
 // 账户错误历史
+export const getGlobalAccountErrorHistoryApi = (params = {}, config = {}) =>
+  request({ url: '/admin/accounts/error-history', method: 'GET', params, ...config })
+export const clearGlobalAccountErrorHistoryApi = (params = {}) =>
+  request({ url: '/admin/accounts/error-history', method: 'DELETE', params })
 export const getAccountErrorHistoryApi = (accountType, accountId, params) =>
   request({ url: `/admin/accounts/${accountType}/${accountId}/error-history`, params })
 export const clearAccountErrorHistoryApi = (accountType, accountId) =>
@@ -625,6 +636,8 @@ export const deletePaymentProviderApi = (id) =>
   request({ url: `/admin/payment/providers/${id}`, method: 'DELETE' })
 export const getPaymentOrdersAdminApi = (params = {}) =>
   request({ url: '/admin/payment/orders', method: 'GET', params })
+export const exportPaymentOrdersAdminApi = (params = {}) =>
+  request({ url: '/admin/payment/orders/export', method: 'GET', params, responseType: 'response' })
 export const verifyPaymentOrderAdminApi = (id) =>
   request({ url: `/admin/payment/orders/${id}/verify`, method: 'POST' })
 export const manualCompletePaymentOrderApi = (id, data) =>
@@ -655,3 +668,13 @@ export const importAccountsApi = (data) =>
 // 跨协议转换注册表
 export const getTranslatorRegistryApi = () =>
   request({ url: '/admin/translator-registry', method: 'GET' })
+
+// 全站操作审计日志
+export const getAdminAuditLogsApi = (params = {}, config = {}) =>
+  request({ url: '/admin/audit-logs', method: 'GET', params, ...config })
+
+// 数据备份导出
+export const getAdminBackupSummaryApi = (config = {}) =>
+  request({ url: '/admin/system/backup/summary', method: 'GET', ...config })
+export const exportAdminBackupApi = (data = {}) =>
+  request({ url: '/admin/system/backup/export', method: 'POST', data, responseType: 'response' })

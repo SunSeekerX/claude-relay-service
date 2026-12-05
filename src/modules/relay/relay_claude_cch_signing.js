@@ -10,8 +10,19 @@ const BILLING_PREFIX = 'x-anthropic-billing-header:'
 const ENTRYPOINT_RE = /cc_entrypoint=[^;]*;/
 const LOWER_HEX_RE = /^[0-9a-f]{5}$/
 
-// 哈希视图中整成员剔除的分发字段（任意层级）
-const EXCLUDED_KEYS = new Set(['"max_tokens"', '"fallbacks"', '"fallback_credit_token"'])
+// 哈希视图中整成员剔除的分发字段与置空字段（预编码字节常量，零分配比对）
+const KEY_MODEL_BYTES = Buffer.from('"model"')
+const KEY_FALLBACKS_BYTES = Buffer.from('"fallbacks"')
+const KEY_MAX_TOKENS_BYTES = Buffer.from('"max_tokens"')
+const KEY_FALLBACK_CREDIT_TOKEN_BYTES = Buffer.from('"fallback_credit_token"')
+
+const matchKeyBytes = (bytes, start, end, target) => {
+  const len = target.length
+  if (end - start !== len) {
+    return false
+  }
+  return bytes.compare(target, 0, len, start, end) === 0
+}
 
 const hasherPromise = xxhash()
 
@@ -40,13 +51,17 @@ class CchJsonScanner {
   }
 
   skipWhitespace() {
-    while (this.pos < this.bytes.length) {
-      const code = this.bytes[this.pos]
+    const { bytes } = this
+    const len = bytes.length
+    let p = this.pos
+    while (p < len) {
+      const code = bytes[p]
       if (code !== 0x20 && code !== 0x09 && code !== 0x0d && code !== 0x0a) {
-        return
+        break
       }
-      this.pos += 1
+      p += 1
     }
+    this.pos = p
   }
 
   consume(code) {
@@ -63,32 +78,43 @@ class CchJsonScanner {
     }
   }
 
+  // 使用 C++ SIMD Buffer.indexOf 跳过长文本，按前置连续反斜杠奇偶判定转义引号
   parseString() {
-    if (this.bytes[this.pos] !== 0x22) {
+    const { bytes } = this
+    const len = bytes.length
+    if (bytes[this.pos] !== 0x22) {
       throw new Error(`missing JSON string at byte ${this.pos}`)
     }
     const start = this.pos
-    this.pos += 1
-    while (this.pos < this.bytes.length) {
-      const code = this.bytes[this.pos]
-      if (code === 0x5c) {
-        this.pos += 2
-      } else if (code === 0x22) {
-        this.pos += 1
-        return { start, end: this.pos }
-      } else {
-        this.pos += 1
+    let p = start + 1
+    while (p < len) {
+      const quote = bytes.indexOf(0x22, p)
+      if (quote === -1) {
+        throw new Error(`unterminated JSON string at byte ${start}`)
       }
+      let bs = 0
+      let k = quote - 1
+      while (k >= p && bytes[k] === 0x5c) {
+        bs += 1
+        k -= 1
+      }
+      if ((bs & 1) === 0) {
+        this.pos = quote + 1
+        return { start, end: this.pos }
+      }
+      p = quote + 1
     }
     throw new Error(`unterminated JSON string at byte ${start}`)
   }
 
   parseValue(collect) {
     this.skipWhitespace()
-    if (this.pos >= this.bytes.length) {
+    const { bytes } = this
+    const len = bytes.length
+    if (this.pos >= len) {
       throw new Error(`missing JSON value at byte ${this.pos}`)
     }
-    const code = this.bytes[this.pos]
+    const code = bytes[this.pos]
     if (code === 0x7b) {
       this.parseObject(collect)
       return
@@ -102,17 +128,28 @@ class CchJsonScanner {
       return
     }
     const start = this.pos
-    while (this.pos < this.bytes.length) {
-      const current = this.bytes[this.pos]
-      if ([0x2c, 0x7d, 0x5d, 0x20, 0x09, 0x0d, 0x0a].includes(current)) {
+    let p = start
+    while (p < len) {
+      const current = bytes[p]
+      if (
+        current === 0x2c ||
+        current === 0x7d ||
+        current === 0x5d ||
+        current === 0x20 ||
+        current === 0x09 ||
+        current === 0x0d ||
+        current === 0x0a
+      ) {
         break
       }
-      this.pos += 1
+      p += 1
     }
+    this.pos = p
     if (this.pos === start) {
       throw new Error(`missing JSON value at byte ${start}`)
     }
   }
+
   parseArray(collect) {
     this.pos += 1
     this.skipWhitespace()
@@ -138,7 +175,9 @@ class CchJsonScanner {
     if (this.consume(0x7d)) {
       return
     }
-    const members = []
+    const { bytes } = this
+    const members = collect ? [] : null
+    let hasExcluded = false
     let commaBefore = -1
     for (;;) {
       this.skipWhitespace()
@@ -149,9 +188,21 @@ class CchJsonScanner {
         throw new Error(`missing object colon at byte ${this.pos}`)
       }
       this.skipWhitespace()
-      const key = Buffer.from(this.bytes.subarray(keyRange.start, keyRange.end)).toString('latin1')
-      const excluded = collect && EXCLUDED_KEYS.has(key)
-      if (collect && key === '"model"' && this.bytes[this.pos] === 0x22) {
+      let excluded = false
+      let isModel = false
+      if (collect) {
+        const keyLen = keyRange.end - keyRange.start
+        if (keyLen === 7) {
+          isModel = matchKeyBytes(bytes, keyRange.start, keyRange.end, KEY_MODEL_BYTES)
+        } else if (keyLen === 11) {
+          excluded = matchKeyBytes(bytes, keyRange.start, keyRange.end, KEY_FALLBACKS_BYTES)
+        } else if (keyLen === 12) {
+          excluded = matchKeyBytes(bytes, keyRange.start, keyRange.end, KEY_MAX_TOKENS_BYTES)
+        } else if (keyLen === 23) {
+          excluded = matchKeyBytes(bytes, keyRange.start, keyRange.end, KEY_FALLBACK_CREDIT_TOKEN_BYTES)
+        }
+      }
+      if (isModel && bytes[this.pos] === 0x22) {
         const valueRange = this.parseString()
         this.addEdit(valueRange.start + 1, valueRange.end - 1)
       } else {
@@ -163,7 +214,12 @@ class CchJsonScanner {
       if (this.consume(0x2c)) {
         commaAfter = this.pos - 1
       }
-      members.push({ start: memberStart, end: memberEnd, commaBefore, commaAfter, excluded })
+      if (collect) {
+        if (excluded) {
+          hasExcluded = true
+        }
+        members.push({ start: memberStart, end: memberEnd, commaBefore, commaAfter, excluded })
+      }
       if (commaAfter >= 0) {
         commaBefore = commaAfter
         continue
@@ -173,7 +229,7 @@ class CchJsonScanner {
       }
       break
     }
-    if (collect) {
+    if (hasExcluded) {
       this.addExcludedMemberEdits(members)
     }
   }
@@ -203,7 +259,7 @@ class CchJsonScanner {
   }
 }
 
-const buildHashView = (bytes) => {
+const hashBytesWithEdits = (bytes, create64) => {
   const scanner = new CchJsonScanner(bytes)
   scanner.parseValue(true)
   scanner.skipWhitespace()
@@ -211,17 +267,22 @@ const buildHashView = (bytes) => {
     throw new Error(`unexpected JSON data at byte ${scanner.pos}`)
   }
   scanner.edits.sort((left, right) => left.start - right.start)
-  const chunks = []
+  const hasher = create64(CCH_SEED)
   let last = 0
-  for (const edit of scanner.edits) {
+  for (let i = 0; i < scanner.edits.length; i++) {
+    const edit = scanner.edits[i]
     if (edit.start < last || edit.end > bytes.length) {
       throw new Error(`overlapping cch normalization edit at byte ${edit.start}`)
     }
-    chunks.push(bytes.subarray(last, edit.start))
+    if (edit.start > last) {
+      hasher.update(bytes.subarray(last, edit.start))
+    }
     last = edit.end
   }
-  chunks.push(bytes.subarray(last))
-  return Buffer.concat(chunks)
+  if (last < bytes.length) {
+    hasher.update(bytes.subarray(last))
+  }
+  return hasher.digest()
 }
 
 // 定位 system[0] billing 文本中 cch 五位数字在序列化字符串里的偏移
@@ -256,9 +317,27 @@ export const signClaudeMessagesBody = async (bodyString, requestPayload) => {
   if (offset < 0) {
     return bodyString
   }
-  const unsigned = `${bodyString.slice(0, offset)}${CCH_ZERO}${bodyString.slice(offset + CCH_LENGTH)}`
-  const { h64Raw } = await hasherPromise
-  const hashView = buildHashView(Buffer.from(unsigned, 'utf8'))
-  const cch = (h64Raw(hashView, CCH_SEED) & 0xfffffn).toString(16).padStart(CCH_LENGTH, '0')
-  return `${unsigned.slice(0, offset)}${cch}${unsigned.slice(offset + CCH_LENGTH)}`
+  const { create64 } = await hasherPromise
+  const bytes = Buffer.from(bodyString, 'utf8')
+  const byteOffset = Buffer.byteLength(bodyString.slice(0, offset), 'utf8')
+  bytes.write(CCH_ZERO, byteOffset, 'ascii')
+  const hash = hashBytesWithEdits(bytes, create64)
+  const cch = (hash & 0xfffffn).toString(16).padStart(CCH_LENGTH, '0')
+  return `${bodyString.slice(0, offset)}${cch}${bodyString.slice(offset + CCH_LENGTH)}`
+}
+
+// 单次编码直出 Buffer 版本，避免调用方重复 Buffer.byteLength 与 req.write UTF-8 编码
+export const signClaudeMessagesBodyToBuffer = async (bodyString, requestPayload) => {
+  const bytes = Buffer.from(bodyString, 'utf8')
+  const offset = findCchDigitsOffset(bodyString, requestPayload)
+  if (offset < 0) {
+    return bytes
+  }
+  const { create64 } = await hasherPromise
+  const byteOffset = Buffer.byteLength(bodyString.slice(0, offset), 'utf8')
+  bytes.write(CCH_ZERO, byteOffset, 'ascii')
+  const hash = hashBytesWithEdits(bytes, create64)
+  const cch = (hash & 0xfffffn).toString(16).padStart(CCH_LENGTH, '0')
+  bytes.write(cch, byteOffset, 'ascii')
+  return bytes
 }

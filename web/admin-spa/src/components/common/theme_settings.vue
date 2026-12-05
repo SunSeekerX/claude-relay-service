@@ -425,6 +425,20 @@ h4 {
 .theme-miniature[data-preview-layout='sidebar'] .theme-miniature__nav > * {
   flex: none;
 }
+.theme-miniature[data-preview-theme='deck'] .theme-miniature__bar {
+  background: var(--preview-page);
+  border-bottom: 1px solid var(--preview-border);
+  border-radius: 3px 3px 0 0;
+}
+.theme-miniature[data-preview-theme='deck'] .theme-miniature__nav > b {
+  background: var(--preview-card);
+  border: 1px solid var(--preview-border);
+  border-left: 2px solid var(--preview-primary);
+  border-bottom-color: var(--preview-border);
+}
+.theme-miniature[data-preview-theme='deck'] .theme-miniature__tiles > b::after {
+  border-color: transparent;
+}
 .theme-miniature[data-preview-theme='celadon'] .theme-miniature__nav {
   border-bottom: 1px solid var(--preview-border);
 }

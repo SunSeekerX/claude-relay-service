@@ -1,4 +1,6 @@
+import crypto from 'node:crypto'
 import { RedisKeys, TTL } from './redis_key.js'
+import { RedisLua } from './redis_lua.js'
 import * as timezone from '../common/timezone.js'
 // ===
 // SCAN / 批量读写 / 索引辅助方法（从 src/models/redis.js 按域抽出）
@@ -77,81 +79,86 @@ export const attach = (redisClient) => {
     const currentWeek = timezone.getWeekStringInTimezone()
     const currentHour = `${today}:${String(timezone.getHourInTimezone(new Date())).padStart(2, '0')}`
 
-    const pipeline = client.pipeline()
-
-    // 为每个 keyId 添加所有需要的查询
-    for (const keyId of keyIds) {
-      // usage stats (3 hgetall)
-      pipeline.hgetall(RedisKeys.usage.total(keyId))
-      pipeline.hgetall(RedisKeys.usage.daily(keyId, today))
-      pipeline.hgetall(RedisKeys.usage.monthly(keyId, currentMonth))
-      // cost stats (5 get)
-      pipeline.get(RedisKeys.usage.costDaily(keyId, today))
-      pipeline.get(RedisKeys.usage.costMonthly(keyId, currentMonth))
-      pipeline.get(RedisKeys.usage.costHourly(keyId, currentHour))
-      pipeline.get(RedisKeys.usage.costTotal(keyId))
-      pipeline.get(RedisKeys.usage.costRealTotal(keyId))
-      // concurrency (1 zcard)
-      pipeline.zcard(RedisKeys.concurrency.byKey(keyId))
-      // weekly opus cost (1 get)
-      pipeline.get(RedisKeys.usage.opusWeekly(keyId, currentWeek))
-      // rate limit (4 get)
-      pipeline.get(RedisKeys.rateLimit.requests(keyId))
-      pipeline.get(RedisKeys.rateLimit.tokens(keyId))
-      pipeline.get(RedisKeys.rateLimit.cost(keyId))
-      pipeline.get(RedisKeys.rateLimit.windowStart(keyId))
-      // apikey data for createdAt (1 hgetall)
-      pipeline.hgetall(RedisKeys.apiKey.byId(keyId))
-    }
-
-    const results = await pipeline.exec()
     const statsMap = new Map()
     const FIELDS_PER_KEY = 15
+    const BATCH_SIZE = 500
 
-    for (let i = 0; i < keyIds.length; i++) {
-      const keyId = keyIds[i]
-      const offset = i * FIELDS_PER_KEY
+    for (let start = 0; start < keyIds.length; start += BATCH_SIZE) {
+      const batch = keyIds.slice(start, start + BATCH_SIZE)
+      const pipeline = client.pipeline()
 
-      const [
-        [, usageTotal],
-        [, usageDaily],
-        [, usageMonthly],
-        [, costDaily],
-        [, costMonthly],
-        [, costHourly],
-        [, costTotal],
-        [, costRealTotal],
-        [, concurrency],
-        [, weeklyOpusCost],
-        [, rateLimitRequests],
-        [, rateLimitTokens],
-        [, rateLimitCost],
-        [, rateLimitWindowStart],
-        [, keyData],
-      ] = results.slice(offset, offset + FIELDS_PER_KEY)
+      // 为每个 keyId 添加所有需要的查询（只 HGET createdAt 避免整哈希 40 字段+base64 icon 传输）
+      for (const keyId of batch) {
+        // usage stats (3 hgetall)
+        pipeline.hgetall(RedisKeys.usage.total(keyId))
+        pipeline.hgetall(RedisKeys.usage.daily(keyId, today))
+        pipeline.hgetall(RedisKeys.usage.monthly(keyId, currentMonth))
+        // cost stats (5 get)
+        pipeline.get(RedisKeys.usage.costDaily(keyId, today))
+        pipeline.get(RedisKeys.usage.costMonthly(keyId, currentMonth))
+        pipeline.get(RedisKeys.usage.costHourly(keyId, currentHour))
+        pipeline.get(RedisKeys.usage.costTotal(keyId))
+        pipeline.get(RedisKeys.usage.costRealTotal(keyId))
+        // concurrency (1 zcard)
+        pipeline.zcard(RedisKeys.concurrency.byKey(keyId))
+        // weekly opus cost (1 get)
+        pipeline.get(RedisKeys.usage.opusWeekly(keyId, currentWeek))
+        // rate limit (4 get)
+        pipeline.get(RedisKeys.rateLimit.requests(keyId))
+        pipeline.get(RedisKeys.rateLimit.tokens(keyId))
+        pipeline.get(RedisKeys.rateLimit.cost(keyId))
+        pipeline.get(RedisKeys.rateLimit.windowStart(keyId))
+        // apikey createdAt (1 hget)
+        pipeline.hget(RedisKeys.apiKey.byId(keyId), 'createdAt')
+      }
 
-      statsMap.set(keyId, {
-        usageTotal: usageTotal || {},
-        usageDaily: usageDaily || {},
-        usageMonthly: usageMonthly || {},
-        costStats: {
-          daily: parseFloat(costDaily || 0),
-          monthly: parseFloat(costMonthly || 0),
-          hourly: parseFloat(costHourly || 0),
-          total: parseFloat(costTotal || 0),
-          realTotal: parseFloat(costRealTotal || 0),
-        },
-        concurrency: concurrency || 0,
-        dailyCost: parseFloat(costDaily || 0),
-        weeklyOpusCost: parseFloat(weeklyOpusCost || 0),
-        rateLimit: {
-          requests: parseInt(rateLimitRequests || 0),
-          tokens: parseInt(rateLimitTokens || 0),
-          cost: parseFloat(rateLimitCost || 0),
-          windowStart: rateLimitWindowStart ? parseInt(rateLimitWindowStart) : null,
-        },
-        createdAt: keyData?.createdAt || null,
-      })
+      const results = await pipeline.exec()
+
+      for (let i = 0; i < batch.length; i++) {
+        const keyId = batch[i]
+        const offset = i * FIELDS_PER_KEY
+
+        const [
+          [, usageTotal],
+          [, usageDaily],
+          [, usageMonthly],
+          [, costDaily],
+          [, costMonthly],
+          [, costHourly],
+          [, costTotal],
+          [, costRealTotal],
+          [, concurrency],
+          [, weeklyOpusCost],
+          [, rateLimitRequests],
+          [, rateLimitTokens],
+          [, rateLimitCost],
+          [, rateLimitWindowStart],
+          [, createdAt],
+        ] = results.slice(offset, offset + FIELDS_PER_KEY)
+
+        statsMap.set(keyId, {
+          usageTotal: usageTotal || {},
+          usageDaily: usageDaily || {},
+          usageMonthly: usageMonthly || {},
+          costStats: {
+            daily: parseFloat(costDaily || 0),
+            monthly: parseFloat(costMonthly || 0),
+            hourly: parseFloat(costHourly || 0),
+            total: parseFloat(costTotal || 0),
+            realTotal: parseFloat(costRealTotal || 0),
+          },
+          concurrency: concurrency || 0,
+          dailyCost: parseFloat(costDaily || 0),
+          weeklyOpusCost: parseFloat(weeklyOpusCost || 0),
+          rateLimit: {
+            requests: parseInt(rateLimitRequests || 0),
+            tokens: parseInt(rateLimitTokens || 0),
+            cost: parseFloat(rateLimitCost || 0),
+            windowStart: rateLimitWindowStart ? parseInt(rateLimitWindowStart) : null,
+          },
+          createdAt: createdAt || null,
+        })
+      }
     }
 
     return statsMap
@@ -333,20 +340,20 @@ export const attach = (redisClient) => {
     const client = this.getClientSafe()
     const emptyKey = RedisKeys.emptyMarker(indexKey)
     const reservedIds = new Set([indexKey, emptyKey].map((key) => key.match(extractRegex)?.[1]).filter(Boolean))
-    // 检查是否已标记为空（避免重复 SCAN）
-    const emptyMarker = await client.get(emptyKey)
-    if (emptyMarker === '1') {
-      return []
-    }
+    // 优先 SMEMBERS（99% 非空索引仅 1 次 RTT），空时再查 emptyMarker 避免重复 SCAN
     let ids = await client.smembers(indexKey)
     if (ids && ids.length > 0) {
       return ids.filter((id) => !reservedIds.has(id))
+    }
+    const emptyMarker = await client.get(emptyKey)
+    if (emptyMarker === '1') {
+      return []
     }
     // 回退到 SCAN（仅首次）
     const keys = await this.scanKeys(scanPattern)
     if (keys.length === 0) {
       // 标记为空，避免重复 SCAN（1小时过期，允许新数据写入后重新检测）
-      await client.setex(RedisKeys.emptyMarker(indexKey), TTL.emptyMarker, '1')
+      await client.setex(emptyKey, TTL.emptyMarker, '1')
       return []
     }
     ids = keys
@@ -355,16 +362,56 @@ export const attach = (redisClient) => {
         return match ? match[1] : null
       })
       .filter((id) => id && !reservedIds.has(id))
-    // 建立索引
+    // 建立索引：小集合单次原子 SADD；大集合写入临时键后再原子合并到正式索引，防止分批中途失败留下永久残缺索引
     if (ids.length > 0) {
-      if (indexTtl === null) {
-        await client.sadd(indexKey, ...ids)
+      const CHUNK = 500
+      const assertExecOk = (execResults) => {
+        if (!Array.isArray(execResults)) {
+          throw new Error('Redis transaction failed: empty EXEC response')
+        }
+        for (const [err] of execResults) {
+          if (err) {
+            throw err
+          }
+        }
+      }
+      if (ids.length <= CHUNK) {
+        if (indexTtl === null) {
+          await client.sadd(indexKey, ...ids)
+        } else {
+          assertExecOk(
+            await client
+              .multi()
+              .sadd(indexKey, ...ids)
+              .expire(indexKey, indexTtl)
+              .exec(),
+          )
+        }
       } else {
-        await client
-          .multi()
-          .sadd(indexKey, ...ids)
-          .expire(indexKey, indexTtl)
-          .exec()
+        const tmpKey = RedisKeys.indexRebuildTemp(indexKey, crypto.randomUUID())
+        try {
+          for (let i = 0; i < ids.length; i += CHUNK) {
+            // 每批从创建开始即带 TTL，失败时即使无法 DEL 也会自动回收。
+            assertExecOk(
+              await client
+                .multi()
+                .sadd(tmpKey, ...ids.slice(i, i + CHUNK))
+                .expire(tmpKey, TTL.indexRebuildTemp)
+                .exec(),
+            )
+          }
+          await client.eval(
+            RedisLua.index.publishRebuild,
+            2,
+            indexKey,
+            tmpKey,
+            new Set(ids).size,
+            indexTtl === null ? '' : String(indexTtl),
+          )
+        } catch (error) {
+          await client.del(tmpKey).catch(() => {})
+          throw error
+        }
       }
     }
     return ids

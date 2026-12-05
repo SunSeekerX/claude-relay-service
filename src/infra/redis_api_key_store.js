@@ -511,11 +511,12 @@ export const attach = (redisClient) => {
       if (searchMode === 'exactKey') {
         filteredKeys = exactKeyId ? filteredKeys.filter((k) => k.id === exactKeyId) : []
       } else if (searchMode === 'apiKey') {
-        // apiKey 模式：搜索名称、拥有者，或精确命中完整 Key
+        // apiKey 模式：搜索名称、备注、拥有者，或精确命中完整 Key
         filteredKeys = filteredKeys.filter(
           (k) =>
             (exactKeyId && k.id === exactKeyId) ||
             (k.name && k.name.toLowerCase().includes(lowerSearch)) ||
+            (k.description && k.description.toLowerCase().includes(lowerSearch)) ||
             (k.ownerDisplayName && k.ownerDisplayName.toLowerCase().includes(lowerSearch)),
         )
       } else if (searchMode === 'bindingAccount') {

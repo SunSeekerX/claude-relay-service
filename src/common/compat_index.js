@@ -25,3 +25,5 @@ export * from './compat_account_models.js'
 export * from './compat_tokenizer_path.js'
 // tokenizer state v1: tokenizer_assets.js/readTokenizerState imports legacy applied.json on the first v2 write.
 // Remove this upgrade read after every installed data directory and retained recovery backup uses manifest schema v2.
+// payment operation receipts: applyBalanceChange recognizes pre-receipt applied entries without replaying money.
+// Remove the upgrade branch after all retained applied transactions have matching balanceOperations receipts.

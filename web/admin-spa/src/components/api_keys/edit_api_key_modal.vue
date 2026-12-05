@@ -52,6 +52,27 @@
             </p>
           </div>
 
+          <!-- 备注说明 -->
+          <div>
+            <label
+              class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300 sm:mb-2 sm:text-sm"
+              >备注说明</label
+            >
+            <textarea
+              v-model="form.description"
+              class="form-input w-full resize-y border-transparent text-sm dark:border-transparent dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+              maxlength="500"
+              placeholder="可选，记录客户信息、用途说明等（最多 500 字）"
+              rows="2"
+            />
+            <div
+              class="mt-1 flex items-center justify-between text-sm text-gray-500 dark:text-gray-400"
+            >
+              <span>可用于列表展示与关键字搜索</span>
+              <span class="tabular-nums">{{ form.description.length }}/500</span>
+            </div>
+          </div>
+
           <!-- 服务倍率设置 -->
           <div
             class="rounded-lg border border-purple-200 bg-gradient-to-r from-purple-50 to-indigo-50 p-3 dark:border-purple-700 dark:from-purple-900/20 dark:to-indigo-900/20 sm:p-4"
@@ -1214,6 +1235,7 @@ const createEmptyPayloadRule = () => ({
 const form = reactive({
   relayRouting: { allowedRoutes: [], defaults: {} },
   name: '',
+  description: '',
   serviceRates: {}, // API Key 级别服务倍率
   tokenLimit: '', // 保留用于检测历史数据
   rateLimitWindow: '',
@@ -1405,6 +1427,7 @@ const updateApiKey = async (closeAfter = false) => {
     const data = {
       relayRouting: form.relayRouting,
       name: form.name, // 添加名称字段
+      description: form.description.trim(),
       serviceRates: filteredServiceRates,
       tokenLimit: 0, // 清除历史token限制
       rateLimitWindow:
@@ -1763,6 +1786,7 @@ onMounted(async () => {
   // 使用缓存的账号数据，不自动刷新（用户可点击"刷新账号"按钮手动刷新）
 
   form.name = props.apiKey.name
+  form.description = props.apiKey.description || ''
   form.relayRouting = parseKeyRouting(props.apiKey.relayRouting)
   form.serviceRates = props.apiKey.serviceRates || {}
   enableServiceRates.value = Object.keys(form.serviceRates).length > 0

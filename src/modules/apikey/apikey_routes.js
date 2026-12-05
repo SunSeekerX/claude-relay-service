@@ -17,6 +17,8 @@ import { asyncRoute } from '../../common/route_handler.js'
 import { ok, badRequest, notFound, HttpError, conflict } from '../../common/http_result.js'
 import { parseObjectBody } from '../../common/parse_body.js'
 import { queryCredentialHistory } from './apikey_credential_history.js'
+import { queryGlobalChangeHistory, revokeQuickAddEntry } from './apikey_change_history_service.js'
+import { balanceLedger } from '../payment/payment_balance_ledger.js'
 import {
   getApiKeyStatus,
   isApiKeyDeleted,
@@ -25,6 +27,7 @@ import {
   normalizeStatusFilter,
 } from './apikey_status.js'
 import { looksLikeApiKeySecret, resolveApiKeyBySecret } from './apikey_lookup.js'
+import { notifySecurityAlert } from '../webhook/webhook_alert_service.js'
 export const router = express.Router()
 
 router.get(
@@ -35,14 +38,22 @@ router.get(
 router.post(
   '/api-keys/:keyId/regenerate',
   authenticateAdmin,
-  asyncRoute('更换 Key 失败', (req) => {
+  asyncRoute('更换 Key 失败', async (req) => {
     const { requestId } = parseObjectBody(req.body, '更换 Key')
-    return apiKeyService.regenerateApiKey(req.params.keyId, requestId, {
+    const result = await apiKeyService.regenerateApiKey(req.params.keyId, requestId, {
       kind: 'admin',
       id: req.admin.username,
       name: req.admin.username,
       ip: req.ip,
     })
+    void notifySecurityAlert('admin_key_rotated', {
+      actor: req.admin.username,
+      keyId: req.params.keyId,
+      keyName: result?.name || '',
+      ip: req.ip,
+      reason: '管理员已为 API Key 换发新凭据',
+    }).catch(() => {})
+    return result
   }),
 )
 
@@ -435,6 +446,20 @@ router.get(
       }
     }
 
+    const prepaidKeys = result.items.filter((item) => item.billingMode === 'prepaid')
+    if (prepaidKeys.length > 0) {
+      try {
+        const balanceMap = await balanceLedger.batchGet(prepaidKeys.map((item) => item.id))
+        for (const item of prepaidKeys) {
+          if (balanceMap.has(item.id)) {
+            item.prepaidBalance = balanceMap.get(item.id)
+          }
+        }
+      } catch (error) {
+        logger.warn('Failed to batch read prepaid balances:', error)
+      }
+    }
+
     // 返回分页数据
     const responseData = {
       items: result.items,
@@ -573,7 +598,10 @@ const getApiKeysSortedByCostPrecomputed = async (options) => {
       orderedKeys = exactKeyId ? orderedKeys.filter((k) => k.id === exactKeyId) : []
     } else if (searchMode === 'apiKey') {
       orderedKeys = orderedKeys.filter(
-        (k) => (exactKeyId && k.id === exactKeyId) || (k.name && k.name.toLowerCase().includes(lowerSearch)),
+        (k) =>
+          (exactKeyId && k.id === exactKeyId) ||
+          (k.name && k.name.toLowerCase().includes(lowerSearch)) ||
+          (k.description && k.description.toLowerCase().includes(lowerSearch)),
       )
     } else if (searchMode === 'bindingAccount') {
       orderedKeys = accountNameCacheService.searchByBindingAccount(orderedKeys, lowerSearch)
@@ -690,7 +718,10 @@ const getApiKeysSortedByCostCustom = async (options) => {
       orderedKeys = exactKeyId ? orderedKeys.filter((k) => k.id === exactKeyId) : []
     } else if (searchMode === 'apiKey') {
       orderedKeys = orderedKeys.filter(
-        (k) => (exactKeyId && k.id === exactKeyId) || (k.name && k.name.toLowerCase().includes(lowerSearch)),
+        (k) =>
+          (exactKeyId && k.id === exactKeyId) ||
+          (k.name && k.name.toLowerCase().includes(lowerSearch)) ||
+          (k.description && k.description.toLowerCase().includes(lowerSearch)),
       )
     } else if (searchMode === 'bindingAccount') {
       orderedKeys = accountNameCacheService.searchByBindingAccount(orderedKeys, lowerSearch)
@@ -739,6 +770,47 @@ const getApiKeysSortedByCostCustom = async (options) => {
     availableTags,
   }
 }
+
+// 统一查询全部 API Key 额度与配置变更流水（静态路径需早于 :keyId 路由）
+router.get(
+  '/api-keys/change-history',
+  authenticateAdmin,
+  asyncRoute('获取额度变化记录失败', (req) =>
+    queryGlobalChangeHistory({
+      page: req.query.page ?? 1,
+      pageSize: req.query.pageSize ?? 20,
+      scope: req.query.scope ?? 'quota',
+      action: req.query.action ?? '',
+      source: req.query.source ?? '',
+      direction: req.query.direction ?? '',
+      keyId: req.query.keyId ?? '',
+      operator: req.query.operator ?? '',
+      search: extractSearchFromRequest(req),
+      startTime: req.query.startTime ?? '',
+      endTime: req.query.endTime ?? '',
+      sortOrder: req.query.sortOrder ?? 'desc',
+    }),
+  ),
+)
+
+// 误加额度一键撤回（静态路径需早于 :keyId 路由）
+router.post(
+  '/api-keys/change-history/:entryId/revoke',
+  authenticateAdmin,
+  asyncRoute('撤回增额记录失败', async (req) => {
+    const { entryId } = req.params
+    const { reason = '' } = parseObjectBody(req.body, '撤回增额记录')
+    const operator = req.admin?.username || 'admin'
+    const data = await revokeQuickAddEntry(entryId, {
+      operator,
+      operatorType: 'admin',
+      reason,
+      deductFn: (keyId, amount, options) => apiKeyService.deductTotalCostLimit(keyId, amount, options),
+    })
+    logger.success(`Admin ${operator} revoked add_cost_limit entry ${entryId} for key ${data.keyId}`)
+    return ok(data, '已撤回该笔增额记录')
+  }),
+)
 
 // 获取费用排序索引状态
 router.get(
@@ -1957,6 +2029,52 @@ router.put(
       }
     }
 
+    // 验证操作备注
+    let trimmedReason = ''
+    if (updates.reason !== undefined && updates.reason !== null) {
+      if (typeof updates.reason !== 'string') {
+        throw badRequest('操作备注必须为字符串')
+      }
+      trimmedReason = updates.reason.trim()
+      if (trimmedReason.length > 200) {
+        throw badRequest('操作备注不能超过 200 个字符')
+      }
+    }
+    const historyMeta = trimmedReason ? { reason: trimmedReason } : null
+
+    // 验证相对增减总额度
+    const hasCostDelta =
+      updates.totalCostLimitDelta !== undefined &&
+      updates.totalCostLimitDelta !== null &&
+      updates.totalCostLimitDelta !== ''
+    let costDelta = 0
+    if (hasCostDelta) {
+      if (updates.totalCostLimit !== undefined && updates.totalCostLimit !== null && updates.totalCostLimit !== '') {
+        throw badRequest('不能同时设置固定总额度和相对增减额度')
+      }
+      costDelta = Number(updates.totalCostLimitDelta)
+      if (!Number.isFinite(costDelta) || costDelta === 0) {
+        throw badRequest('相对增减额度必须为非零数字')
+      }
+    }
+
+    // 验证批量延长有效期
+    const hasExtend = updates.extendAmount !== undefined && updates.extendAmount !== null && updates.extendAmount !== ''
+    let extendAmountNum = 0
+    let resolvedExtendUnit = 'days'
+    if (hasExtend) {
+      extendAmountNum = Number(updates.extendAmount)
+      if (!Number.isFinite(extendAmountNum) || extendAmountNum <= 0) {
+        throw badRequest('延长有效期数量必须为大于 0 的数字')
+      }
+      resolvedExtendUnit = updates.extendUnit ?? 'days'
+      if (!['hours', 'days', 'months'].includes(resolvedExtendUnit)) {
+        throw badRequest('延长有效期单位仅支持 hours、days 或 months')
+      }
+    }
+
+    const operator = req.admin?.username || 'admin'
+
     logger.info(`Admin batch editing ${keyIds.length} API keys with updates: ${JSON.stringify(updates)}`)
     logger.debug(`Batch edit keyIds received: ${JSON.stringify(keyIds)}`)
 
@@ -1974,6 +2092,23 @@ router.put(
         if (!currentKey || Object.keys(currentKey).length === 0) {
           results.failedCount++
           results.errors.push(`API key ${keyId} not found`)
+          continue
+        }
+        if (isApiKeyDeleted(currentKey)) {
+          results.failedCount++
+          results.errors.push(`${currentKey.name || keyId}: 已删除的 API Key 无法编辑，请先恢复`)
+          continue
+        }
+        if (hasCostDelta && currentKey.billingMode === 'prepaid') {
+          results.failedCount++
+          results.errors.push(`${currentKey.name || keyId}: 预付费模式 Key 不支持批量相对增减总额度`)
+          continue
+        }
+        if (hasCostDelta && (parseFloat(currentKey.totalCostLimit || 0) || 0) <= 0) {
+          results.failedCount++
+          results.errors.push(
+            `${currentKey.name || keyId}: 总额度为无限制的 Key 不支持批量相对增减总额度（已跳过，避免改为有限额）`,
+          )
           continue
         }
 
@@ -2002,7 +2137,7 @@ router.put(
         if (updates.dailyCostLimit !== undefined) {
           finalUpdates.dailyCostLimit = updates.dailyCostLimit
         }
-        if (updates.totalCostLimit !== undefined) {
+        if (updates.totalCostLimit !== undefined && !hasCostDelta) {
           finalUpdates.totalCostLimit = updates.totalCostLimit
         }
         if (updates.weeklyOpusCostLimit !== undefined) {
@@ -2097,11 +2232,53 @@ router.put(
           }
         }
 
-        // 执行更新
-        await apiKeyService.updateApiKey(keyId, finalUpdates, {
-          operator: req.admin?.username || 'admin',
-          operatorType: 'admin',
-        })
+        // 执行普通字段更新
+        if (Object.keys(finalUpdates).length > 0 || (!hasCostDelta && !hasExtend)) {
+          await apiKeyService.updateApiKey(keyId, finalUpdates, {
+            operator,
+            operatorType: 'admin',
+            source: 'batch_edit',
+            meta: historyMeta,
+          })
+        }
+
+        // 执行相对增减总额度（后付费）
+        if (hasCostDelta) {
+          if (costDelta > 0) {
+            await apiKeyService.addTotalCostLimit(keyId, costDelta, {
+              recordHistory: true,
+              source: 'batch_edit',
+              operator,
+              operatorType: 'admin',
+              meta: historyMeta,
+              rejectUnlimited: true,
+            })
+          } else {
+            await apiKeyService.deductTotalCostLimit(keyId, Math.abs(costDelta), {
+              recordHistory: true,
+              source: 'batch_edit',
+              operator,
+              operatorType: 'admin',
+              meta: historyMeta,
+              rejectDeleted: true,
+              rejectUnlimited: true,
+              rejectZeroDeduct: true,
+            })
+          }
+        }
+
+        // 执行批量延长有效期
+        if (hasExtend) {
+          await apiKeyService.extendExpiry(keyId, extendAmountNum, resolvedExtendUnit, {
+            recordHistory: true,
+            activateIfUnactivated: true,
+            restoreActiveOnExtend: false,
+            operator,
+            operatorType: 'admin',
+            source: 'batch_edit',
+            meta: historyMeta,
+          })
+        }
 
         // 重置配置变更后触发单 Key 回填
         if (finalUpdates.weeklyResetDay !== undefined || finalUpdates.weeklyResetHour !== undefined) {
@@ -2144,6 +2321,7 @@ router.put(
       const relayRouting = req.body?.relayRouting
       const {
         name, // 添加名称字段
+        description, // 备注说明
         tokenLimit,
         concurrencyLimit,
         rateLimitWindow,
@@ -2189,6 +2367,22 @@ router.put(
           throw badRequest('API Key 名称不能超过 100 个字符')
         }
         updates.name = trimmedName
+      }
+
+      // 处理备注说明字段（支持传空字符串清空）
+      if (description !== undefined) {
+        if (description === null) {
+          updates.description = ''
+        } else {
+          if (typeof description !== 'string') {
+            throw badRequest('备注说明必须为字符串')
+          }
+          const trimmedDescription = description.trim()
+          if (trimmedDescription.length > 500) {
+            throw badRequest('备注说明不能超过 500 个字符')
+          }
+          updates.description = trimmedDescription
+        }
       }
 
       if (tokenLimit !== undefined && tokenLimit !== null && tokenLimit !== '') {
@@ -2457,8 +2651,10 @@ router.put(
       await apiKeyService.updateApiKey(keyId, updates, {
         operator: req.admin?.username || 'admin',
         operatorType: 'admin',
+        source: 'edit_key',
         // 仅请求体显式带 isActive 时记禁用/激活流水；改过期时间顺带写 isActive 不记，避免污染
         recordIsActiveHistory: isActive !== undefined,
+        recordExpiryHistory: expiresAt !== undefined,
       })
 
       // 重置配置变更后触发单 Key 回填
@@ -2553,8 +2749,10 @@ router.patch(
       await apiKeyService.updateApiKey(keyId, updates, {
         operator: req.admin?.username || 'admin',
         operatorType: 'admin',
+        source: 'expiration',
         // 仅显式要求解除禁用时记启用流水；单纯改过期时间不触碰 isActive
         recordIsActiveHistory: enableKey === true,
+        recordExpiryHistory: expiresAt !== undefined,
       })
 
       // 更新成功后再记审计日志（区分手动激活 / 仅改过期时间）——失败时不会留下假成功记录
@@ -2575,52 +2773,115 @@ router.patch(
   }),
 )
 
-// 快捷调整 API Key：增加总额度上限 / 延长有效期（合并操作）
+// 快捷调整 API Key：增减总额度上限 / 预付费手工调账 / 延长有效期（合并操作）
 router.post(
   '/api-keys/:keyId/quick-adjust',
   authenticateAdmin,
   asyncRoute('Failed to quick-adjust API key', async (req) => {
     try {
       const { keyId } = req.params
-      const { addCostLimit, extendAmount, extendUnit, enableKey } = parseObjectBody(req.body, '快捷调整 API Key')
+      const { addCostLimit, adjustBalance, extendAmount, extendUnit, enableKey, reason, requestId } = parseObjectBody(
+        req.body,
+        '快捷调整 API Key',
+      )
+      const headerIdempotencyKey =
+        typeof req.get === 'function' ? req.get('Idempotency-Key') : req.headers?.['idempotency-key']
+      const resolvedRequestId =
+        requestId !== undefined && requestId !== null && requestId !== '' ? requestId : headerIdempotencyKey
       if (enableKey !== undefined && typeof enableKey !== 'boolean') {
         throw badRequest('enableKey 必须为布尔值')
       }
+      let trimmedReason = ''
+      if (reason !== undefined && reason !== null) {
+        if (typeof reason !== 'string') {
+          throw badRequest('操作备注必须为字符串')
+        }
+        trimmedReason = reason.trim()
+        if (trimmedReason.length > 200) {
+          throw badRequest('操作备注不能超过 200 个字符')
+        }
+      }
+      const historyMeta = trimmedReason ? { reason: trimmedReason } : null
       const operator = req.admin?.username || 'admin'
       const historyOptions = {
         recordHistory: true,
+        source: 'quick_adjust',
         // 延长有效期默认不解除手动禁用；仅显式传 enableKey=true 时恢复启用
         activateIfUnactivated: true,
         restoreActiveOnExtend: enableKey === true,
         operator,
         operatorType: 'admin',
+        meta: historyMeta,
       }
 
       const keyData = await redis.getApiKey(keyId)
       if (!keyData || Object.keys(keyData).length === 0) {
         throw notFound('API Key 不存在')
       }
+      if (isApiKeyDeleted(keyData)) {
+        throw conflict('该 API Key 已删除，请先恢复后再编辑')
+      }
 
       // 至少要有一项调整
       const wantAddCost = addCostLimit !== undefined && addCostLimit !== null && addCostLimit !== ''
+      const wantAdjustBalance = adjustBalance !== undefined && adjustBalance !== null && adjustBalance !== ''
       const wantExtend = extendAmount !== undefined && extendAmount !== null && extendAmount !== ''
-      if (!wantAddCost && !wantExtend) {
-        throw badRequest('请至少提供增加额度或延长有效期其中一项')
+      if (!wantAddCost && !wantAdjustBalance && !wantExtend) {
+        throw badRequest('请至少提供调整额度、调整余额或延长有效期其中一项')
       }
 
       const result = {}
 
-      // 增加总额度上限（后付费）；预付费 key 的余额走充值，不能改上限
+      // DEC_20261205_163300 预付费支持管理员手工加减余额（必填原因、扣减下限 0），暂不允许切回后付费
+      if (wantAdjustBalance) {
+        if (keyData.billingMode !== 'prepaid') {
+          throw badRequest('该 API Key 为后付费模式，请通过调整额度上限进行修改')
+        }
+        const amount = Number(adjustBalance)
+        if (!Number.isFinite(amount) || amount === 0) {
+          throw badRequest('调账金额必须为非零数字')
+        }
+        if (!trimmedReason) {
+          throw badRequest('预付费手工调账必须填写原因（1~200 字）')
+        }
+        const r = await apiKeyService.adjustPrepaidBalance(keyId, amount, {
+          operator,
+          operatorType: 'admin',
+          reason: trimmedReason,
+          source: 'quick_adjust',
+          requestId: resolvedRequestId,
+        })
+        result.newBalance = r.newBalance
+        result.actualAmount = r.actualAmount
+        result.alreadyApplied = r.alreadyApplied === true
+        result.requestId = r.requestId
+        if (r.actualDeducted !== undefined) {
+          result.actualDeducted = r.actualDeducted
+        }
+      }
+
+      // 后付费增减总额度上限（正数增加，负数扣减）
       if (wantAddCost) {
-        const amount = parseFloat(addCostLimit)
-        if (isNaN(amount) || amount <= 0) {
-          throw badRequest('增加额度必须是大于 0 的数字')
+        const amount = Number(addCostLimit)
+        if (!Number.isFinite(amount) || amount === 0) {
+          throw badRequest('调整额度必须为非零数字')
         }
         if (keyData.billingMode === 'prepaid') {
-          throw badRequest('该 API Key 为预付费模式，请通过充值调整余额，不能修改额度上限')
+          throw badRequest('该 API Key 为预付费模式，请通过预付费手工调账（adjustBalance）调整余额并填写原因')
         }
-        const r = await apiKeyService.addTotalCostLimit(keyId, amount, historyOptions)
-        result.newTotalCostLimit = r.newTotalCostLimit
+        if (amount > 0) {
+          const r = await apiKeyService.addTotalCostLimit(keyId, amount, historyOptions)
+          result.newTotalCostLimit = r.newTotalCostLimit
+        } else {
+          const r = await apiKeyService.deductTotalCostLimit(keyId, Math.abs(amount), {
+            ...historyOptions,
+            rejectDeleted: true,
+            rejectUnlimited: true,
+            rejectZeroDeduct: true,
+          })
+          result.newTotalCostLimit = r.newTotalCostLimit
+          result.actualDeducted = r.actualDeducted
+        }
       }
 
       // 延长有效期
@@ -2639,7 +2900,7 @@ router.post(
         await apiKeyService.updateApiKey(
           keyId,
           { isActive: true },
-          { operator, operatorType: 'admin', recordIsActiveHistory: true },
+          { operator, operatorType: 'admin', source: 'quick_adjust', recordIsActiveHistory: true, meta: historyMeta },
         )
         result.isActive = true
       }
@@ -2668,7 +2929,9 @@ router.get(
 
     const page = parseInt(req.query.page, 10) || 1
     const pageSize = parseInt(req.query.pageSize, 10) || 20
-    const data = await apiKeyService.getChangeHistory(keyId, { page, pageSize })
+    const scope = req.query.scope || 'all'
+    const action = req.query.action || ''
+    const data = await apiKeyService.getChangeHistory(keyId, { page, pageSize, scope, action })
 
     return {
       keyId,
@@ -2925,5 +3188,35 @@ router.delete(
 
     // success 诚实反映结果：一个都没删成功(全失败)时返回 false，避免调用方把"全部失败"误判为成功
     return ok(results, '批量彻底删除完成')
+  }),
+)
+
+// 获取单个 API Key 详情（放于末尾，避免拦截 /api-keys/deleted 等静态路由）
+router.get(
+  '/api-keys/:keyId',
+  authenticateAdmin,
+  asyncRoute('Failed to get API key', async (req) => {
+    const { keyId } = req.params
+    const [apiKey] = await redis.batchGetApiKeys([keyId])
+    if (!apiKey) {
+      throw notFound('API Key 不存在')
+    }
+    const statusNowMs = Date.now()
+    if (apiKey.userId) {
+      const user = await userService.getUserById(apiKey.userId, false).catch(() => null)
+      apiKey.ownerDisplayName = user ? user.displayName || user.username || 'Unknown User' : 'Unknown User'
+    } else {
+      apiKey.ownerDisplayName = apiKey.createdBy === 'admin' ? 'Admin' : apiKey.createdBy || 'Admin'
+    }
+    apiKey.status = getApiKeyStatus(apiKey, statusNowMs)
+    apiKey.isExpired = isApiKeyExpired(apiKey, statusNowMs)
+    if (apiKey.billingMode === 'prepaid') {
+      try {
+        apiKey.prepaidBalance = await balanceLedger.get(apiKey.id)
+      } catch (error) {
+        logger.warn(`Failed to read prepaid balance for key ${apiKey.id}:`, error)
+      }
+    }
+    return apiKey
   }),
 )

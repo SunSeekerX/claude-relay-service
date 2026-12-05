@@ -356,25 +356,16 @@ export const resolveRequestDetailReasoning = (detail = {}) => {
   return createReasoningInfo()
 }
 
-const sanitizeValue = (value, ctx) => {
-  const {
-    keyPath = '',
-    seen,
-    depth = 0,
-    maxDepth = DEFAULT_MAX_DEPTH,
-    maxArrayItems = DEFAULT_MAX_ARRAY_ITEMS,
-    maxStringChars = DEFAULT_MAX_STRING_CHARS,
-  } = ctx
-
+const sanitizeValue = (value, ctx, keyPath = '', depth = 0) => {
   if (value === null || value === undefined) {
     return value
   }
 
   if (typeof value === 'string') {
-    if (SENSITIVE_KEY_PATTERN.test(keyPath)) {
+    if (keyPath && SENSITIVE_KEY_PATTERN.test(keyPath)) {
       return maskSensitiveValue(value)
     }
-    return truncateString(value, maxStringChars)
+    return truncateString(value, ctx.maxStringChars)
   }
 
   if (typeof value === 'number' || typeof value === 'boolean') {
@@ -389,7 +380,7 @@ const sanitizeValue = (value, ctx) => {
     return '[Function]'
   }
 
-  if (depth >= maxDepth) {
+  if (depth >= ctx.maxDepth) {
     if (Array.isArray(value)) {
       return `[Array(${value.length})]`
     }
@@ -397,28 +388,28 @@ const sanitizeValue = (value, ctx) => {
   }
 
   if (typeof value === 'object') {
-    if (seen.has(value)) {
+    if (ctx.seen.has(value)) {
       return '[Circular]'
     }
-    seen.add(value)
+    ctx.seen.add(value)
 
     if (Array.isArray(value)) {
-      const result = value.slice(0, maxArrayItems).map((item, index) =>
-        sanitizeValue(item, {
-          ...ctx,
-          keyPath: `${keyPath}[${index}]`,
-          depth: depth + 1,
-        }),
-      )
+      const limit = value.length < ctx.maxArrayItems ? value.length : ctx.maxArrayItems
+      const result = new Array(limit)
+      const nextDepth = depth + 1
+      for (let index = 0; index < limit; index++) {
+        result[index] = sanitizeValue(value[index], ctx, `${keyPath}[${index}]`, nextDepth)
+      }
 
-      if (value.length > maxArrayItems) {
-        result.push(`...[${value.length - maxArrayItems} more items]`)
+      if (value.length > ctx.maxArrayItems) {
+        result.push(`...[${value.length - ctx.maxArrayItems} more items]`)
       }
 
       return result
     }
 
     const result = {}
+    const nextDepth = depth + 1
     for (const [key, childValue] of Object.entries(value)) {
       const childPath = keyPath ? `${keyPath}.${key}` : key
       if (key === ENCRYPTED_CONTENT_KEY) {
@@ -428,19 +419,15 @@ const sanitizeValue = (value, ctx) => {
 
       if (key === TOOLS_KEY) {
         if (Array.isArray(childValue)) {
-          result[key] = childValue.slice(0, maxArrayItems).map((item) => summarizeToolEntry(item))
+          result[key] = childValue.slice(0, ctx.maxArrayItems).map((item) => summarizeToolEntry(item))
 
-          if (childValue.length > maxArrayItems) {
-            result[key].push(`...[${childValue.length - maxArrayItems} more items]`)
+          if (childValue.length > ctx.maxArrayItems) {
+            result[key].push(`...[${childValue.length - ctx.maxArrayItems} more items]`)
           }
         } else if (childValue && typeof childValue === 'object') {
           result[key] = summarizeToolEntry(childValue)
         } else {
-          result[key] = sanitizeValue(childValue, {
-            ...ctx,
-            keyPath: childPath,
-            depth: depth + 1,
-          })
+          result[key] = sanitizeValue(childValue, ctx, childPath, nextDepth)
         }
         continue
       }
@@ -450,11 +437,7 @@ const sanitizeValue = (value, ctx) => {
         continue
       }
 
-      result[key] = sanitizeValue(childValue, {
-        ...ctx,
-        keyPath: childPath,
-        depth: depth + 1,
-      })
+      result[key] = sanitizeValue(childValue, ctx, childPath, nextDepth)
     }
 
     return result
@@ -464,6 +447,10 @@ const sanitizeValue = (value, ctx) => {
 }
 
 const enforceTotalSize = (snapshot, maxTotalChars = DEFAULT_MAX_TOTAL_CHARS) => {
+  // 无总长度上限时跳过多余的整包 JSON.stringify
+  if (maxTotalChars >= Number.MAX_SAFE_INTEGER) {
+    return snapshot
+  }
   let json
   try {
     json = JSON.stringify(snapshot)
@@ -492,14 +479,17 @@ export const sanitizeRequestBodySnapshot = (body, options = {}) => {
   }
 
   const seen = new WeakSet()
-  const sanitized = sanitizeValue(body, {
-    seen,
-    maxDepth: options.maxDepth || DEFAULT_MAX_DEPTH,
-    maxArrayItems: options.maxArrayItems || DEFAULT_MAX_ARRAY_ITEMS,
-    maxStringChars: options.maxStringChars || DEFAULT_MAX_STRING_CHARS,
-    keyPath: '',
-    depth: 0,
-  })
+  const sanitized = sanitizeValue(
+    body,
+    {
+      seen,
+      maxDepth: options.maxDepth || DEFAULT_MAX_DEPTH,
+      maxArrayItems: options.maxArrayItems || DEFAULT_MAX_ARRAY_ITEMS,
+      maxStringChars: options.maxStringChars || DEFAULT_MAX_STRING_CHARS,
+    },
+    '',
+    0,
+  )
 
   return enforceTotalSize(sanitized, options.maxTotalChars || DEFAULT_MAX_TOTAL_CHARS)
 }

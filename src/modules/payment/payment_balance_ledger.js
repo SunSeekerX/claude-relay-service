@@ -1,6 +1,8 @@
 import { redis } from '../../infra/redis.js'
 import { RedisKeys, LIMITS } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
+import { badRequest, conflict, notFound } from '../../common/http_result.js'
+import { createChangeHistoryRecord, changeHistoryWriteArgs } from '../apikey/apikey_change_history_service.js'
 // 预付费余额账本（出站端口的 Redis 实现）。
 //
 // 【方案A：余额是派生值，用量账本是真相源】
@@ -34,44 +36,130 @@ class BalanceLedger {
 
   // 派生余额 =(充值累计 − 退款累计) − max(0, 已消费 − prepaid 基线)
   async get(keyId) {
-    const [credit, refunded, baseline, consumed] = await Promise.all([
-      redis.client.get(CREDIT(keyId)),
-      redis.client.get(REFUNDED(keyId)),
-      redis.client.get(BASELINE(keyId)),
-      this._consumed(keyId),
-    ])
+    let credit
+    let refunded
+    let baseline
+    let consumed
+    if (typeof redis.client?.mget === 'function') {
+      const [c, r, b, u] = await redis.client.mget(
+        CREDIT(keyId),
+        REFUNDED(keyId),
+        BASELINE(keyId),
+        RedisKeys.usage.costTotal(keyId),
+      )
+      credit = c
+      refunded = r
+      baseline = b
+      consumed = parseFloat(u || 0)
+    } else {
+      ;[credit, refunded, baseline, consumed] = await Promise.all([
+        redis.client.get(CREDIT(keyId)),
+        redis.client.get(REFUNDED(keyId)),
+        redis.client.get(BASELINE(keyId)),
+        this._consumed(keyId),
+      ])
+    }
     const net = parseFloat(credit || 0) - parseFloat(refunded || 0)
     const used = Math.max(0, consumed - parseFloat(baseline || 0))
     return round6(net - used)
   }
 
-  // 转 prepaid 时记消费基线（首次，SET NX 幂等）：之后只算基线后的消费
-  async setBaselineIfAbsent(keyId) {
-    const consumed = await this._consumed(keyId)
-    await redis.client.set(BASELINE(keyId), String(consumed), 'NX')
+  // 批量读取派生余额（单次 Redis pipeline，避免分页列表 N×4 RTT）
+  async batchGet(keyIds = []) {
+    const uniqueIds = [...new Set((keyIds || []).filter(Boolean))]
+    const result = new Map()
+    if (uniqueIds.length === 0) {
+      return result
+    }
+
+    if (typeof redis.client?.pipeline !== 'function') {
+      await Promise.all(
+        uniqueIds.map(async (keyId) => {
+          result.set(keyId, await this.get(keyId))
+        }),
+      )
+      return result
+    }
+
+    const pipeline = redis.client.pipeline()
+    for (const keyId of uniqueIds) {
+      pipeline.get(CREDIT(keyId))
+      pipeline.get(REFUNDED(keyId))
+      pipeline.get(BASELINE(keyId))
+      pipeline.get(RedisKeys.usage.costTotal(keyId))
+    }
+
+    const rows = await pipeline.exec()
+    for (let i = 0; i < uniqueIds.length; i += 1) {
+      const base = i * 4
+      const [err0, credit] = rows[base] || []
+      const [err1, refunded] = rows[base + 1] || []
+      const [err2, baseline] = rows[base + 2] || []
+      const [err3, consumed] = rows[base + 3] || []
+      if (err0 || err1 || err2 || err3) {
+        continue
+      }
+      const net = parseFloat(credit || 0) - parseFloat(refunded || 0)
+      const used = Math.max(0, parseFloat(consumed || 0) - parseFloat(baseline || 0))
+      result.set(uniqueIds[i], round6(net - used))
+    }
+    return result
   }
 
-  // 充值入账：累加 credit（幂等 refId=订单id）。返回入账后派生余额。
-  async credit(keyId, amount, refId, meta = {}) {
-    const tx = JSON.stringify({
-      type: 'credit',
-      amount,
-      refId,
-      at: new Date().toISOString(),
-      ...meta,
-    })
-    await redis.client.eval(
-      RedisLua.payment.addIdempotent,
-      3,
-      CREDIT(keyId),
-      APPLIED(keyId),
-      TX(keyId),
-      String(amount),
-      refId,
-      tx,
-      String(TX_MAX),
-    )
-    return this.get(keyId)
+  async applyChange(keyId, amount, refId, { fingerprint, history, meta = {}, allowPrepaidSwitch = false }) {
+    const record = createChangeHistoryRecord(keyId, history)
+    const historyArgs = changeHistoryWriteArgs(record)
+    const raw = await redis
+      .getClientSafe()
+      .eval(
+        RedisLua.payment.applyBalanceChange,
+        12,
+        CREDIT(keyId),
+        REFUNDED(keyId),
+        BASELINE(keyId),
+        RedisKeys.usage.costTotal(keyId),
+        APPLIED(keyId),
+        TX(keyId),
+        REVERSED(keyId),
+        RedisKeys.apiKey.byId(keyId),
+        RedisKeys.payment.balanceOperations(keyId),
+        RedisKeys.apiKey.changeHistory(keyId),
+        RedisKeys.apiKey.changeHistoryIndex,
+        RedisKeys.apiKey.changeHistoryItems,
+        String(amount),
+        refId,
+        fingerprint,
+        ...historyArgs,
+        String(TX_MAX),
+        allowPrepaidSwitch ? '1' : '0',
+        JSON.stringify(meta),
+      )
+    const result = JSON.parse(raw)
+    if (result.status === 'IDEMPOTENCY_CONFLICT') {
+      throw conflict('该请求编号已用于不同的调账参数，请核对原操作')
+    }
+    if (result.status === 'LEGACY_RESULT_UNAVAILABLE') {
+      throw conflict('该请求已执行，但旧交易明细已不可用，请核对账本；不会重复调账')
+    }
+    if (result.status === 'NOT_FOUND') {
+      throw notFound('API Key 不存在')
+    }
+    if (result.status === 'DELETED') {
+      throw conflict('该 API Key 已删除，请先恢复后再编辑')
+    }
+    if (result.status === 'NOT_PREPAID') {
+      throw badRequest('该 API Key 不是预付费模式')
+    }
+    if (result.status === 'INSUFFICIENT_BALANCE') {
+      throw badRequest('当前预付费余额不足，无可扣减金额')
+    }
+    if (result.status === 'INVALID_AMOUNT') {
+      throw badRequest('调账金额超出有效范围')
+    }
+    if (result.status !== 'OK') {
+      throw new Error(`Failed to apply balance operation: ${result.status}`)
+    }
+    return result
   }
 
   // 退款回收：执行时在 Lua 内按【当前】派生余额原子裁剪（防快照过时超退），幂等 refId=订单id:refund，

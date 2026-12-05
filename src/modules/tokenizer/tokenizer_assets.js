@@ -45,16 +45,30 @@ export const containedAssetPath = (root, relative) => {
   return result
 }
 
+const jsonFileCache = new Map()
+
 export const readTokenizerJson = async (filename, fallback = undefined) => {
   try {
     const stat = await fs.stat(filename)
     if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
       throw new Error('词表清单类型或大小无效')
     }
-    return JSON.parse(await fs.readFile(filename, 'utf8'))
+    const cached = jsonFileCache.get(filename)
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.value
+    }
+    const value = JSON.parse(await fs.readFile(filename, 'utf8'))
+    if (jsonFileCache.size >= 32) {
+      jsonFileCache.clear()
+    }
+    jsonFileCache.set(filename, { mtimeMs: stat.mtimeMs, size: stat.size, value })
+    return value
   } catch (error) {
-    if (error.code === 'ENOENT' && fallback !== undefined) {
-      return fallback
+    if (error.code === 'ENOENT') {
+      jsonFileCache.delete(filename)
+      if (fallback !== undefined) {
+        return fallback
+      }
     }
     throw error
   }

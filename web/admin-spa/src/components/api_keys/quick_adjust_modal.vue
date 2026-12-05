@@ -36,8 +36,19 @@
           <div
             class="rounded-lg border border-blue-200 bg-blue-50 p-4 dark:border-blue-900/40 dark:bg-blue-900/20"
           >
-            <h4 class="mb-2 font-semibold text-gray-800 dark:text-gray-200">{{ apiKey.name }}</h4>
-            <p class="text-sm text-gray-600 dark:text-gray-400">
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <h4 class="font-semibold text-gray-800 dark:text-gray-200">{{ apiKey.name }}</h4>
+              <span
+                v-if="isPrepaid"
+                class="rounded bg-teal-100 px-2 py-0.5 text-sm font-medium text-teal-700 dark:bg-teal-900/40 dark:text-teal-300"
+              >
+                预付费
+              </span>
+            </div>
+            <p v-if="isPrepaid" class="text-sm text-gray-600 dark:text-gray-400">
+              当前预付费余额：{{ currentPrepaidBalanceText }}
+            </p>
+            <p v-else class="text-sm text-gray-600 dark:text-gray-400">
               当前总额度：{{ currentTotalCostLimitText }}
             </p>
             <p class="mt-1 text-sm text-gray-600 dark:text-gray-400">
@@ -45,48 +56,180 @@
             </p>
           </div>
 
-          <!-- 增加总额度 -->
-          <div>
-            <label class="mb-3 block text-sm font-semibold text-gray-700 dark:text-gray-300">
-              增加总额度 (美元)
-            </label>
-            <div
-              v-if="isPrepaid"
-              class="rounded-lg bg-gray-50 p-3 text-sm text-gray-500 dark:bg-gray-700/50 dark:text-gray-400"
-            >
-              此 API Key 为预付费模式，请通过充值调整余额，无法在此修改额度上限
-            </div>
-            <div v-else class="space-y-3">
-              <div class="flex flex-wrap gap-2">
+          <!-- 预付费手工调账 -->
+          <div v-if="isPrepaid" class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <label class="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                预付费余额调账 (美元)
+              </label>
+              <div class="inline-flex rounded-lg border border-gray-200 p-0.5 dark:border-gray-600">
                 <button
-                  v-for="amount in costPresets"
-                  :key="amount"
-                  class="rounded-lg bg-gray-100 px-3 py-1 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                  class="rounded-md px-2.5 py-1 text-sm font-medium transition-colors"
+                  :class="
+                    adjustDirection === 'add'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700'
+                  "
                   type="button"
-                  @click="form.addCostLimit = String(amount)"
+                  @click="setAdjustDirection('add')"
                 >
-                  +${{ amount }}
+                  增加余额 (+)
                 </button>
                 <button
-                  class="rounded-lg bg-gray-100 px-3 py-1 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                  class="rounded-md px-2.5 py-1 text-sm font-medium transition-colors"
+                  :class="
+                    adjustDirection === 'deduct'
+                      ? 'bg-rose-600 text-white'
+                      : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700'
+                  "
                   type="button"
-                  @click="form.addCostLimit = ''"
+                  @click="setAdjustDirection('deduct')"
                 >
-                  清空
+                  扣减余额 (-)
                 </button>
               </div>
-              <input
-                v-model="form.addCostLimit"
-                class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
-                min="0"
-                placeholder="留空表示不调整额度"
-                step="0.01"
-                type="number"
-              />
-              <p v-if="newTotalCostLimitText" class="text-sm text-green-600 dark:text-green-400">
-                调整后总额度：{{ newTotalCostLimitText }}
-              </p>
             </div>
+
+            <div class="flex flex-wrap gap-2">
+              <button
+                v-for="amount in costPresets"
+                :key="amount"
+                class="rounded-lg px-3 py-1 text-sm font-medium transition-colors"
+                :class="
+                  adjustDirection === 'deduct'
+                    ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-900/30 dark:text-rose-300 dark:hover:bg-rose-900/50'
+                    : 'bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600'
+                "
+                type="button"
+                @click="applyBalancePreset(amount)"
+              >
+                {{ adjustDirection === 'deduct' ? `-$${amount}` : `+$${amount}` }}
+              </button>
+              <button
+                class="rounded-lg bg-gray-100 px-3 py-1 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                type="button"
+                @click="form.adjustBalance = ''"
+              >
+                清空
+              </button>
+            </div>
+
+            <input
+              v-model="form.adjustBalance"
+              class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+              :placeholder="
+                adjustDirection === 'deduct'
+                  ? '输入扣减金额（可直接输入负数如 -20）'
+                  : '留空表示不调整余额（支持正负数）'
+              "
+              step="0.01"
+              type="number"
+            />
+
+            <p v-if="prepaidPreviewText" class="text-sm" :class="prepaidPreviewClass">
+              {{ prepaidPreviewText }}
+            </p>
+
+            <div>
+              <label class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300">
+                调账原因
+                <span class="text-red-500">*</span>
+              </label>
+              <input
+                v-model="form.reason"
+                class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+                maxlength="200"
+                placeholder="请填写手工调账原因（必填，最多 200 字）"
+                type="text"
+              />
+            </div>
+
+            <p
+              class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-sm text-teal-800 dark:border-teal-800/60 dark:bg-teal-900/20 dark:text-teal-200"
+            >
+              <i class="i-lucide-info mr-1" />
+              预付费模式暂不支持切回后付费，扣减下限为 0。
+            </p>
+          </div>
+
+          <!-- 后付费调整总额度 -->
+          <div v-else class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <label class="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                调整总额度 (美元)
+              </label>
+              <div class="inline-flex rounded-lg border border-gray-200 p-0.5 dark:border-gray-600">
+                <button
+                  class="rounded-md px-2.5 py-1 text-sm font-medium transition-colors"
+                  :class="
+                    adjustDirection === 'add'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700'
+                  "
+                  type="button"
+                  @click="setAdjustDirection('add')"
+                >
+                  增加 (+)
+                </button>
+                <button
+                  class="rounded-md px-2.5 py-1 text-sm font-medium transition-colors"
+                  :class="
+                    adjustDirection === 'deduct'
+                      ? 'bg-rose-600 text-white'
+                      : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700'
+                  "
+                  type="button"
+                  @click="setAdjustDirection('deduct')"
+                >
+                  扣减 (-)
+                </button>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap gap-2">
+              <button
+                v-for="amount in costPresets"
+                :key="amount"
+                class="rounded-lg px-3 py-1 text-sm font-medium transition-colors"
+                :class="
+                  adjustDirection === 'deduct'
+                    ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-900/30 dark:text-rose-300 dark:hover:bg-rose-900/50'
+                    : 'bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600'
+                "
+                type="button"
+                @click="applyCostPreset(amount)"
+              >
+                {{ adjustDirection === 'deduct' ? `-$${amount}` : `+$${amount}` }}
+              </button>
+              <button
+                class="rounded-lg bg-gray-100 px-3 py-1 text-sm font-medium hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                type="button"
+                @click="form.addCostLimit = ''"
+              >
+                清空
+              </button>
+            </div>
+            <input
+              v-model="form.addCostLimit"
+              class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+              :placeholder="
+                adjustDirection === 'deduct'
+                  ? '输入扣减金额（或直接输入负数如 -50）'
+                  : '留空表示不调整额度（支持正负数）'
+              "
+              step="0.01"
+              type="number"
+            />
+            <p v-if="costLimitPreviewText" class="text-sm" :class="costLimitPreviewClass">
+              {{ costLimitPreviewText }}
+            </p>
+            <p
+              v-if="adjustDirection === 'deduct' || (resolvedCostDelta !== null && resolvedCostDelta < 0)"
+              class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200"
+            >
+              <i class="i-lucide-triangle-alert mr-1" />
+              未消费的 Key 不可扣减至 $0（0 代表无限制），如需停用请直接禁用该 Key；已消费 Key 最低扣至已用额度。
+            </p>
           </div>
 
           <!-- 延长有效期 -->
@@ -137,6 +280,20 @@
             </div>
           </div>
 
+          <!-- 后付费可选操作备注 -->
+          <div v-if="!isPrepaid">
+            <label class="mb-1.5 block text-sm font-semibold text-gray-700 dark:text-gray-300">
+              操作备注 (可选)
+            </label>
+            <input
+              v-model="form.reason"
+              class="form-input w-full border-transparent dark:border-transparent dark:bg-gray-700 dark:text-gray-200 dark:placeholder-gray-400"
+              maxlength="200"
+              placeholder="可选，记录本次调整原因（最多 200 字）"
+              type="text"
+            />
+          </div>
+
           <div
             v-if="!currentIsActive"
             class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200"
@@ -159,7 +316,7 @@
         <div class="flex shrink-0 items-center gap-2 border-t border-gray-200 pt-3 dark:border-gray-700">
           <DialogSaveActions
             class="w-full"
-            :disabled="!canSaveCost && !canSaveExpiry"
+            :disabled="!canSubmit"
             :loading="saving"
             @cancel="requestClose"
             @save="save"
@@ -171,10 +328,11 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
 import { registerModalEscape } from '@/libs/modal_escape'
+import { formatBalance, formatNumberTrimmed } from '@/libs/api_key_change_history'
 import { showToast, formatDateTime } from '@/libs/tools'
 import * as httpApis from '@/libs/http_apis'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
@@ -187,6 +345,14 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['close', 'success'])
+
+const round6 = (value) => Math.round(value * 1e6) / 1e6
+const generateAdjustRequestId = () => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`
+}
 
 // 弹窗动画：挂载后置 visible 触发进入，关闭时先播退出动画再通知父级卸载
 const visible = ref(false)
@@ -213,7 +379,9 @@ const loadPresets = async () => {
   presetsLoading.value = true
   presetsError.value = ''
   try {
-    const response = await httpApis.getApiKeyQuickAdjustSettingsApi({ signal: presetsController.signal })
+    const response = await httpApis.getApiKeyQuickAdjustSettingsApi({
+      signal: presetsController.signal
+    })
     if (presetsController.signal.aborted) return
     if (!isOk(response)) throw new Error(msgOf(response, '加载快捷选项失败'))
     costPresets.value = response.data.costPresets
@@ -237,37 +405,142 @@ const extendUnitOptions = [
   { value: 'months', label: '月' }
 ]
 
+const adjustDirection = ref('add') // 'add' | 'deduct'
+const adjustRequestId = ref(generateAdjustRequestId())
+
 const form = reactive({
   addCostLimit: '',
+  adjustBalance: '',
   extendAmount: '',
   extendUnit: 'days',
-  enableKey: false
+  enableKey: false,
+  reason: ''
 })
+
+// 修改预付费调账参数时生成新的幂等 requestId；提交失败时不改动表单从而复用同一个 requestId 安全重试
+watch(
+  [() => form.adjustBalance, () => form.reason, () => adjustDirection.value, () => props.apiKey.id],
+  () => {
+    adjustRequestId.value = generateAdjustRequestId()
+  }
+)
 
 // 当前值用本地 ref 跟踪，保存成功后就地更新（dialog 不关闭）
 const currentTotalCostLimit = ref(parseFloat(props.apiKey.totalCostLimit || 0))
+const initialPrepaidBalance = Number(props.apiKey.prepaidBalance)
+const currentPrepaidBalance = ref(
+  props.apiKey.prepaidBalance !== undefined &&
+    props.apiKey.prepaidBalance !== null &&
+    props.apiKey.prepaidBalance !== '' &&
+    Number.isFinite(initialPrepaidBalance)
+    ? initialPrepaidBalance
+    : null
+)
 const currentExpiresAt = ref(props.apiKey.expiresAt || '')
 const currentIsActive = ref(props.apiKey.isActive === true || props.apiKey.isActive === 'true')
 
-// 预付费 key 不能改额度上限
+// DEC_20261205_163300 预付费支持管理员手工加减余额（必填原因、扣减下限 0），暂不允许切回后付费
 const isPrepaid = computed(() => props.apiKey.billingMode === 'prepaid')
 
-// 当前总额度文案
 const currentTotalCostLimitText = computed(() =>
-  currentTotalCostLimit.value > 0 ? `$${currentTotalCostLimit.value}` : '无限制'
+  currentTotalCostLimit.value > 0 ? `$${formatNumberTrimmed(currentTotalCostLimit.value)}` : '无限制'
 )
 
-// 当前过期时间文案
+const currentPrepaidBalanceText = computed(() =>
+  currentPrepaidBalance.value !== null ? formatBalance(currentPrepaidBalance.value) : '调账后更新'
+)
+
 const currentExpiresAtText = computed(() =>
   currentExpiresAt.value ? formatExpireDate(currentExpiresAt.value) : '永不过期'
 )
 
-// 调整后总额度文案
-const newTotalCostLimitText = computed(() => {
-  const add = parseFloat(form.addCostLimit)
-  if (isPrepaid.value || isNaN(add) || add <= 0) return ''
-  return `$${currentTotalCostLimit.value + add}`
+const resolveSignedAmount = (rawValue) => {
+  const raw = String(rawValue ?? '').trim()
+  if (!raw) return null
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num === 0) return null
+  if (raw.startsWith('-')) return round6(num)
+  return round6(adjustDirection.value === 'deduct' ? -Math.abs(num) : Math.abs(num))
+}
+
+const resolvedCostDelta = computed(() =>
+  isPrepaid.value ? null : resolveSignedAmount(form.addCostLimit)
+)
+
+const resolvedBalanceDelta = computed(() =>
+  isPrepaid.value ? resolveSignedAmount(form.adjustBalance) : null
+)
+
+const setAdjustDirection = (dir) => {
+  adjustDirection.value = dir
+  const field = isPrepaid.value ? 'adjustBalance' : 'addCostLimit'
+  const raw = String(form[field] ?? '').trim()
+  const num = Number(raw)
+  if (raw && Number.isFinite(num) && num !== 0) {
+    form[field] = dir === 'deduct' ? String(-Math.abs(num)) : String(Math.abs(num))
+  }
+}
+
+const applyCostPreset = (amount) => {
+  form.addCostLimit = adjustDirection.value === 'deduct' ? String(-amount) : String(amount)
+}
+
+const applyBalancePreset = (amount) => {
+  form.adjustBalance = adjustDirection.value === 'deduct' ? String(-amount) : String(amount)
+}
+
+const isDeductUnlimitedBlocked = computed(
+  () =>
+    !isPrepaid.value &&
+    resolvedCostDelta.value !== null &&
+    resolvedCostDelta.value < 0 &&
+    currentTotalCostLimit.value <= 0
+)
+
+const costLimitPreviewText = computed(() => {
+  const delta = resolvedCostDelta.value
+  if (delta === null) return ''
+  if (delta > 0) {
+    return `调整后总额度：$${formatNumberTrimmed(round6(currentTotalCostLimit.value + delta))}`
+  }
+  if (currentTotalCostLimit.value <= 0) {
+    return '当前总额度为无限制，无法快捷扣减，请在编辑中设置具体额度'
+  }
+  const next = round6(currentTotalCostLimit.value + delta)
+  if (next <= 0) {
+    return '未消费的 Key 不可扣减至 $0（0 代表无限制），请保留大于 $0 的限额或直接禁用该 Key；已消费 Key 最低扣至已用额度'
+  }
+  return `预计调整后总额度：$${formatNumberTrimmed(next)}（受已用额度保护，未消费 Key 不可扣减至 $0）`
 })
+
+const costLimitPreviewClass = computed(() => {
+  if (isDeductUnlimitedBlocked.value) return 'text-red-600 dark:text-red-400'
+  if (resolvedCostDelta.value !== null && resolvedCostDelta.value < 0) {
+    return 'text-amber-600 dark:text-amber-400'
+  }
+  return 'text-green-600 dark:text-green-400'
+})
+
+const prepaidPreviewText = computed(() => {
+  const delta = resolvedBalanceDelta.value
+  if (delta === null) return ''
+  if (currentPrepaidBalance.value === null) {
+    return delta > 0
+      ? `将手工入账 +$${formatNumberTrimmed(delta)}`
+      : `将尝试扣减 -$${formatNumberTrimmed(Math.abs(delta))}（扣减下限为 0）`
+  }
+  const next = round6(currentPrepaidBalance.value + delta)
+  if (delta < 0 && next <= 0) {
+    return '预计调账后余额：$0（扣减下限为 0，最多扣至当前可用余额）'
+  }
+  return `预计调账后余额：${formatBalance(next)}`
+})
+
+const prepaidPreviewClass = computed(() =>
+  resolvedBalanceDelta.value !== null && resolvedBalanceDelta.value < 0
+    ? 'text-amber-600 dark:text-amber-400'
+    : 'text-green-600 dark:text-green-400'
+)
 
 // 实际延长数量/单位
 const extendResolved = computed(() => {
@@ -293,9 +566,17 @@ const newExpiresAtText = computed(() => {
   return formatExpireDate(new Date(base.getTime() + ms).toISOString())
 })
 
-// 额度/有效期各自的可保存条件
-const canSaveCost = computed(() => !isPrepaid.value && parseFloat(form.addCostLimit) > 0)
+// 额度 / 预付费余额 / 有效期各自的可保存条件
+const canSaveCost = computed(
+  () => !isPrepaid.value && resolvedCostDelta.value !== null && !isDeductUnlimitedBlocked.value
+)
+const canSavePrepaidBalance = computed(
+  () => isPrepaid.value && resolvedBalanceDelta.value !== null && form.reason.trim().length > 0
+)
 const canSaveExpiry = computed(() => extendResolved.value !== null)
+const canSubmit = computed(
+  () => canSaveCost.value || canSavePrepaidBalance.value || canSaveExpiry.value
+)
 
 const applyExtendPreset = (days) => {
   form.extendAmount = String(days)
@@ -304,27 +585,39 @@ const applyExtendPreset = (days) => {
 
 const formatExpireDate = (dateString) => formatDateTime(dateString) || ''
 
-// 保存额度：成功后就地更新当前值、清空输入，不关闭 dialog；只回传本条变更给父级就地 patch
+// 保存后付费总额度增减：成功后就地更新当前值、清空输入，不关闭 dialog
 const saveCost = async (enableKey = false) => {
-  if (!canSaveCost.value) return
+  if (!canSaveCost.value) return false
   try {
+    const delta = resolvedCostDelta.value
     const body = {
-      addCostLimit: parseFloat(form.addCostLimit)
+      addCostLimit: delta
+    }
+    const trimmedReason = form.reason.trim()
+    if (trimmedReason) {
+      body.reason = trimmedReason
     }
     if (enableKey) {
       body.enableKey = true
     }
     const result = await httpApis.quickAdjustApiKeyApi(props.apiKey.id, body)
     if (isOk(result)) {
-      // 管理信封 data 在 result.data，禁止读顶层 newXxx
       const payload = dataOf(result, {}) || {}
       currentTotalCostLimit.value = payload.newTotalCostLimit
       form.addCostLimit = ''
+      if (!canSaveExpiry.value) {
+        form.reason = ''
+      }
       if (payload.isActive === true) {
         currentIsActive.value = true
         form.enableKey = false
       }
-      showToast('额度已增加', 'success')
+      if (delta > 0) {
+        showToast(`额度已增加 $${formatNumberTrimmed(delta)}`, 'success')
+      } else {
+        const deducted = payload.actualDeducted ?? Math.abs(delta)
+        showToast(`额度已扣减 $${formatNumberTrimmed(deducted)}`, 'success')
+      }
       emit('success', {
         keyId: props.apiKey.id,
         totalCostLimit: payload.newTotalCostLimit,
@@ -335,18 +628,77 @@ const saveCost = async (enableKey = false) => {
       showToast(msgOf(result, '保存失败'), 'error')
     }
   } catch (error) {
-    showToast('保存失败', 'error')
+    showToast(error?.message || '保存失败', 'error')
+  }
+  return false
+}
+
+// 保存预付费余额手工调账
+const savePrepaidBalance = async (enableKey = false) => {
+  if (!isPrepaid.value || resolvedBalanceDelta.value === null) return false
+  const trimmedReason = form.reason.trim()
+  if (!trimmedReason) {
+    showToast('请填写预付费调账原因', 'warning')
+    return false
+  }
+  try {
+    const delta = resolvedBalanceDelta.value
+    const body = {
+      adjustBalance: delta,
+      reason: trimmedReason,
+      requestId: adjustRequestId.value
+    }
+    if (enableKey) {
+      body.enableKey = true
+    }
+    const result = await httpApis.quickAdjustApiKeyApi(props.apiKey.id, body)
+    if (isOk(result)) {
+      const payload = dataOf(result, {}) || {}
+      if (payload.newBalance !== undefined) {
+        currentPrepaidBalance.value = payload.newBalance
+      }
+      form.adjustBalance = ''
+      if (!canSaveExpiry.value) {
+        form.reason = ''
+      }
+      adjustRequestId.value = generateAdjustRequestId()
+      if (payload.isActive === true) {
+        currentIsActive.value = true
+        form.enableKey = false
+      }
+      const actual = Number(payload.actualAmount ?? delta)
+      showToast(
+        actual > 0
+          ? `预付费余额已增加 $${formatNumberTrimmed(actual)}`
+          : `预付费余额已扣减 $${formatNumberTrimmed(Math.abs(actual))}`,
+        'success'
+      )
+      emit('success', {
+        keyId: props.apiKey.id,
+        prepaidBalance: payload.newBalance,
+        isActive: payload.isActive
+      })
+      return true
+    } else {
+      showToast(msgOf(result, '保存失败'), 'error')
+    }
+  } catch (error) {
+    showToast(error?.message || '保存失败', 'error')
   }
   return false
 }
 
 // 保存有效期：成功后就地更新当前值、重置选择，不关闭 dialog；只回传本条变更给父级就地 patch
 const saveExpiry = async (enableKey = false) => {
-  if (!canSaveExpiry.value) return
+  if (!canSaveExpiry.value) return false
   try {
     const body = {
       extendAmount: extendResolved.value.amount,
       extendUnit: extendResolved.value.unit
+    }
+    const trimmedReason = form.reason.trim()
+    if (trimmedReason) {
+      body.reason = trimmedReason
     }
     if (enableKey) {
       body.enableKey = true
@@ -356,6 +708,7 @@ const saveExpiry = async (enableKey = false) => {
       const payload = dataOf(result, {}) || {}
       currentExpiresAt.value = payload.newExpiresAt
       form.extendAmount = ''
+      form.reason = ''
       if (payload.isActive === true) {
         currentIsActive.value = true
         form.enableKey = false
@@ -373,20 +726,30 @@ const saveExpiry = async (enableKey = false) => {
       showToast(msgOf(result, '保存失败'), 'error')
     }
   } catch (error) {
-    showToast('保存失败', 'error')
+    showToast(error?.message || '保存失败', 'error')
   }
   return false
 }
 
 const save = async (closeAfter = false) => {
-  if (!canSaveCost.value && !canSaveExpiry.value) {
-    showToast('请先输入要调整的额度或有效期', 'warning')
+  if (isPrepaid.value && resolvedBalanceDelta.value !== null && !form.reason.trim()) {
+    showToast('预付费手工调账必须填写原因', 'warning')
+    return
+  }
+  if (!canSubmit.value) {
+    showToast('请先输入要调整的额度、余额或有效期', 'warning')
     return
   }
   saving.value = true
   try {
     const shouldEnable = !currentIsActive.value && form.enableKey
     if (canSaveCost.value && !(await saveCost(shouldEnable && !canSaveExpiry.value))) return
+    if (
+      canSavePrepaidBalance.value &&
+      !(await savePrepaidBalance(shouldEnable && !canSaveExpiry.value))
+    ) {
+      return
+    }
     if (canSaveExpiry.value && !(await saveExpiry(shouldEnable))) return
     if (closeAfter) visible.value = false
   } finally {

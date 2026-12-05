@@ -238,10 +238,11 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, onUnmounted, watch } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
 import {
   formatLocalDateTime,
   toStoreDateTime,
@@ -319,6 +320,30 @@ const quickOptions = [
 // 计算最小日期时间
 const minDateTime = computed(() => toStoreDateTime(new Date(Date.now() + 60_000)))
 
+// 初始化表单（需定义在 immediate watcher 之前，避免懒挂载首次打开触发 TDZ）
+const initializeForm = () => {
+  saving.value = false
+  localForm.enableKey = false
+
+  if (props.apiKey?.expiresAt) {
+    localForm.expireDuration = 'custom'
+    localForm.customExpireDate = toStoreDateTime(props.apiKey.expiresAt)
+    localForm.expiresAt = props.apiKey.expiresAt
+  } else {
+    localForm.expireDuration = ''
+    localForm.customExpireDate = ''
+    localForm.expiresAt = null
+  }
+}
+
+let releaseEsc = null
+const clearEsc = () => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+}
+
 // 当 Key 状态在弹窗保持打开期间恢复为启用时，重置恢复勾选框
 watch(
   () => props.apiKey?.isActive,
@@ -329,14 +354,24 @@ watch(
   }
 )
 
-// 监听显示状态，初始化表单
+// 监听显示状态，初始化表单并管理 ESC 关闭监听（immediate 兼容父组件 v-if 懒挂载首次打开）
 watch(
   () => props.show,
   (newVal) => {
     if (newVal) {
+      if (!releaseEsc) {
+        releaseEsc = registerModalEscape(() => {
+          if (saving.value) return false
+          emit('close')
+          return true
+        })
+      }
       initializeForm()
+    } else {
+      clearEsc()
     }
-  }
+  },
+  { immediate: true }
 )
 
 // 监听 apiKey 变化，重新初始化
@@ -349,21 +384,7 @@ watch(
   }
 )
 
-// 初始化表单
-const initializeForm = () => {
-  saving.value = false
-  localForm.enableKey = false
-
-  if (props.apiKey.expiresAt) {
-    localForm.expireDuration = 'custom'
-    localForm.customExpireDate = toStoreDateTime(props.apiKey.expiresAt)
-    localForm.expiresAt = props.apiKey.expiresAt
-  } else {
-    localForm.expireDuration = ''
-    localForm.customExpireDate = ''
-    localForm.expiresAt = null
-  }
-}
+onUnmounted(clearEsc)
 
 // 选择快捷选项
 const selectQuickOption = (value) => {

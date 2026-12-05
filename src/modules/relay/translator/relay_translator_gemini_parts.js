@@ -43,10 +43,30 @@ const EXTENSION_MIME = {
   ...VIDEO_FORMAT_MIME,
 }
 
-const DATA_URL_RE = /^data:([^;,]*)(;base64)?,(.*)$/is
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
+const HAS_WS_RE = /\s/
 const REMOTE_URL_RE = /^(https?|gs):\/\//i
 const GENERIC_MIME = new Set(['', 'application/octet-stream', 'binary/octet-stream'])
+
+const stripWhitespaceIfNeeded = (text) => (HAS_WS_RE.test(text) ? text.replace(/\s+/g, '') : text)
+
+const parseDataUrl = (value) => {
+  if (value.length < 5 || value.slice(0, 5).toLowerCase() !== 'data:') {
+    return null
+  }
+  const commaIdx = value.indexOf(',')
+  if (commaIdx === -1) {
+    return null
+  }
+  const meta = value.slice(5, commaIdx)
+  const semiIdx = meta.indexOf(';')
+  if (semiIdx === -1) {
+    return { mime: meta, isBase64: false, raw: value.slice(commaIdx + 1) }
+  }
+  const mime = meta.slice(0, semiIdx)
+  const rest = meta.slice(semiIdx).toLowerCase()
+  return { mime, isBase64: rest === ';base64', raw: value.slice(commaIdx + 1) }
+}
 
 const mimeFromFilename = (filename) => {
   const match = String(filename || '').match(/\.([a-z0-9]+)$/i)
@@ -73,20 +93,23 @@ export const mediaSourceToGeminiPart = (source, options = {}) => {
   if (!value) {
     return null
   }
-  const dataMatch = value.match(DATA_URL_RE)
-  if (dataMatch) {
-    const data = dataMatch[3].replace(/\s+/g, '')
-    if (!dataMatch[2] || !BASE64_RE.test(data)) {
+  const parsedDataUrl = parseDataUrl(value)
+  if (parsedDataUrl) {
+    if (!parsedDataUrl.isBase64) {
       return null
     }
-    const mimeType = resolveMime(dataMatch[1], options)
+    const data = stripWhitespaceIfNeeded(parsedDataUrl.raw)
+    if (!BASE64_RE.test(data)) {
+      return null
+    }
+    const mimeType = resolveMime(parsedDataUrl.mime, options)
     return mimeType ? { inlineData: { mimeType, data } } : null
   }
   if (REMOTE_URL_RE.test(value)) {
     const mimeType = resolveMime(options.mimeType, { ...options, filename: options.filename || value })
     return mimeType ? { fileData: { mimeType, fileUri: value } } : { fileData: { fileUri: value } }
   }
-  const data = value.replace(/\s+/g, '')
+  const data = stripWhitespaceIfNeeded(value)
   if (!BASE64_RE.test(data)) {
     return null
   }

@@ -42,6 +42,496 @@ html[data-theme]:root .app-header-brand > div:first-child {
   border-radius: var(--radius-sm);
 }
 
+/* 护眼极简（参考 AgentDeck）：通栏无框壳层、三层明度层级、单线分割、低噪中性工具栏与表格。 */
+html[data-theme='deck'] body {
+  background: var(--page-bg);
+}
+html[data-theme='deck'] :is(table, thead, tbody, tr, td, th) {
+  transition: none !important;
+}
+html[data-theme='deck'] .workspace-shell {
+  max-width: none;
+}
+html[data-theme='deck'] .app-header {
+  margin-bottom: 0;
+  border: 0;
+  border-bottom: 1px solid var(--divider-color);
+  border-radius: 0;
+  background: var(--page-bg);
+  box-shadow: none;
+  backdrop-filter: none;
+}
+html[data-theme='deck'] .app-header-brand > div:first-child {
+  border: 0;
+  background: var(--primary-soft);
+  color: var(--primary-color);
+}
+html[data-theme='deck'] .header-title {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+html[data-theme='deck'] .main-panel {
+  border: 0;
+  border-radius: 0;
+  background: var(--page-bg);
+  box-shadow: none;
+  backdrop-filter: none;
+}
+/* 顶栏右侧操作：去边框幽灵按钮，悬停轻底色 */
+html[data-theme='deck']:root body :is(.appearance-trigger, .admin-layout-trigger) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body :is(.appearance-trigger, .admin-layout-trigger):hover {
+  border-color: transparent;
+  background: var(--nav-item-hover);
+  color: var(--text-primary);
+}
+html[data-theme='deck'] .appearance-swatch {
+  width: 14px;
+  height: 14px;
+  background: var(--primary-color);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .user-menu-button {
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 500;
+  box-shadow: none;
+  transform: none;
+}
+html[data-theme='deck']:root body .user-menu-button::before {
+  content: none;
+}
+html[data-theme='deck']:root body .user-menu-button:hover {
+  border-color: transparent;
+  background: var(--nav-item-hover);
+  color: var(--text-primary);
+  box-shadow: none;
+  transform: none;
+}
+/* 导航栏（顶部横排与侧栏共用极简无框语义） */
+html[data-theme='deck'] .tab-bar-sticky {
+  background: var(--page-bg);
+}
+html[data-theme='deck']:root body .tab-scroll {
+  border: 0;
+  border-bottom: 1px solid var(--divider-color);
+  border-radius: 0;
+  padding: 0 0 6px;
+  background: transparent;
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .tab-btn {
+  position: relative;
+  min-height: 34px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  font-weight: 500;
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .tab-btn:not(.active):hover {
+  background: var(--nav-item-hover);
+  color: var(--text-primary);
+}
+html[data-theme='deck']:root body .tab-btn.active {
+  border: 0;
+  background: var(--nav-item-active-bg);
+  color: var(--nav-item-active-fg) !important;
+  font-weight: 600;
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .tab-btn.active i {
+  color: var(--primary-color) !important;
+}
+html[data-theme='deck'] .tab-btn.active::after {
+  content: '';
+  position: absolute;
+  left: 22%;
+  right: 22%;
+  bottom: 1px;
+  height: 2px;
+  border-radius: 99px;
+  background: var(--primary-color);
+}
+/* 卡片与仪表板统计卡：明度层级替代硬阴影，图标去外框 */
+html[data-theme='deck'] :is(.card, .stat-card, .appearance-example) {
+  border: 1px solid var(--divider-color);
+  border-radius: var(--radius-md);
+  background: var(--surface-color);
+  box-shadow: none;
+}
+html[data-theme='deck'] .stat-card:hover {
+  border-color: var(--border-color);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .stat-icon {
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background-image: none;
+  background-color: var(--primary-soft);
+  color: var(--primary-color);
+  box-shadow: none;
+}
+html[data-theme='deck'] .dashboard-page .stat-card button {
+  border-color: transparent !important;
+  background: var(--input-bg) !important;
+  color: var(--text-secondary) !important;
+  box-shadow: none !important;
+}
+html[data-theme='deck'] .dashboard-page .stat-card button:hover:not(:disabled) {
+  background: var(--nav-item-hover) !important;
+  color: var(--text-primary) !important;
+}
+html[data-theme='deck'] .seg-tabs.variant-pill {
+  border: 0;
+  background: var(--nav-rail-bg);
+}
+html[data-theme='deck'] .seg-tabs.variant-pill .seg-tabs__item.is-active {
+  background: var(--surface-color);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .app-dialog__icon:not([class*='is-']),
+html[data-theme='deck']:root body .app-dialog__icon.is-blue {
+  border: 0;
+  background: var(--primary-soft);
+  color: var(--primary-color);
+  box-shadow: none;
+}
+/* 通用按钮与工具栏：统一低噪单色按钮语言，移除彩虹图标与外发光晕 */
+html[data-theme='deck']:root body :is(.btn, .toolbar-btn) {
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  translate: none;
+  transform: none;
+}
+html[data-theme='deck']:root body :is(.btn, .toolbar-btn):where(:hover:not(:disabled)) {
+  translate: none;
+  transform: none;
+}
+html[data-theme='deck']:root body .btn.btn-primary {
+  border: 1px solid transparent;
+  background: var(--action-primary);
+  color: var(--text-on-primary);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .btn.btn-primary:hover:not(:disabled) {
+  background: var(--action-secondary);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body :is(.btn.btn-secondary, .toolbar-btn) {
+  border: 1px solid transparent;
+  background: var(--surface-color);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body :is(.btn.btn-secondary, .toolbar-btn):hover:not(:disabled) {
+  border-color: var(--divider-color);
+  background: var(--surface-raised);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .btn.btn-success {
+  border: 1px solid transparent;
+  background: var(--success-action);
+  color: var(--text-on-primary);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body .btn.btn-danger {
+  border: 1px solid transparent;
+  background: var(--error-action);
+  color: var(--text-on-primary);
+  box-shadow: none;
+}
+html[data-theme='deck'] .admin-actions button > div[class*='blur'] {
+  display: none;
+}
+html[data-theme='deck']
+  .admin-actions
+  button:not(.btn-primary):not(.btn-success):not(.btn-danger):not([class*='from-blue']):not(
+    [class*='from-green']
+  ) {
+  border: 1px solid transparent !important;
+  background: var(--surface-color) !important;
+  background-image: none !important;
+  color: var(--text-primary) !important;
+  box-shadow: none !important;
+}
+html[data-theme='deck']
+  .admin-actions
+  button:not(.btn-primary):not(.btn-success):not(.btn-danger):not([class*='from-blue']):not(
+    [class*='from-green']
+  )
+  i {
+  color: var(--text-secondary) !important;
+}
+html[data-theme='deck']
+  .admin-actions
+  button:not(.btn-primary):not(.btn-success):not(.btn-danger):not([class*='from-blue']):not(
+    [class*='from-green']
+  ):hover:not(:disabled) {
+  border-color: var(--divider-color) !important;
+  background: var(--surface-raised) !important;
+}
+html[data-theme='deck']
+  .admin-actions
+  button:not(.btn-primary):not(.btn-success):not(.btn-danger):not([class*='from-blue']):not(
+    [class*='from-green']
+  ):disabled {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  opacity: 0.55 !important;
+}
+html[data-theme='deck']
+  .admin-actions
+  button:is([class*='from-blue'], [class*='from-green']) {
+  border: 1px solid transparent !important;
+  background: var(--action-primary) !important;
+  background-image: none !important;
+  color: var(--text-on-primary) !important;
+  box-shadow: none !important;
+}
+html[data-theme='deck']
+  .admin-actions
+  button:is([class*='from-blue'], [class*='from-green']):hover:not(:disabled) {
+  background: var(--action-secondary) !important;
+}
+/* 筛选下拉与搜索框：凹陷低对比色块，常态无硬边框，统一中性图标 */
+html[data-theme='deck']:root
+  body
+  :is(.cute-dropdown__trigger, .adr-trigger, .toolbar-search-input) {
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  box-shadow: none;
+}
+html[data-theme='deck']:root
+  body
+  :is(.cute-dropdown__trigger, .adr-trigger, .toolbar-search-input):hover {
+  border-color: var(--divider-color);
+  background: var(--surface-color);
+  box-shadow: none;
+}
+html[data-theme='deck'] .cute-dropdown__trigger .cute-dropdown__icon,
+html[data-theme='deck'] .toolbar-search-wrap .input-affix-icon {
+  color: var(--text-muted) !important;
+}
+html[data-theme='deck']:root body :is(.form-input, .wide-card-input) {
+  border: 1px solid var(--divider-color);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  box-shadow: none;
+}
+html[data-theme='deck']:root body :is(.form-input, .wide-card-input):hover {
+  border-color: var(--input-border);
+  background: var(--input-focus-bg);
+  box-shadow: none;
+}
+html[data-theme='deck']:root
+  body
+  :is(
+    .form-input:focus,
+    .wide-card-input:focus,
+    .toolbar-search-input:focus,
+    .cute-dropdown__trigger.is-open,
+    .adr.is-open .adr-trigger
+  ) {
+  border-color: var(--primary-color);
+  background: var(--input-focus-bg);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+html[data-theme='deck']:root body input[type='checkbox']:checked {
+  border-color: var(--action-primary);
+  background: var(--action-primary);
+  box-shadow: none;
+}
+/* 分页控件：去外框幽灵按钮，当前页统一主色实心 */
+html[data-theme='deck']
+  .admin-list-page
+  button:is([aria-label='上一页'], [aria-label='下一页'], .border-gray-300) {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: var(--text-secondary) !important;
+  box-shadow: none !important;
+}
+html[data-theme='deck']
+  .admin-list-page
+  button:is([aria-label='上一页'], [aria-label='下一页'], .border-gray-300):hover:not(:disabled) {
+  background: var(--nav-item-hover) !important;
+  color: var(--text-primary) !important;
+}
+html[data-theme='deck'] .admin-list-page button.border-blue-500 {
+  border-color: transparent !important;
+  background: var(--action-primary) !important;
+  color: var(--text-on-primary) !important;
+  box-shadow: none !important;
+}
+/* 表格：消除双层嵌套边框、纯白底刺眼反差、水印噪点、巨型排序箭头与模糊冻结阴影 */
+html[data-theme='deck'] .table-wrapper,
+html[data-theme='deck'] .admin-table-scroll {
+  border: 1px solid var(--divider-color) !important;
+  border-radius: var(--radius-md);
+  background: var(--surface-color);
+  box-shadow: none;
+}
+html[data-theme='deck'] .table-container {
+  border: 1px solid var(--divider-color);
+  border-radius: var(--radius-md);
+  background: var(--surface-color);
+  box-shadow: none;
+}
+html[data-theme='deck'] :is(.table-wrapper, .admin-table-scroll) .table-container {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: var(--surface-color) !important;
+  box-shadow: none !important;
+}
+html[data-theme='deck'] .virtual-table-scroll.virtual-table-watermarked {
+  background: var(--surface-color);
+}
+html[data-theme='deck'] .virtual-table-watermarked > table > thead::after {
+  background: none;
+}
+html[data-theme='deck'] .virtual-table-watermarked > table > thead th i[class*='i-lucide-arrow-'] {
+  width: 14px;
+  height: 14px;
+  font-size: 14px;
+  opacity: 0.6;
+}
+html[data-theme='deck']:root .table-container table thead th {
+  background: var(--table-head-bg) !important;
+  background-image: none !important;
+  color: var(--text-secondary) !important;
+  font-weight: 600 !important;
+  border-bottom: 1px solid var(--divider-color) !important;
+  padding-top: 10px !important;
+  padding-bottom: 10px !important;
+}
+html[data-theme='deck']:root .table-container table tbody tr {
+  border-bottom-width: 1px !important;
+  border-bottom-color: var(--divider-color) !important;
+  box-shadow: none !important;
+}
+html[data-theme='deck']:root .table-container table tbody tr > td,
+html[data-theme='deck']:root .table-container table tbody[data-row-parity='0'] > tr > td,
+html[data-theme='deck']:root .table-container table tbody[data-row-parity='1'] > tr > td {
+  background-color: var(--surface-color) !important;
+  border-bottom: 1px solid var(--divider-color);
+}
+html[data-theme='deck']:root .table-container table tbody tr:hover > td {
+  background-color: var(--table-hover) !important;
+}
+html[data-theme='deck']:root .table-container :is(thead, tbody) .operations-column {
+  box-shadow: inset 1px 0 0 var(--divider-color) !important;
+}
+html[data-theme='deck']:root .table-container :is(thead, tbody) .name-column {
+  box-shadow: inset -1px 0 0 var(--divider-color) !important;
+}
+/* 表格行操作列：常态克制中性幽灵操作，悬停轻底色，危险操作悬停显红 */
+html[data-theme='deck']
+  :is(.table-container td.operations-column, .admin-row-actions)
+  button {
+  border: 1px solid transparent !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  background-image: none !important;
+  color: var(--text-secondary) !important;
+  box-shadow: none !important;
+  padding: 3px 7px !important;
+  font-weight: 500;
+}
+html[data-theme='deck']
+  :is(.table-container td.operations-column, .admin-row-actions)
+  button:hover:not(:disabled) {
+  background: var(--nav-item-hover) !important;
+  color: var(--text-primary) !important;
+}
+html[data-theme='deck']
+  :is(.table-container td.operations-column, .admin-row-actions)
+  button:is([title*='删除'], .admin-danger):hover:not(:disabled) {
+  background: var(--error-soft) !important;
+  color: var(--error-color) !important;
+}
+html[data-theme='deck']
+  :is(.table-container td.operations-column, .admin-row-actions)
+  button:is([title*='启用'], [title*='恢复']):hover:not(:disabled) {
+  background: var(--success-soft) !important;
+  color: var(--success-color) !important;
+}
+html[data-theme='deck'] .table-container td span[class*='rounded'] {
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+/* 设置页二级导航与分区标题：去掉蓝底光晕方块 */
+html[data-theme='deck'] .t-side-nav__item {
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+}
+html[data-theme='deck'] .t-side-nav__item.is-active {
+  background: var(--nav-item-active-bg);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--primary-color);
+}
+html[data-theme='deck'] .t-side-nav__icon {
+  width: 1.25rem;
+  height: 1.25rem;
+  background: transparent !important;
+  color: var(--text-muted);
+  box-shadow: none !important;
+}
+html[data-theme='deck'] .t-side-nav__item.is-active .t-side-nav__icon {
+  background: transparent !important;
+  color: var(--primary-color) !important;
+  box-shadow: none !important;
+}
+html[data-theme='deck'] .t-page-head__bar {
+  background: var(--primary-color);
+  box-shadow: none;
+}
+html[data-theme='deck'] .modal-content {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+}
+html[data-theme='deck'] *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+html[data-theme='deck'] *::-webkit-scrollbar-track {
+  background: transparent;
+}
+html[data-theme='deck'] *::-webkit-scrollbar-thumb {
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+html[data-theme='deck'] *::-webkit-scrollbar-thumb:hover {
+  background: var(--input-border);
+  background-clip: padding-box;
+}
+@media (min-width: 768px) {
+  html[data-theme='deck'] .workspace-shell {
+    padding: 0;
+  }
+  html[data-theme='deck'] .workspace-shell .app-header {
+    padding: 8px 18px;
+  }
+}
+
 /* 默认紫：轻盈浮层，主导航悬在内容之上。 */
 html[data-theme='purple'] .app-header {
   border-top: 3px solid var(--primary-color);
@@ -598,6 +1088,36 @@ html[data-theme='smartisan']:root .table-container table th {
     min-width: 0;
     padding: 20px;
     overflow: auto;
+  }
+  html[data-theme='deck'][data-theme-layout='sidebar'] .main-panel {
+    grid-template-columns: 184px minmax(0, 1fr);
+  }
+  html[data-theme='deck'][data-theme-layout='sidebar'] .tab-bar-sticky {
+    padding: 10px 8px;
+    background: var(--nav-rail-bg);
+    border-right: 1px solid var(--divider-color);
+  }
+  html[data-theme='deck'][data-theme-layout='sidebar']:root body .tab-scroll {
+    gap: 2px;
+    border: 0;
+    padding: 0;
+    background: transparent;
+  }
+  html[data-theme='deck'][data-theme-layout='sidebar']:root body .tab-btn {
+    min-height: 36px;
+    padding: 7px 10px 7px 14px;
+  }
+  html[data-theme='deck'][data-theme-layout='sidebar'] .workspace-shell .tab-btn.active::after {
+    top: 8px;
+    bottom: 8px;
+    left: 4px;
+    right: auto;
+    width: 3px;
+    height: auto;
+  }
+  html[data-theme='deck'][data-theme-layout='sidebar'] .workspace-content {
+    padding: 18px 22px;
+    background: var(--page-bg);
   }
   html[data-theme='jade'] .tab-bar-sticky {
     background: var(--surface-muted);

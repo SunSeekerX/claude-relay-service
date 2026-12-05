@@ -171,7 +171,8 @@ export const applyRules = (body, rules) => {
     throw error
   }
 
-  let nextBody = typeof structuredClone === 'function' ? structuredClone(body) : JSON.parse(JSON.stringify(body))
+  // setValueAtPath 沿修改路径做不可变写时复制，无需对整包 multi-MB 请求体执行 structuredClone
+  let nextBody = { ...body }
 
   for (const rule of validation.rules) {
     nextBody = setValueAtPath(nextBody, rule.path.split('.'), coerceRuleValue(rule))

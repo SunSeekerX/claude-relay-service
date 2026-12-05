@@ -140,25 +140,31 @@ class ApiKeyIndexService {
         }
         const results = await pipeline.exec()
 
-        // 检查并回填缺失的映射
-        const fillPipeline = client.pipeline()
-        let needFill = false
-
+        // 批量检查 hash_map 中缺失的映射，避免逐个 HEXISTS 串行 RTT
+        const candidates = []
+        const existsPipeline = client.pipeline()
         for (let j = 0; j < batch.length; j++) {
           const keyData = results[j]?.[1]
           if (keyData && keyData.apiKey) {
-            // keyData.apiKey 存储的是哈希值
-            const exists = await client.hexists(RedisKeys.apiKey.hashMap, keyData.apiKey)
-            if (!exists) {
-              fillPipeline.hset(RedisKeys.apiKey.hashMap, keyData.apiKey, batch[j])
+            candidates.push({ hash: keyData.apiKey, keyId: batch[j] })
+            existsPipeline.hexists(RedisKeys.apiKey.hashMap, keyData.apiKey)
+          }
+        }
+        if (candidates.length > 0) {
+          const existsResults = await existsPipeline.exec()
+          const fillPipeline = client.pipeline()
+          let needFill = false
+          for (let j = 0; j < candidates.length; j++) {
+            const [existsErr, exists] = existsResults[j] || []
+            if (!existsErr && !exists) {
+              fillPipeline.hset(RedisKeys.apiKey.hashMap, candidates[j].hash, candidates[j].keyId)
               rebuilt++
               needFill = true
             }
           }
-        }
-
-        if (needFill) {
-          await fillPipeline.exec()
+          if (needFill) {
+            await fillPipeline.exec()
+          }
         }
       }
 
@@ -387,7 +393,12 @@ class ApiKeyIndexService {
           } else if (createdScores.get(keyId) !== createdScore) {
             reason = `创建时间排序漂移 ${keyId}`
           } else if (lastUsedScores.get(keyId) !== lastUsedScore) {
-            reason = `最后使用排序漂移 ${keyId}`
+            // 二次核实实时 ZSCORE：避免扫描期间在线流量更新 lastUsedAt 引起假漂移触发全量重建
+            const liveScoreRaw = typeof client.zscore === 'function' ? await client.zscore(K.LAST_USED_AT, keyId) : null
+            const liveScore = liveScoreRaw !== null && liveScoreRaw !== undefined ? Number(liveScoreRaw) : null
+            if (liveScore !== lastUsedScore) {
+              reason = `最后使用排序漂移 ${keyId}`
+            }
           } else if (!nameSet.has(nameMember)) {
             reason = `名称排序漂移 ${keyId}`
           } else if (isDeleted) {
@@ -810,11 +821,17 @@ class ApiKeyIndexService {
         const filterZsetKey = RedisKeys.apiKey.tmp('filter', randomUUID())
         tempSets.push(filterZsetKey)
 
-        const zaddArgs = []
-        for (const member of filterMembers) {
-          zaddArgs.push(0, member)
+        // 分批 ZADD（每批 500 成员），避免超大规模 key 下参数展开栈溢出
+        const ZADD_CHUNK_SIZE = 500
+        for (let i = 0; i < filterMembers.length; i += ZADD_CHUNK_SIZE) {
+          const chunk = filterMembers.slice(i, i + ZADD_CHUNK_SIZE)
+          const zaddArgs = new Array(chunk.length * 2)
+          for (let j = 0; j < chunk.length; j++) {
+            zaddArgs[j * 2] = 0
+            zaddArgs[j * 2 + 1] = chunk[j]
+          }
+          await client.zadd(filterZsetKey, ...zaddArgs)
         }
-        await client.zadd(filterZsetKey, ...zaddArgs)
         await client.expire(filterZsetKey, 60)
 
         // ZINTERSTORE：取交集，使用排序索引的分数（WEIGHTS 0 1）

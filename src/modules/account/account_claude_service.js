@@ -48,7 +48,7 @@ class ClaudeAccountService {
     this._encryptionKeyCache = null
 
     // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(500)
+    this._decryptCache = new LRUCache(4096)
 
     // 定期清理缓存（每10分钟）
     setInterval(
@@ -57,7 +57,7 @@ class ClaudeAccountService {
         logger.info('Claude decrypt cache cleanup completed', this._decryptCache.getStats())
       },
       10 * 60 * 1000,
-    )
+    ).unref?.()
   }
 
   // 创建Claude账户
@@ -512,9 +512,24 @@ class ClaudeAccountService {
       }
 
       // 更新最后使用时间和会话窗口
+      const prevWindowStart = accountData.sessionWindowStart
+      const prevWindowEnd = accountData.sessionWindowEnd
       accountData.lastUsedAt = new Date().toISOString()
       await this.updateSessionWindow(accountId, accountData)
-      await redis.setClaudeAccount(accountId, accountData)
+      const windowUnchanged =
+        prevWindowStart &&
+        prevWindowEnd &&
+        accountData.sessionWindowStart === prevWindowStart &&
+        accountData.sessionWindowEnd === prevWindowEnd
+      const rawClient = redis.client
+      if (windowUnchanged && rawClient && typeof rawClient.hset === 'function') {
+        await rawClient.hset(RedisKeys.accounts.claude(accountId), {
+          lastUsedAt: accountData.lastUsedAt,
+          lastRequestTime: accountData.lastRequestTime || accountData.lastUsedAt,
+        })
+      } else {
+        await redis.setClaudeAccount(accountId, accountData)
+      }
 
       return accessToken
     } catch (error) {
@@ -1270,8 +1285,8 @@ class ClaudeAccountService {
       return ''
     }
 
-    // 检查缓存
-    const cacheKey = crypto.createHash('sha256').update(encryptedData).digest('hex')
+    // 检查缓存（密文含随机 IV，直接作为键，跳过每次热路径 SHA-256）
+    const cacheKey = encryptedData
     const cached = this._decryptCache.get(cacheKey)
     if (cached !== undefined) {
       return cached
@@ -1637,10 +1652,10 @@ class ClaudeAccountService {
   }
 
   // 检查账号在某个模型家族上是否处于限流状态（自动清理过期标记）
-  async isAccountModelRateLimited(accountId, family) {
+  async isAccountModelRateLimited(accountId, family, preloadedAccount = null) {
     try {
       const { endField } = this._modelRateLimitFields(family)
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = preloadedAccount || (await redis.getClaudeAccount(accountId))
       if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
         return false
       }
@@ -1780,9 +1795,9 @@ class ClaudeAccountService {
   }
 
   // 检查账号是否处于限流状态
-  async isAccountRateLimited(accountId) {
+  async isAccountRateLimited(accountId, preloadedAccount = null) {
     try {
-      const accountData = await redis.getClaudeAccount(accountId)
+      const accountData = preloadedAccount || (await redis.getClaudeAccount(accountId))
       if (!accountData || Object.keys(accountData).length === 0) {
         return false
       }

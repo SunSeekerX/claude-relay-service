@@ -9,7 +9,7 @@ export const useThemeStore = defineStore('theme', () => {
   const themeMode = ref(ThemeMode.AUTO)
   const systemPrefersDark = ref(false)
   const systemPrefersReducedMotion = ref(false)
-  const colorScheme = ref('purple')
+  const colorScheme = ref('deck')
   const density = ref('comfortable')
   const fontSize = ref(14)
   const motion = ref('system')
@@ -155,7 +155,7 @@ export const useThemeStore = defineStore('theme', () => {
   }
   const resetAppearance = () => {
     themeMode.value = ThemeMode.AUTO
-    colorScheme.value = 'purple'
+    colorScheme.value = 'deck'
     density.value = 'comfortable'
     fontSize.value = 14
     motion.value = 'system'

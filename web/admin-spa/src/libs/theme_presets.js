@@ -35,6 +35,35 @@ const preset = (layout, name, description, material, radius, light, dark) => ({
 })
 
 export const ColorSchemes = {
+  deck: preset(
+    'sidebar',
+    '护眼极简',
+    '冷雾纸白与曜石蓝灰，通栏无框低噪层级',
+    'flat',
+    [7, 10, 12],
+    [
+      '#2563eb',
+      '#1d4ed8',
+      '#0284c7',
+      '#eceff4',
+      '#f7f9fc',
+      '#e4e8f0',
+      '#1b2230',
+      '#4d596e',
+      '#dfe5ee'
+    ],
+    [
+      '#60a5fa',
+      '#3b82f6',
+      '#38bdf8',
+      '#0e121a',
+      '#151b27',
+      '#1a2232',
+      '#e2e8f2',
+      '#95a2b8',
+      '#1f2838'
+    ]
+  ),
   purple: preset(
     'top',
     '默认紫',
@@ -503,6 +532,17 @@ export const createThemeTokens = (schemeId, dark, density = 'comfortable') => {
   const lacquer = `linear-gradient(165deg, ${highlight}, transparent 45%), ${surface}`
   const frostedGlass = `rgba(${toRgb(surface).join(',')},${dark ? 0.64 : 0.6})`
   const treatments = {
+    deck: {
+      card: surface,
+      shadow: dark ? '0 1px 4px rgba(0, 0, 0, 0.24)' : '0 1px 3px rgba(15, 23, 42, 0.045)',
+      navigation: dark ? '#0a0d14' : '#e4e8f0',
+      active: surface,
+      activeColor: text,
+      control: dark ? '#111722' : '#e5e9f1',
+      icon: dark ? 'rgba(56, 189, 248, 0.13)' : 'rgba(37, 99, 235, 0.1)',
+      iconColor: primary,
+      heading: 'inherit'
+    },
     purple: {
       card: surface,
       shadow: panelShadow,
@@ -639,5 +679,100 @@ export const createThemeTokens = (schemeId, dark, density = 'comfortable') => {
     'relief-shadow': relief,
     'surface-highlight': highlight
   })
+  // AgentDeck 护眼极简：精确三层明度表面、零渐变画布、极细分割线与低饱和语义色板。
+  if (schemeId === 'deck') {
+    Object.assign(
+      tokens,
+      dark
+        ? {
+            'action-primary': '#2563eb',
+            'action-secondary': '#1d4ed8',
+            'action-bg': '#2563eb',
+            'text-on-primary': '#f8fafc',
+            'text-muted': '#66748d',
+            'bg-gradient-start': '#0e121a',
+            'bg-gradient-mid': '#0e121a',
+            'bg-gradient-end': '#0e121a',
+            'surface-raised': '#1b2333',
+            'input-bg': '#131a26',
+            'input-focus-bg': '#182132',
+            'input-border': '#2c384e',
+            'divider-color': 'rgba(148, 163, 184, 0.1)',
+            'table-head-bg': '#121824',
+            'table-stripe-bg': '#151b27',
+            'table-hover': '#1a2436',
+            'nav-rail-bg': '#0a0d14',
+            'nav-item-hover': 'rgba(148, 163, 184, 0.08)',
+            'nav-item-active-bg': 'rgba(255, 255, 255, 0.06)',
+            'nav-item-active-fg': '#e2e8f2',
+            'primary-soft': 'rgba(56, 189, 248, 0.12)',
+            'primary-soft-strong': 'rgba(59, 130, 246, 0.2)',
+            'focus-ring': 'rgba(56, 189, 248, 0.24)',
+            'shadow-sm': 'none',
+            'shadow-md': 'none',
+            'card-shadow': 'none',
+            'shadow-popover': '0 14px 36px rgba(0, 0, 0, 0.46)',
+            'control-shadow': 'none',
+            'success-color': '#34d399',
+            'success-soft': 'rgba(52, 211, 153, 0.13)',
+            'success-action': '#0e8a5d',
+            'warning-color': '#fbbf24',
+            'warning-soft': 'rgba(251, 191, 36, 0.13)',
+            'warning-action': '#b45309',
+            'error-color': '#f87171',
+            'error-soft': 'rgba(248, 113, 113, 0.13)',
+            'error-action': '#dc2626',
+            'info-color': '#38bdf8',
+            'info-soft': 'rgba(56, 189, 248, 0.12)',
+            'info-action': '#0284c7',
+            'scrollbar-track': 'transparent',
+            'scrollbar-thumb': 'rgba(226, 232, 242, 0.18)'
+          }
+        : {
+            'action-primary': '#2563eb',
+            'action-secondary': '#1d4ed8',
+            'action-bg': '#2563eb',
+            'text-on-primary': '#f8fafc',
+            'text-muted': '#748096',
+            'bg-gradient-start': '#eceff4',
+            'bg-gradient-mid': '#eceff4',
+            'bg-gradient-end': '#eceff4',
+            'surface-raised': '#ffffff',
+            'input-bg': '#e2e7f0',
+            'input-focus-bg': '#f8fafc',
+            'input-border': '#c8d2e1',
+            'divider-color': 'rgba(15, 23, 42, 0.07)',
+            'table-head-bg': '#eef1f6',
+            'table-stripe-bg': '#f7f9fc',
+            'table-hover': '#edf3fc',
+            'nav-rail-bg': '#e4e8f0',
+            'nav-item-hover': 'rgba(15, 23, 42, 0.05)',
+            'nav-item-active-bg': 'rgba(255, 255, 255, 0.78)',
+            'nav-item-active-fg': '#1b2230',
+            'primary-soft': 'rgba(37, 99, 235, 0.09)',
+            'primary-soft-strong': 'rgba(37, 99, 235, 0.15)',
+            'focus-ring': 'rgba(37, 99, 235, 0.2)',
+            'shadow-sm': 'none',
+            'shadow-md': 'none',
+            'card-shadow': 'none',
+            'shadow-popover': '0 10px 30px rgba(15, 23, 42, 0.12)',
+            'control-shadow': 'none',
+            'success-color': '#0e8a5d',
+            'success-soft': 'rgba(14, 138, 93, 0.11)',
+            'success-action': '#0e8a5d',
+            'warning-color': '#b45309',
+            'warning-soft': 'rgba(217, 119, 6, 0.11)',
+            'warning-action': '#b45309',
+            'error-color': '#c81e1e',
+            'error-soft': 'rgba(220, 38, 38, 0.1)',
+            'error-action': '#c81e1e',
+            'info-color': '#0369a1',
+            'info-soft': 'rgba(2, 132, 199, 0.1)',
+            'info-action': '#0369a1',
+            'scrollbar-track': 'transparent',
+            'scrollbar-thumb': 'rgba(15, 23, 42, 0.18)'
+          }
+    )
+  }
   return tokens
 }

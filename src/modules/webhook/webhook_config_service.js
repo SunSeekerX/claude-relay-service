@@ -1,6 +1,16 @@
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
+import { badRequest } from '../../common/http_result.js'
 import crypto from 'node:crypto'
+
+// DEC_20261205_163301 Webhook 全部打通 quotaWarning（Key 额度 80%/95% 可配阈值 + 到期前 3 天提醒，周期去重）、securityAlert 与 systemError（冷却去重）
+const DEFAULT_QUOTA_WARNING_SETTINGS = {
+  thresholds: [80, 95],
+  expiryDays: 3,
+  prepaidLowBalance: 5,
+}
+const MAX_QUOTA_THRESHOLDS = 5
+const MAX_EXPIRY_DAYS = 90
 
 class WebhookConfigService {
   constructor() {
@@ -8,13 +18,87 @@ class WebhookConfigService {
     this.DEFAULT_CONFIG_KEY = `${this.KEY_PREFIX}:default`
     // 单实例内串行化配置读改写，避免开关保存与渠道 CRUD 交错覆盖 platforms
     this._mutateChain = Promise.resolve()
+    this._configVersion = 0
+    this._lastKnownConfig = null
+  }
+
+  getConfigVersion() {
+    return this._configVersion
+  }
+
+  _cloneConfig(config) {
+    return structuredClone(config)
+  }
+
+  validateAndNormalizeQuotaWarningSettings(settings) {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+      throw badRequest('配额预警配置格式无效')
+    }
+
+    const { thresholds: rawThresholds, expiryDays: rawExpiryDays, prepaidLowBalance: rawPrepaidLowBalance } = settings
+
+    if (!Array.isArray(rawThresholds)) {
+      throw badRequest('配额预警阈值必须为数组')
+    }
+
+    const parsedThresholds = []
+    for (const item of rawThresholds) {
+      if (typeof item === 'boolean' || item === null || item === '' || item === undefined) {
+        throw badRequest('配额预警阈值必须为 1~100 的正整数')
+      }
+      const num = typeof item === 'number' ? item : Number(item)
+      if (!Number.isInteger(num) || num < 1 || num > 100) {
+        throw badRequest('配额预警阈值必须为 1~100 的正整数')
+      }
+      parsedThresholds.push(num)
+    }
+
+    const thresholds = [...new Set(parsedThresholds)].sort((a, b) => a - b)
+    if (thresholds.length > MAX_QUOTA_THRESHOLDS) {
+      throw badRequest(`配额预警阈值最多配置 ${MAX_QUOTA_THRESHOLDS} 档`)
+    }
+
+    if (
+      typeof rawExpiryDays === 'boolean' ||
+      rawExpiryDays === null ||
+      rawExpiryDays === '' ||
+      rawExpiryDays === undefined
+    ) {
+      throw badRequest(`到期前提醒天数必须为 0~${MAX_EXPIRY_DAYS} 的整数`)
+    }
+    const expiryDays = typeof rawExpiryDays === 'number' ? rawExpiryDays : Number(rawExpiryDays)
+    if (!Number.isInteger(expiryDays) || expiryDays < 0 || expiryDays > MAX_EXPIRY_DAYS) {
+      throw badRequest(`到期前提醒天数必须为 0~${MAX_EXPIRY_DAYS} 的整数`)
+    }
+
+    if (
+      typeof rawPrepaidLowBalance === 'boolean' ||
+      rawPrepaidLowBalance === null ||
+      rawPrepaidLowBalance === '' ||
+      rawPrepaidLowBalance === undefined
+    ) {
+      throw badRequest('预付费低余额预警线必须为大于等于 0 的数字')
+    }
+    const prepaidLowBalance =
+      typeof rawPrepaidLowBalance === 'number' ? rawPrepaidLowBalance : Number(rawPrepaidLowBalance)
+    if (!Number.isFinite(prepaidLowBalance) || prepaidLowBalance < 0) {
+      throw badRequest('预付费低余额预警线必须为大于等于 0 的数字')
+    }
+
+    return {
+      thresholds,
+      expiryDays,
+      prepaidLowBalance,
+    }
   }
 
   // 从 Redis 读配置；无数据返回默认。抛错不吞，交给 mutate/getConfig 各自处理
   async _loadStoredOrDefault() {
     const configStr = await redis.client.get(this.DEFAULT_CONFIG_KEY)
     if (!configStr) {
-      return this.getDefaultConfig()
+      const defaultConfig = this.getDefaultConfig()
+      this._lastKnownConfig = this._cloneConfig(defaultConfig)
+      return defaultConfig
     }
 
     const storedConfig = JSON.parse(configStr)
@@ -24,9 +108,27 @@ class WebhookConfigService {
       ...defaultConfig.notificationTypes,
       ...(storedConfig.notificationTypes || {}),
     }
+    storedConfig.retrySettings = {
+      ...defaultConfig.retrySettings,
+      ...(storedConfig.retrySettings || {}),
+    }
+    try {
+      storedConfig.quotaWarningSettings = this.validateAndNormalizeQuotaWarningSettings({
+        ...defaultConfig.quotaWarningSettings,
+        ...(storedConfig.quotaWarningSettings && typeof storedConfig.quotaWarningSettings === 'object'
+          ? storedConfig.quotaWarningSettings
+          : {}),
+      })
+    } catch {
+      storedConfig.quotaWarningSettings = {
+        ...defaultConfig.quotaWarningSettings,
+        thresholds: [...defaultConfig.quotaWarningSettings.thresholds],
+      }
+    }
     if (!Array.isArray(storedConfig.platforms)) {
       storedConfig.platforms = []
     }
+    this._lastKnownConfig = this._cloneConfig(storedConfig)
     return storedConfig
   }
 
@@ -37,11 +139,17 @@ class WebhookConfigService {
       ...defaultConfig.notificationTypes,
       ...(config.notificationTypes || {}),
     }
+    config.quotaWarningSettings = this.validateAndNormalizeQuotaWarningSettings({
+      ...defaultConfig.quotaWarningSettings,
+      ...(config.quotaWarningSettings || {}),
+    })
 
     this.validateConfig(config)
     config.updatedAt = new Date().toISOString()
 
     await redis.client.set(this.DEFAULT_CONFIG_KEY, JSON.stringify(config))
+    this._configVersion += 1
+    this._lastKnownConfig = this._cloneConfig(config)
     logger.info('Webhook配置已保存')
     return config
   }
@@ -65,16 +173,25 @@ class WebhookConfigService {
    * 获取webhook配置
    */
   async getConfig() {
+    if (redis.isConnected === false || !redis.client) {
+      if (this._lastKnownConfig) {
+        return this._cloneConfig(this._lastKnownConfig)
+      }
+      return this.getDefaultConfig()
+    }
     try {
       return await this._loadStoredOrDefault()
     } catch (error) {
       logger.error('获取webhook配置失败:', error)
+      if (this._lastKnownConfig) {
+        return this._cloneConfig(this._lastKnownConfig)
+      }
       return this.getDefaultConfig()
     }
   }
 
   /**
-   * 保存 webhook 全局设置（enabled / notificationTypes / retrySettings）
+   * 保存 webhook 全局设置（enabled / notificationTypes / retrySettings / quotaWarningSettings）
    * 不覆盖 platforms：渠道增删改走专用方法，避免前端旧快照并发写回导致渠道丢失
    */
   async saveConfig(incoming) {
@@ -100,6 +217,22 @@ class WebhookConfigService {
           }
         }
 
+        if (incoming?.quotaWarningSettings !== undefined) {
+          if (
+            !incoming.quotaWarningSettings ||
+            typeof incoming.quotaWarningSettings !== 'object' ||
+            Array.isArray(incoming.quotaWarningSettings)
+          ) {
+            throw badRequest('配额预警配置格式无效')
+          }
+          const { quotaWarningSettings: defaultQuotaSettings } = this.getDefaultConfig()
+          config.quotaWarningSettings = this.validateAndNormalizeQuotaWarningSettings({
+            ...defaultQuotaSettings,
+            ...(config.quotaWarningSettings || {}),
+            ...incoming.quotaWarningSettings,
+          })
+        }
+
         return config
       })
     } catch (error) {
@@ -114,6 +247,10 @@ class WebhookConfigService {
   validateConfig(config) {
     if (!config || typeof config !== 'object') {
       throw new Error('无效的配置格式')
+    }
+
+    if (config.quotaWarningSettings !== undefined) {
+      this.validateAndNormalizeQuotaWarningSettings(config.quotaWarningSettings)
     }
 
     // 验证平台配置
@@ -379,6 +516,11 @@ class WebhookConfigService {
         maxRetries: 3,
         retryDelay: 1000, // 毫秒
         timeout: 10000, // 毫秒
+      },
+      quotaWarningSettings: {
+        thresholds: [...DEFAULT_QUOTA_WARNING_SETTINGS.thresholds], // 总额度/日额度使用率阈值(%)，正整数 1~100 升序去重，最多 5 档
+        expiryDays: DEFAULT_QUOTA_WARNING_SETTINGS.expiryDays, // 到期前提醒天数（0 表示关闭到期提醒，1~90）
+        prepaidLowBalance: DEFAULT_QUOTA_WARNING_SETTINGS.prepaidLowBalance, // 预付费余额低于该美元值时预警（0 表示关闭）
       },
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),

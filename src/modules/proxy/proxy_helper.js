@@ -7,8 +7,9 @@ import { config } from '../../../config/config.js'
  * 支持 SOCKS5 和 HTTP/HTTPS 代理，可配置 IPv4/IPv6
  */
 export class ProxyHelper {
-  // 缓存代理 Agent，避免重复创建浪费连接
+  // 有界 LRU 缓存代理 Agent，避免长跑实例无限增长且淘汰时销毁连接池
   static _agentCache = new Map()
+  static _maxAgentCacheSize = 512
 
   /**
    * 创建代理 Agent
@@ -67,22 +68,26 @@ export class ProxyHelper {
         agentCommonOptions.timeout = proxySettings.timeout
       }
 
-      // 缓存键：保证相同配置的代理可复用
-      const cacheKey = JSON.stringify({
-        type: proxy.type,
-        host: proxy.host,
-        port: proxy.port,
-        username: proxy.username,
-        password: proxy.password,
-        family: useIPv4,
-        keepAlive: agentCommonOptions.keepAlive,
-        maxSockets: agentCommonOptions.maxSockets,
-        maxFreeSockets: agentCommonOptions.maxFreeSockets,
-        timeout: agentCommonOptions.timeout,
-      })
+      // 缓存键：使用 JSON 数组避免凭据含分隔符时的键碰撞
+      const cacheKey = JSON.stringify([
+        proxy.type,
+        proxy.host,
+        proxy.port,
+        proxy.username ?? null,
+        proxy.password ?? null,
+        useIPv4,
+        agentCommonOptions.keepAlive ?? null,
+        agentCommonOptions.maxSockets ?? null,
+        agentCommonOptions.maxFreeSockets ?? null,
+        agentCommonOptions.timeout ?? null,
+      ])
 
-      if (ProxyHelper._agentCache.has(cacheKey)) {
-        return ProxyHelper._agentCache.get(cacheKey)
+      const cachedAgent = ProxyHelper._agentCache.get(cacheKey)
+      if (cachedAgent) {
+        // 刷新 LRU 顺序
+        ProxyHelper._agentCache.delete(cacheKey)
+        ProxyHelper._agentCache.set(cacheKey, cachedAgent)
+        return cachedAgent
       }
 
       // 构建认证信息
@@ -117,6 +122,12 @@ export class ProxyHelper {
       }
 
       if (agent) {
+        if (ProxyHelper._agentCache.size >= ProxyHelper._maxAgentCacheSize) {
+          const oldestKey = ProxyHelper._agentCache.keys().next().value
+          const oldestAgent = ProxyHelper._agentCache.get(oldestKey)
+          ProxyHelper._agentCache.delete(oldestKey)
+          ProxyHelper._retireEvictedAgent(oldestAgent)
+        }
         ProxyHelper._agentCache.set(cacheKey, agent)
       }
 
@@ -124,6 +135,45 @@ export class ProxyHelper {
     } catch (error) {
       logger.warn('Failed to create proxy agent:', error.message)
       return null
+    }
+  }
+
+  static _hasActiveSockets(agent) {
+    if (!agent || typeof agent !== 'object') {
+      return false
+    }
+    for (const bucket of [agent.sockets, agent.requests]) {
+      if (!bucket || typeof bucket !== 'object') {
+        continue
+      }
+      for (const list of Object.values(bucket)) {
+        if (Array.isArray(list) ? list.length > 0 : Boolean(list)) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  static _retireEvictedAgent(agent) {
+    if (!agent || typeof agent !== 'object') {
+      return
+    }
+    if (!ProxyHelper._hasActiveSockets(agent)) {
+      agent.destroy?.()
+      return
+    }
+    // 仍有在途请求（如长 SSE 流）：禁止 destroy() 掐断活动 socket，仅释放空闲连接并停用 keepAlive
+    agent.keepAlive = false
+    if (agent.freeSockets && typeof agent.freeSockets === 'object') {
+      for (const list of Object.values(agent.freeSockets)) {
+        if (!Array.isArray(list)) {
+          continue
+        }
+        for (const sock of list) {
+          sock?.destroy?.()
+        }
+      }
     }
   }
 

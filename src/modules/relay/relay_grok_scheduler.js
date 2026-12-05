@@ -180,24 +180,62 @@ class GrokScheduler {
         await releaseGroupCostHoldOnce()
         return []
       }
+      const excluded = options.excludedAccountIds
+      const stickyKey = options.stickyKey || null
+      // 粘性快速路径：命中组内有效成员时只读取解密这 1 个账号，跳过全组水合
+      if (stickyKey) {
+        try {
+          const mappedAccountId = await redis.getSessionAccountMapping?.(stickyKey)
+          if (mappedAccountId && !excluded?.has(mappedAccountId) && memberIds.includes(mappedAccountId)) {
+            const mappedAccount = await grokAccountService.getAccount(mappedAccountId, { decryptSecrets: true })
+            if (mappedAccount && (await this._isGrokAccountUsable(mappedAccount, requestedModel, options))) {
+              const ready = await this._ensureTokenReady(mappedAccount)
+              if (ready) {
+                await redis.extendSessionAccountMappingTTL?.(stickyKey)
+                logger.info(`[GrokScheduler] sticky hit (group) account=${ready.id}`)
+                return [ready]
+              }
+            }
+          }
+        } catch (error) {
+          console.error(error)
+        }
+      }
+
+      const filteredMemberIds = excluded ? memberIds.filter((id) => !excluded.has(id)) : memberIds
       const accounts = await Promise.all(
-        memberIds.map(async (memberId) => {
+        filteredMemberIds.map(async (memberId) => {
           try {
-            return await grokAccountService.getAccount(memberId, { decryptSecrets: true })
+            return await grokAccountService.getAccount(memberId, { decryptSecrets: false })
           } catch (error) {
             console.error(error)
             return null
           }
         }),
       )
-      const result = []
+      const usableList = []
       for (const account of accounts) {
+        if (!account) {
+          continue
+        }
         if (!(await this._isGrokAccountUsable(account, requestedModel, options))) {
           continue
         }
-        const ready = await this._ensureTokenReady(account)
+        usableList.push(account)
+      }
+      const sorted = commonHelper.sortAccountsByPriority
+        ? commonHelper.sortAccountsByPriority(usableList)
+        : usableList.sort((left, right) => (parseInt(left.priority, 10) || 50) - (parseInt(right.priority, 10) || 50))
+      const result = []
+      for (const candidate of sorted) {
+        const hydrated = await grokAccountService.getAccount(candidate.id, { decryptSecrets: true })
+        if (!hydrated) {
+          continue
+        }
+        const ready = await this._ensureTokenReady(hydrated)
         if (ready) {
           result.push(ready)
+          break
         }
       }
       if (result.length === 0) {
@@ -216,6 +254,7 @@ class GrokScheduler {
     let isDedicatedBinding = false
     const mediaGeneration = Boolean(options.mediaGeneration)
     const hasBinding = Boolean(apiKeyData?.grokAccountId)
+    const stickyKey = sessionHash ? RedisKeys.session.unifiedGrokMapping(sessionHash) : null
 
     if (hasBinding) {
       const binding = apiKeyData.grokAccountId
@@ -226,6 +265,8 @@ class GrokScheduler {
           requiredAuthType: options.requiredAuthType,
           holdTarget: apiKeyData,
           deferGroupAdmission: options.deferGroupAdmission === true,
+          excludedAccountIds: options.excludedAccountIds,
+          stickyKey,
         })
         // 分组绑定：只在组内选，绝不退回共享池
         if (!candidates.length) {
@@ -260,32 +301,77 @@ class GrokScheduler {
         }
       }
     } else {
-      // 共享池：仅 shared（兼容旧数据 accountType 空）；独占分组成员不进池
+      // 共享池：先查粘性会话（命中只解密这 1 个账号，跳过全池扫描与解密）
       const exclusiveMemberIds = await groupPolicy.collectExclusiveMemberIds(accountGroupService, 'grok')
+      if (stickyKey) {
+        try {
+          const mappedAccountId = await redis.getSessionAccountMapping?.(stickyKey)
+          if (
+            mappedAccountId &&
+            !options.excludedAccountIds?.has(mappedAccountId) &&
+            !exclusiveMemberIds.has(mappedAccountId)
+          ) {
+            const mapped = await grokAccountService.getAccount(mappedAccountId, { decryptSecrets: true })
+            if (
+              mapped &&
+              (!mapped.accountType || mapped.accountType === 'shared') &&
+              (await this._isGrokAccountUsable(mapped, requestedModel, {
+                mediaGeneration,
+                requiredAuthType: options.requiredAuthType,
+              }))
+            ) {
+              const ready = await this._ensureTokenReady(mapped)
+              if (ready) {
+                await redis.extendSessionAccountMappingTTL?.(stickyKey)
+                logger.info(`[GrokScheduler] sticky hit session=${sessionHash} account=${ready.id}`)
+                return ready
+              }
+            }
+          }
+        } catch (error) {
+          console.error(error)
+        }
+      }
+
+      // 未命中粘性：先按列表数据做同步门控与优先级排序，仅对最终选中的候选执行密钥解密与 token 校验
       const all = await grokAccountService.getAllAccounts(false)
       const sharedListed = all.filter(
-        (item) => item.accountType === 'shared' || !item.accountType || item.accountType === '',
+        (item) =>
+          item &&
+          (item.accountType === 'shared' || !item.accountType || item.accountType === '') &&
+          !exclusiveMemberIds.has(item.id) &&
+          !options.excludedAccountIds?.has(item.id),
       )
-      const hydrated = await Promise.all(
-        sharedListed.map((item) => grokAccountService.getAccount(item.id, { decryptSecrets: true })),
-      )
-      for (const account of hydrated) {
-        if (!account) {
-          continue
+
+      const usableListed = []
+      for (const account of sharedListed) {
+        if (
+          await this._isGrokAccountUsable(account, requestedModel, {
+            mediaGeneration,
+            requiredAuthType: options.requiredAuthType,
+          })
+        ) {
+          usableListed.push(account)
         }
-        if (exclusiveMemberIds.has(account.id)) {
+      }
+
+      const sortedListed = commonHelper.sortAccountsByPriority
+        ? commonHelper.sortAccountsByPriority(usableListed)
+        : usableListed.sort((left, right) => (parseInt(left.priority, 10) || 50) - (parseInt(right.priority, 10) || 50))
+
+      for (const item of sortedListed) {
+        const account = await grokAccountService.getAccount(item.id, { decryptSecrets: true })
+        if (!account) {
           continue
         }
         // 双重保险：解密后仍校验 shared
         if (account.accountType && account.accountType !== 'shared') {
           continue
         }
-        if (!(await this._isGrokAccountUsable(account, requestedModel, { mediaGeneration, requiredAuthType: options.requiredAuthType }))) {
-          continue
-        }
         const ready = await this._ensureTokenReady(account)
         if (ready) {
           candidates.push(ready)
+          break
         }
       }
     }
@@ -298,30 +384,6 @@ class GrokScheduler {
       error.code = hasBinding ? 'grok_binding_unavailable' : 'grok_pool_exhausted'
       error.type = hasBinding ? 'binding_error' : 'resource_exhausted'
       throw error
-    }
-
-    // 粘性会话（专属绑定不走粘性）
-    const stickyKey = sessionHash ? RedisKeys.session.unifiedGrokMapping(sessionHash) : null
-    if (stickyKey && !isDedicatedBinding) {
-      try {
-        const mappedAccountId = await redis.getSessionAccountMapping?.(stickyKey)
-        if (mappedAccountId) {
-          const mapped = candidates.find((account) => account.id === mappedAccountId)
-          if (
-            mapped &&
-            (await this._isGrokAccountUsable(mapped, requestedModel, {
-              mediaGeneration,
-              requiredAuthType: options.requiredAuthType,
-            }))
-          ) {
-            await redis.extendSessionAccountMappingTTL?.(stickyKey)
-            logger.info(`[GrokScheduler] sticky hit session=${sessionHash} account=${mapped.id}`)
-            return mapped
-          }
-        }
-      } catch (error) {
-        console.error(error)
-      }
     }
 
     const sorted = commonHelper.sortAccountsByPriority

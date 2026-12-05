@@ -30,14 +30,14 @@ class DroidAccountService {
     // 使用 commonHelper 的加密器
     this._encryptor = createEncryptor('droid-account-salt')
 
-    // 定期清理缓存（每10分钟）
+    // 定期清理过期缓存（每10分钟）
     setInterval(
       () => {
-        this._encryptor.clearCache()
+        this._encryptor.cleanupCache()
         logger.info('Droid decrypt cache cleanup completed', this._encryptor.getStats())
       },
       10 * 60 * 1000,
-    )
+    ).unref?.()
 
     this.supportedEndpointTypes = new Set(['anthropic', 'openai', 'comm'])
   }

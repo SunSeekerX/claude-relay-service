@@ -35,12 +35,18 @@ import { router as grokVideoRoutes } from './admin_grok_video_routes.js'
 import { router as securityRoutes } from './admin_security_routes.js'
 import { router as settingsRoutes } from './admin_settings_routes.js'
 import { router as systemUpdateRoutes } from '../system_update/system_update_routes.js'
+import { createAdminAuditMiddleware } from './admin_audit_service.js'
+import { router as adminAuditRoutes } from './admin_audit_routes.js'
+import { router as adminBackupRoutes } from './admin_backup_routes.js'
 /**
  * Admin Routes - 主入口文件
  * 导入并挂载所有子路由模块
  */
 
 export const router = express.Router()
+
+// 全站管理写操作审计中间件（DEC_20261205_163303）
+router.use(createAdminAuditMiddleware())
 
 // 导入所有子路由
 
@@ -76,6 +82,8 @@ router.use('/', grokVideoRoutes)
 router.use('/', securityRoutes)
 router.use('/', settingsRoutes)
 router.use('/', systemUpdateRoutes)
+router.use('/', adminAuditRoutes)
+router.use('/', adminBackupRoutes)
 
 // 使用相对路径的模块（需要指定基础路径前缀）
 router.use('/account-groups', accountGroupsRoutes)

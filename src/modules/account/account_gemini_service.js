@@ -78,8 +78,8 @@ const keepAliveAgent = new https.Agent({
   keepAlive: true,
   keepAliveMsecs: 30000, // 每30秒发送一次 keep-alive 探测
   timeout: 120000, // 120秒连接超时
-  maxSockets: 100, // 最大并发连接数
-  maxFreeSockets: 10, // 保持的空闲连接数
+  maxSockets: 4096, // 最大并发连接数
+  maxFreeSockets: 256, // 保持的空闲连接数
 })
 
 logger.info('Gemini HTTPS Agent initialized with TCP Keep-Alive support')
@@ -184,14 +184,14 @@ export const countTokensAntigravity = async (client, contents, model, proxyConfi
   return response
 }
 
-// 定期清理缓存（每10分钟）
+// 定期清理过期缓存（每10分钟）
 setInterval(
   () => {
-    encryptor.clearCache()
+    encryptor.cleanupCache()
     logger.info('Gemini decrypt cache cleanup completed', encryptor.getStats())
   },
   10 * 60 * 1000,
-)
+).unref?.()
 
 // 创建 OAuth2 客户端（支持代理配置）
 // requireCredentials：授权/换 token/刷新 必须 true；持有现成 access_token 的转发可为 false
@@ -751,6 +751,10 @@ export const getAllAccounts = async () => {
       // 转换 schedulable 字符串为布尔值（与 getAccount 保持一致）
       accountData.schedulable = accountData.schedulable !== 'false' // 默认为true，只有明确设置为'false'才为false
 
+      if (typeof accountData.supportedModels === 'string') {
+        accountData.supportedModels = parseStoredAccountModels(accountData.supportedModels)
+      }
+
       const tokenExpiresAt = accountData.expiresAt || null
       const subscriptionExpiresAt =
         accountData.subscriptionExpiresAt && accountData.subscriptionExpiresAt !== ''
@@ -896,13 +900,14 @@ export const selectAvailableAccount = async (apiKeyId, sessionHash = null) => {
   return selectedAccount
 }
 
-// 检查 token 是否过期
+// 检查 token 是否过期（兼容 getAllAccounts 返回的 tokenExpiresAt 字段，避免误用 subscriptionExpiresAt）
 export const isTokenExpired = (account) => {
-  if (!account.expiresAt) {
+  const tokenExpiry = Object.hasOwn(account, 'tokenExpiresAt') ? account.tokenExpiresAt : account.expiresAt
+  if (!tokenExpiry) {
     return true
   }
 
-  const expiryTime = new Date(account.expiresAt).getTime()
+  const expiryTime = new Date(tokenExpiry).getTime()
   const now = Date.now()
   const buffer = 10 * 1000 // 10秒缓冲
 
@@ -1072,11 +1077,13 @@ export const refreshAccountToken = async (accountId) => {
   }
 }
 
-// 标记账户被使用
+// 标记账户被使用（直写 lastUsedAt，消除全量 HGETALL+解密+回写，同时保持同优先级轮转顺序）
 export const markAccountUsed = async (accountId) => {
-  await updateAccount(accountId, {
-    lastUsedAt: new Date().toISOString(),
-  })
+  const client = redisClient.getClientSafe()
+  const key = RedisKeys.accounts.gemini(accountId)
+  if (await client.exists(key)) {
+    await client.hset(key, 'lastUsedAt', new Date(Date.now()).toISOString())
+  }
 }
 
 // 设置账户限流状态

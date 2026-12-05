@@ -7,6 +7,7 @@ import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { accountGroupService } from './account_group_service.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
+import { LRUCache } from '../../common/lru_cache.js'
 // 加密相关常量
 const ALGORITHM = 'aes-256-cbc'
 const IV_LENGTH = 16
@@ -17,46 +18,34 @@ const ENCRYPTION_SALT = config.security?.azureOpenaiSalt || 'azure-openai-accoun
 class EncryptionKeyManager {
   constructor() {
     this.keyCache = new Map()
-    this.keyRotationInterval = 24 * 60 * 60 * 1000 // 24小时
   }
 
   getKey(version = 'current') {
     const cached = this.keyCache.get(version)
-    if (cached && Date.now() - cached.timestamp < this.keyRotationInterval) {
-      return cached.key
+    if (cached) {
+      return cached
     }
 
-    // 生成新密钥
+    // 密钥与 salt 固定，派生一次后常驻缓存，避免定期同步 scryptSync 阻塞事件循环
     const key = crypto.scryptSync(config.security.encryptionKey, ENCRYPTION_SALT, 32)
-    this.keyCache.set(version, {
-      key,
-      timestamp: Date.now(),
-    })
+    this.keyCache.set(version, key)
 
-    logger.debug('Azure OpenAI encryption key generated/refreshed')
+    logger.debug('Azure OpenAI encryption key generated and cached')
     return key
   }
 
-  // 清理过期密钥
-  cleanup() {
-    const now = Date.now()
-    for (const [version, cached] of this.keyCache.entries()) {
-      if (now - cached.timestamp > this.keyRotationInterval) {
-        this.keyCache.delete(version)
-      }
-    }
-  }
+  cleanup() {}
 }
 
 const encryptionKeyManager = new EncryptionKeyManager()
+const decryptCache = new LRUCache(4096)
 
-// 定期清理过期密钥
 setInterval(
   () => {
-    encryptionKeyManager.cleanup()
+    decryptCache.cleanup()
   },
-  60 * 60 * 1000,
-) // 每小时清理一次
+  10 * 60 * 1000,
+).unref?.()
 
 // 生成加密密钥 - 使用安全的密钥管理器
 const generateEncryptionKey = () => encryptionKeyManager.getKey()
@@ -74,10 +63,15 @@ export const encrypt = (text) => {
   return `${iv.toString('hex')}:${encrypted.toString('hex')}`
 }
 
-// 解密函数 - 移除缓存以提高安全性
+// 解密函数（带 5 分钟 TTL 的 LRU 缓存）
 export const decrypt = (text) => {
   if (!text) {
     return ''
+  }
+
+  const cached = decryptCache.get(text)
+  if (cached !== undefined) {
+    return cached
   }
 
   try {
@@ -96,6 +90,7 @@ export const decrypt = (text) => {
     let decrypted = decipher.update(encryptedText)
     decrypted = Buffer.concat([decrypted, decipher.final()])
     const result = decrypted.toString()
+    decryptCache.set(text, result, 5 * 60 * 1000)
 
     return result
   } catch (error) {

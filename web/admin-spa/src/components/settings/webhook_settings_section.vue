@@ -59,6 +59,142 @@
             />
           </div>
         </div>
+
+        <!-- 配额与到期告警阈值：始终可见 -->
+        <div class="wh-quota-card">
+          <div class="wh-quota-card__head">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <i
+                  aria-hidden="true"
+                  class="i-lucide-sliders-horizontal text-base text-blue-600 dark:text-blue-400"
+                ></i>
+                <h4 class="text-sm font-semibold text-gray-900 dark:text-gray-100">
+                  配额与到期告警阈值
+                </h4>
+              </div>
+              <p class="t-text-secondary mt-0.5 text-sm">
+                配置 API Key 额度使用率预警档位、到期前提醒天数与预付费低余额预警线
+              </p>
+            </div>
+            <button
+              class="btn btn-primary h-8 shrink-0 px-3 text-sm"
+              :disabled="savingQuotaSettings"
+              type="button"
+              @click="saveQuotaWarningSettings"
+            >
+              <i
+                class="mr-1.5"
+                :class="
+                  savingQuotaSettings ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-save'
+                "
+              ></i>
+              {{ savingQuotaSettings ? '保存中...' : '保存设置' }}
+            </button>
+          </div>
+
+          <div class="space-y-4">
+            <div>
+              <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  额度使用率预警阈值（%）
+                </span>
+                <span class="t-text-secondary text-sm">
+                  {{ quotaThresholdSummary }}
+                </span>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-for="preset in PRESET_QUOTA_THRESHOLDS"
+                  :key="preset"
+                  :aria-pressed="isThresholdSelected(preset)"
+                  class="wh-threshold-chip"
+                  :class="{ 'wh-threshold-chip--active': isThresholdSelected(preset) }"
+                  type="button"
+                  @click="toggleQuotaThreshold(preset)"
+                >
+                  {{ preset }}%
+                </button>
+
+                <button
+                  v-for="custom in customQuotaThresholds"
+                  :key="`custom-${custom}`"
+                  :aria-pressed="true"
+                  class="wh-threshold-chip wh-threshold-chip--active"
+                  title="点击移除自定义阈值"
+                  type="button"
+                  @click="removeQuotaThreshold(custom)"
+                >
+                  <span>{{ custom }}%</span>
+                  <i aria-hidden="true" class="i-lucide-x ml-1 text-sm"></i>
+                </button>
+              </div>
+
+              <div class="mt-2.5 flex flex-wrap items-center gap-2">
+                <input
+                  v-model="customThresholdInput"
+                  aria-label="自定义预警阈值百分比"
+                  class="form-input w-40"
+                  max="100"
+                  min="1"
+                  placeholder="自定义 1-100"
+                  step="1"
+                  type="number"
+                  @keydown.enter.prevent="addCustomThreshold"
+                />
+                <button
+                  class="btn btn-secondary h-8 px-3 text-sm"
+                  type="button"
+                  @click="addCustomThreshold"
+                >
+                  <i aria-hidden="true" class="i-lucide-plus mr-1"></i>
+                  添加档位
+                </button>
+                <span class="t-text-secondary text-sm">
+                  支持 1~100 正整数，最多 5 档（默认 80%、95%）
+                </span>
+              </div>
+            </div>
+
+            <div class="wh-quota-grid">
+              <label class="wh-field">
+                <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  Key 到期前提醒天数
+                </span>
+                <input
+                  v-model.number="webhookConfig.quotaWarningSettings.expiryDays"
+                  class="form-input"
+                  max="90"
+                  min="0"
+                  placeholder="3"
+                  step="1"
+                  type="number"
+                />
+                <span class="t-text-secondary text-sm">
+                  默认 3 天，填 0 表示关闭到期提醒（范围 0~90）
+                </span>
+              </label>
+
+              <label class="wh-field">
+                <span class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  预付费低余额预警线（美元）
+                </span>
+                <input
+                  v-model.number="webhookConfig.quotaWarningSettings.prepaidLowBalance"
+                  class="form-input"
+                  min="0"
+                  placeholder="5"
+                  step="0.5"
+                  type="number"
+                />
+                <span class="t-text-secondary text-sm">
+                  默认 $5，填 0 表示关闭预付费低余额提醒
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- 通知渠道：整宽模块 -->
@@ -565,6 +701,14 @@ import ActionDropdown from '@/components/common/action_dropdown.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 
+const PRESET_QUOTA_THRESHOLDS = [70, 80, 90, 95, 100]
+const MAX_QUOTA_THRESHOLDS = 5
+const DEFAULT_QUOTA_WARNING_SETTINGS = {
+  thresholds: [80, 95],
+  expiryDays: 3,
+  prepaidLowBalance: 5
+}
+
 const DEFAULT_NOTIFICATION_TYPES = {
   accountAnomaly: true,
   quotaWarning: true,
@@ -576,9 +720,15 @@ const DEFAULT_NOTIFICATION_TYPES = {
 
 const NOTIFICATION_TYPE_META = {
   accountAnomaly: { name: '账号异常', description: '账号状态异常、认证失败等' },
-  quotaWarning: { name: '配额警告', description: 'API 调用配额不足' },
-  systemError: { name: '系统错误', description: '系统运行错误和故障' },
-  securityAlert: { name: '安全警报', description: '安全相关警报' },
+  quotaWarning: {
+    name: '配额警告',
+    description: 'API Key 额度达到预警阈值、预付费低余额或即将到期时提醒'
+  },
+  systemError: { name: '系统错误', description: 'Redis 连接异常或后台关键任务运行故障时提醒' },
+  securityAlert: {
+    name: '安全警报',
+    description: '管理员登录限流、兑换码防爆破锁定或凭据变更时提醒'
+  },
   rateLimitRecovery: { name: '限流恢复', description: '限流状态恢复时提醒' },
   test: { name: '测试通知', description: '用于测试连接' }
 }
@@ -680,7 +830,55 @@ const urlError = ref(false)
 const urlValid = ref(false)
 const testingConnection = ref(false)
 const savingPlatform = ref(false)
+const savingQuotaSettings = ref(false)
+const customThresholdInput = ref('')
 const platformForm = ref(emptyPlatformForm())
+
+const normalizeQuotaWarningSettings = (raw) => {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      thresholds: [...DEFAULT_QUOTA_WARNING_SETTINGS.thresholds],
+      expiryDays: DEFAULT_QUOTA_WARNING_SETTINGS.expiryDays,
+      prepaidLowBalance: DEFAULT_QUOTA_WARNING_SETTINGS.prepaidLowBalance
+    }
+  }
+  const rawThresholds = Array.isArray(raw.thresholds)
+    ? raw.thresholds
+    : DEFAULT_QUOTA_WARNING_SETTINGS.thresholds
+  const thresholds = [
+    ...new Set(
+      rawThresholds
+        .map((item) => Number(item))
+        .filter((num) => Number.isInteger(num) && num >= 1 && num <= 100)
+    )
+  ]
+    .sort((a, b) => a - b)
+    .slice(0, MAX_QUOTA_THRESHOLDS)
+  const parsedExpiry = Number(raw.expiryDays)
+  const expiryDays =
+    raw.expiryDays !== undefined &&
+    raw.expiryDays !== null &&
+    raw.expiryDays !== '' &&
+    Number.isInteger(parsedExpiry) &&
+    parsedExpiry >= 0 &&
+    parsedExpiry <= 90
+      ? parsedExpiry
+      : DEFAULT_QUOTA_WARNING_SETTINGS.expiryDays
+  const parsedPrepaid = Number(raw.prepaidLowBalance)
+  const prepaidLowBalance =
+    raw.prepaidLowBalance !== undefined &&
+    raw.prepaidLowBalance !== null &&
+    raw.prepaidLowBalance !== '' &&
+    Number.isFinite(parsedPrepaid) &&
+    parsedPrepaid >= 0
+      ? parsedPrepaid
+      : DEFAULT_QUOTA_WARNING_SETTINGS.prepaidLowBalance
+  return {
+    thresholds,
+    expiryDays,
+    prepaidLowBalance
+  }
+}
 
 const webhookConfig = ref({
   enabled: false,
@@ -690,6 +888,11 @@ const webhookConfig = ref({
     maxRetries: 3,
     retryDelay: 1000,
     timeout: 10000
+  },
+  quotaWarningSettings: {
+    thresholds: [...DEFAULT_QUOTA_WARNING_SETTINGS.thresholds],
+    expiryDays: DEFAULT_QUOTA_WARNING_SETTINGS.expiryDays,
+    prepaidLowBalance: DEFAULT_QUOTA_WARNING_SETTINGS.prepaidLowBalance
   }
 })
 
@@ -704,6 +907,20 @@ const confirmModalConfig = ref({
 const confirmResolve = ref(null)
 
 const platforms = computed(() => webhookConfig.value.platforms || [])
+
+const selectedQuotaThresholds = computed(
+  () => webhookConfig.value.quotaWarningSettings?.thresholds || []
+)
+
+const customQuotaThresholds = computed(() =>
+  selectedQuotaThresholds.value.filter((item) => !PRESET_QUOTA_THRESHOLDS.includes(item))
+)
+
+const quotaThresholdSummary = computed(() =>
+  selectedQuotaThresholds.value.length > 0
+    ? `已选：${selectedQuotaThresholds.value.map((item) => `${item}%`).join('、')}`
+    : '未启用百分比阈值预警'
+)
 
 const notificationTypeKeys = computed(() => {
   const ordered = Object.keys(DEFAULT_NOTIFICATION_TYPES)
@@ -833,6 +1050,7 @@ const loadWebhookConfig = async () => {
           timeout: 10000,
           ...(config.retrySettings || {})
         },
+        quotaWarningSettings: normalizeQuotaWarningSettings(config.quotaWarningSettings),
         platforms: config.platforms || []
       }
     } else {
@@ -858,7 +1076,8 @@ const buildSettingsPayload = () => ({
     retryDelay: 1000,
     timeout: 10000,
     ...(webhookConfig.value.retrySettings || {})
-  }
+  },
+  quotaWarningSettings: normalizeQuotaWarningSettings(webhookConfig.value.quotaWarningSettings)
 })
 
 // 前端也串行化设置保存，避免开关连点时本地状态互相覆盖
@@ -891,6 +1110,7 @@ const saveWebhookConfig = async (options = {}) => {
               timeout: 10000,
               ...(saved.retrySettings || {})
             },
+            quotaWarningSettings: normalizeQuotaWarningSettings(saved.quotaWarningSettings),
             // 渠道以服务端为准（设置保存本就不改 platforms，这里同步最新）
             platforms: Array.isArray(saved.platforms)
               ? saved.platforms
@@ -922,6 +1142,92 @@ const saveWebhookConfig = async (options = {}) => {
     () => undefined
   )
   return pending
+}
+
+const isThresholdSelected = (value) => selectedQuotaThresholds.value.includes(value)
+
+const setQuotaThresholds = (nextThresholds) => {
+  if (!webhookConfig.value.quotaWarningSettings) {
+    webhookConfig.value.quotaWarningSettings = normalizeQuotaWarningSettings(null)
+  }
+  webhookConfig.value.quotaWarningSettings.thresholds = [...new Set(nextThresholds)].sort(
+    (a, b) => a - b
+  )
+}
+
+const toggleQuotaThreshold = (value) => {
+  if (isThresholdSelected(value)) {
+    setQuotaThresholds(selectedQuotaThresholds.value.filter((item) => item !== value))
+    return
+  }
+  if (selectedQuotaThresholds.value.length >= MAX_QUOTA_THRESHOLDS) {
+    showToast(`最多配置 ${MAX_QUOTA_THRESHOLDS} 档预警阈值`, 'error')
+    return
+  }
+  setQuotaThresholds([...selectedQuotaThresholds.value, value])
+}
+
+const removeQuotaThreshold = (value) => {
+  setQuotaThresholds(selectedQuotaThresholds.value.filter((item) => item !== value))
+}
+
+const addCustomThreshold = () => {
+  const raw = String(customThresholdInput.value ?? '').trim()
+  if (!raw) return
+  const num = Number(raw)
+  if (!Number.isInteger(num) || num < 1 || num > 100) {
+    showToast('自定义预警阈值须为 1~100 的正整数', 'error')
+    return
+  }
+  if (isThresholdSelected(num)) {
+    customThresholdInput.value = ''
+    return
+  }
+  if (selectedQuotaThresholds.value.length >= MAX_QUOTA_THRESHOLDS) {
+    showToast(`最多配置 ${MAX_QUOTA_THRESHOLDS} 档预警阈值`, 'error')
+    return
+  }
+  setQuotaThresholds([...selectedQuotaThresholds.value, num])
+  customThresholdInput.value = ''
+}
+
+const saveQuotaWarningSettings = async () => {
+  if (!isMounted.value) return
+  const settings = webhookConfig.value.quotaWarningSettings || {}
+  const expiryDays = Number(settings.expiryDays)
+  if (
+    settings.expiryDays === '' ||
+    settings.expiryDays === null ||
+    settings.expiryDays === undefined ||
+    !Number.isInteger(expiryDays) ||
+    expiryDays < 0 ||
+    expiryDays > 90
+  ) {
+    showToast('到期前提醒天数必须为 0~90 的整数', 'error')
+    return
+  }
+  const prepaidLowBalance = Number(settings.prepaidLowBalance)
+  if (
+    settings.prepaidLowBalance === '' ||
+    settings.prepaidLowBalance === null ||
+    settings.prepaidLowBalance === undefined ||
+    !Number.isFinite(prepaidLowBalance) ||
+    prepaidLowBalance < 0
+  ) {
+    showToast('预付费低余额预警线必须为大于等于 0 的数字', 'error')
+    return
+  }
+  if (selectedQuotaThresholds.value.length > MAX_QUOTA_THRESHOLDS) {
+    showToast(`配额预警阈值最多配置 ${MAX_QUOTA_THRESHOLDS} 档`, 'error')
+    return
+  }
+
+  savingQuotaSettings.value = true
+  try {
+    await saveWebhookConfig({ silent: false })
+  } finally {
+    if (isMounted.value) savingQuotaSettings.value = false
+  }
 }
 
 const onEnabledChange = async (value) => {
@@ -1477,5 +1783,73 @@ onBeforeUnmount(() => {
 .wh-field__label {
   font-size: 0.875rem;
   color: var(--text-secondary);
+}
+
+.wh-quota-card {
+  margin-top: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid var(--divider-color);
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--text-primary) 2%, transparent);
+}
+
+.wh-quota-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.875rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--divider-color);
+}
+
+.wh-quota-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+}
+
+@media (min-width: 640px) {
+  .wh-quota-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.wh-threshold-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--divider-color);
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.wh-threshold-chip:hover {
+  border-color: #3b82f6;
+  color: var(--text-primary);
+}
+
+.wh-threshold-chip--active {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+  font-weight: 500;
+}
+
+:global(.dark) .wh-threshold-chip--active {
+  border-color: #60a5fa;
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
 }
 </style>

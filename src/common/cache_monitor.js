@@ -150,7 +150,7 @@ class CacheMonitor {
         this.performSecurityCleanup()
       },
       10 * 60 * 1000,
-    )
+    ).unref?.()
 
     // 每 30 分钟强制完整清理
     setInterval(() => {
@@ -159,7 +159,7 @@ class CacheMonitor {
         monitor.cache.clear()
         logger.info(`Force cleared cache: ${name}`)
       }
-    }, this.securityConfig.forceCleanupInterval)
+    }, this.securityConfig.forceCleanupInterval).unref?.()
   }
 
   /**
@@ -175,7 +175,7 @@ class CacheMonitor {
         )
       },
       5 * 60 * 1000,
-    )
+    ).unref?.()
 
     // 每 30 分钟生成一次详细报告
     setInterval(
@@ -183,7 +183,7 @@ class CacheMonitor {
         this.generateReport()
       },
       30 * 60 * 1000,
-    )
+    ).unref?.()
   }
 
   /**

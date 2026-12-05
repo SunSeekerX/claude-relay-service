@@ -11,7 +11,7 @@ export const bootstrapAppearance = (themes) => {
   const savedMode = read('themeMode')
   const mode = ['light', 'dark', 'auto'].includes(savedMode) ? savedMode : 'auto'
   const savedScheme = read('colorScheme')
-  const scheme = Object.hasOwn(themes, savedScheme) ? savedScheme : 'purple'
+  const scheme = Object.hasOwn(themes, savedScheme) ? savedScheme : 'deck'
   const dark =
     mode === 'dark' ||
     (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)

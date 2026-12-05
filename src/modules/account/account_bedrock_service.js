@@ -32,7 +32,7 @@ class BedrockAccountService {
     this._encryptionKeyCache = null
 
     // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(500)
+    this._decryptCache = new LRUCache(4096)
 
     // 定期清理缓存（每10分钟）
     setInterval(
@@ -41,7 +41,7 @@ class BedrockAccountService {
         logger.info('Bedrock decrypt cache cleanup completed', this._decryptCache.getStats())
       },
       10 * 60 * 1000,
-    )
+    ).unref?.()
   }
 
   // 创建Bedrock账户
@@ -778,8 +778,8 @@ class BedrockAccountService {
 
       // 检查是否为加密格式 (有 encrypted 和 iv 字段)
       if (encryptedData.encrypted && encryptedData.iv) {
-        // 检查缓存
-        const cacheKey = crypto.createHash('sha256').update(JSON.stringify(encryptedData)).digest('hex')
+        // 检查缓存（直接用 iv:encrypted 作为键，跳过每次热路径 JSON.stringify + SHA-256）
+        const cacheKey = `${encryptedData.iv}:${encryptedData.encrypted}`
         const cached = this._decryptCache.get(cacheKey)
         if (cached !== undefined) {
           return cached

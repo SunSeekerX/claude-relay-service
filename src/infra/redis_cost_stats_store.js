@@ -20,6 +20,20 @@ const getCostCalculator = () => {
 // 经 attach(redisClient) 挂到同一个 RedisClient 单例上，this 绑定与原文件一致。
 // 含计费关键写幂等 Lua（COST_TOTAL_LUA，逐字保留）。
 // ===
+const ensureCostCommands = (client) => {
+  if (!client || typeof client.defineCommand !== 'function') {
+    return false
+  }
+  if (!client._crsCostCmdsDefined) {
+    client.defineCommand('crsCostReserve', { numberOfKeys: 6, lua: RedisLua.cost.reserve })
+    client.defineCommand('crsCostRelease', { numberOfKeys: 2, lua: RedisLua.cost.release })
+    client.defineCommand('crsCostIncrementTotal', { numberOfKeys: 4, lua: RedisLua.cost.incrementTotal })
+    client.defineCommand('crsCostIncrementStats', { numberOfKeys: 6, lua: RedisLua.cost.incrementStatistics })
+    client._crsCostCmdsDefined = true
+  }
+  return true
+}
+
 export const attach = function attach(redisClient) {
   redisClient.reserveCost = async function reserveCost(
     keyId,
@@ -31,9 +45,7 @@ export const attach = function attach(redisClient) {
     if (!keyId || !reservationId || !Number.isFinite(numericAmount) || numericAmount <= 0) {
       return true
     }
-    const result = await this.client.eval(
-      RedisLua.cost.reserve,
-      6,
+    const args = [
       RedisKeys.usage.costReservationIndex(keyId),
       RedisKeys.usage.costTotal(keyId),
       RedisKeys.usage.costDaily(keyId, timezone.getDateStringInTimezone()),
@@ -48,7 +60,10 @@ export const attach = function attach(redisClient) {
       String(totalLimit || 0),
       prepaid ? '1' : '0',
       String(Date.now()),
-    )
+    ]
+    const result = ensureCostCommands(this.client)
+      ? await this.client.crsCostReserve(...args)
+      : await this.client.eval(RedisLua.cost.reserve, 6, ...args)
     if (Number(result) === 1) {
       return true
     }
@@ -62,12 +77,15 @@ export const attach = function attach(redisClient) {
     if (!keyId || !reservationId) {
       return
     }
-    await this.client.eval(
-      RedisLua.cost.release,
-      2,
+    const releaseArgs = [
       RedisKeys.usage.costReservationIndex(keyId),
       RedisKeys.usage.costReservation(keyId, reservationId),
-    )
+    ]
+    if (ensureCostCommands(this.client)) {
+      await this.client.crsCostRelease(...releaseArgs)
+    } else {
+      await this.client.eval(RedisLua.cost.release, 2, ...releaseArgs)
+    }
   }
 
   // 获取当日费用
@@ -111,9 +129,7 @@ export const attach = function attach(redisClient) {
     let lastError = null
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const applied = await this.client.eval(
-          RedisLua.cost.incrementTotal,
-          4,
+        const totalArgs = [
           RedisKeys.usage.costDedup(dedupId),
           totalKey,
           realTotalKey,
@@ -122,7 +138,10 @@ export const attach = function attach(redisClient) {
           String(actualRealAmount),
           String(dedupTtl),
           owner,
-        )
+        ]
+        const applied = ensureCostCommands(this.client)
+          ? await this.client.crsCostIncrementTotal(...totalArgs)
+          : await this.client.eval(RedisLua.cost.incrementTotal, 4, ...totalArgs)
         if (Number(applied) === 0) {
           return false
         }
@@ -142,9 +161,7 @@ export const attach = function attach(redisClient) {
 
     // ② 统计写（日/月/时 + 真实日）：计费真相已落，失败只记日志不抛——否则上层会把已计费误报为未计费
     try {
-      await this.client.eval(
-        RedisLua.cost.incrementStatistics,
-        6,
+      const statsArgs = [
         dailyKey,
         monthlyKey,
         hourlyKey,
@@ -157,7 +174,12 @@ export const attach = function attach(redisClient) {
         String(TTL.costMonthly),
         String(TTL.costHourly),
         String(dedupTtl),
-      )
+      ]
+      if (ensureCostCommands(this.client)) {
+        await this.client.crsCostIncrementStats(...statsArgs)
+      } else {
+        await this.client.eval(RedisLua.cost.incrementStatistics, 6, ...statsArgs)
+      }
     } catch (error) {
       logger.error(`Cost stats write failed for ${keyId} (billing already recorded):`, error)
     }
@@ -171,14 +193,18 @@ export const attach = function attach(redisClient) {
     const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(2, '0')}`
     const currentHour = `${today}:${String(timezone.getHourInTimezone(new Date())).padStart(2, '0')}`
 
-    const [daily, monthly, hourly, total, realTotal, realDaily] = await Promise.all([
-      this.client.get(RedisKeys.usage.costDaily(keyId, today)),
-      this.client.get(RedisKeys.usage.costMonthly(keyId, currentMonth)),
-      this.client.get(RedisKeys.usage.costHourly(keyId, currentHour)),
-      this.client.get(RedisKeys.usage.costTotal(keyId)),
-      this.client.get(RedisKeys.usage.costRealTotal(keyId)),
-      this.client.get(RedisKeys.usage.costRealDaily(keyId, today)),
-    ])
+    const costKeys = [
+      RedisKeys.usage.costDaily(keyId, today),
+      RedisKeys.usage.costMonthly(keyId, currentMonth),
+      RedisKeys.usage.costHourly(keyId, currentHour),
+      RedisKeys.usage.costTotal(keyId),
+      RedisKeys.usage.costRealTotal(keyId),
+      RedisKeys.usage.costRealDaily(keyId, today),
+    ]
+    const [daily, monthly, hourly, total, realTotal, realDaily] =
+      typeof this.client.mget === 'function'
+        ? await this.client.mget(...costKeys)
+        : await Promise.all(costKeys.map((k) => this.client.get(k)))
 
     return {
       daily: parseFloat(daily || 0),

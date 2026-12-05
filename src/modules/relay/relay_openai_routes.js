@@ -13,7 +13,9 @@ import { redis } from '../../infra/redis.js'
 import crypto from 'node:crypto'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
-import { IncrementalSSEParser } from './relay_sse_parser.js'
+import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
+import { createStreamBackpressure } from '../../common/stream_helper.js'
+import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
 import { ResponsesStreamState, isResponsesRateLimitError } from './relay_responses_stream_state.js'
 import { requestDetailService } from './relay_request_detail_service.js'
 import { getSafeMessage } from '../../common/error_sanitizer.js'
@@ -33,10 +35,7 @@ import {
 import * as codexModelsManifest from './relay_codex_models_manifest.js'
 import * as codexRealtime from './relay_codex_realtime.js'
 import { CODEX_CLI_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT } from './relay_codex_responses_ws.js'
-import {
-  sanitizeOpenAICapacityShedForClient,
-  createCapacityShedSseRewriteStream,
-} from './relay_openai_capacity_shed.js'
+import { sanitizeOpenAICapacityShedForClient, rewriteCapacityShedSseFrame } from './relay_openai_capacity_shed.js'
 import {
   applyOpenAIServiceTierAlias,
   hasCompactionTrigger,
@@ -658,13 +657,14 @@ export const handleResponses = async (req, res) => {
       signal: upstreamAbort.signal,
     }
 
-    // 如果有代理，添加代理配置
+    // 如果有代理，添加代理配置；无代理时复用共享 Keep-Alive Agent
     if (proxyAgent) {
       axiosConfig.httpAgent = proxyAgent
       axiosConfig.httpsAgent = proxyAgent
       axiosConfig.proxy = false
       logger.debug('Using proxy for OpenAI request')
     } else {
+      axiosConfig.httpsAgent = isStream ? getHttpsAgentForStream() : getHttpsAgentForNonStream()
       logger.debug('No proxy configured for OpenAI request')
     }
 
@@ -1162,64 +1162,68 @@ export const handleResponses = async (req, res) => {
       rateLimitResetsInSeconds = Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds : null
     }
 
-    const capacityShedSseRewriter = createCapacityShedSseRewriteStream()
+    // 单次 SSE 分帧：复用同一解析器完成 usage 观察、capacity shed 改写与背压控制（省去重复 SSE 缓冲解析）
+    const backpressure = createStreamBackpressure(upstream.data, res)
+    const forwardFrameSync = (frame) => {
+      const item = parseSSEEvent(frame)
+      if (item.type === 'invalid' && !responsesStreamState.terminalType) {
+        throw new Error('Invalid JSON in an upstream SSE event')
+      }
+      if (item.type === 'data') {
+        processSSEEvent(item.data)
+      }
+      if (!streamClientGone && !res.destroyed && !res.writableEnded) {
+        let rewritten = frame
+        try {
+          rewritten = rewriteCapacityShedSseFrame(frame)
+        } catch (e) {
+          console.error(e)
+        }
+        if (rewritten) {
+          const writable = res.write(rewritten)
+          if (rewritten.includes('"error"') || rewritten.includes('server_error')) {
+            res._responseBody = res._responseBody || rewritten.slice(0, 2000)
+          }
+          return !writable
+        }
+      }
+      return false
+    }
 
     let streamError = null
     try {
       for await (const chunk of upstream.data) {
-        for (const item of sseParser.feed(chunk)) {
-          if (item.type === 'invalid' && !responsesStreamState.terminalType) {
-            throw new Error('Invalid JSON in an upstream SSE event')
+        for (const frame of sseParser.feedFrames(chunk)) {
+          if (forwardFrameSync(frame)) {
+            streamClientGone ||= !(await backpressure.waitForDrain())
           }
-          if (item.type === 'data') {
-            processSSEEvent(item.data)
-          }
-        }
-        // 客户端已断则只解析 usage，不再写回
-        if (!streamClientGone && !res.destroyed && !res.writableEnded) {
-          // capacity shed：跨 chunk 缓冲按完整 SSE 事件改写
-          try {
-            const rewritten = capacityShedSseRewriter.push(chunk)
-            if (rewritten) {
-              res.write(rewritten)
-              if (rewritten.includes('"error"') || rewritten.includes('server_error')) {
-                res._responseBody = res._responseBody || rewritten.slice(0, 2000)
-              }
-            }
-          } catch (e) {
-            console.error(e)
-            res.write(chunk)
+          if (responsesStreamState.terminalType) {
+            break
           }
         }
-
         if (responsesStreamState.terminalType) {
           break
         }
       }
-      for (const item of sseParser.finish()) {
-        if (item.type === 'invalid' && !responsesStreamState.terminalType) {
-          throw new Error('Invalid JSON at the end of an upstream SSE stream')
-        }
-        if (item.type === 'data') {
-          processSSEEvent(item.data)
+      if (!responsesStreamState.terminalType) {
+        for (const frame of sseParser.finishFrames()) {
+          if (forwardFrameSync(frame)) {
+            streamClientGone ||= !(await backpressure.waitForDrain())
+          }
+          if (responsesStreamState.terminalType) {
+            break
+          }
         }
       }
     } catch (error) {
       streamError = error
       logger.error('OpenAI upstream stream failed:', summarizeErrorForLog(error))
+    } finally {
+      backpressure.dispose()
     }
     const hadTerminal = Boolean(responsesStreamState.terminalType)
     const streamResult = responsesStreamState.finish(streamError)
     try {
-      try {
-        const rest = capacityShedSseRewriter.flush()
-        if (!streamError && rest && !streamClientGone && !res.destroyed && !res.writableEnded) {
-          res.write(rest)
-        }
-      } catch (e) {
-        console.error(e)
-      }
-
       if (req._crsBridgeFailure) {
         Object.assign(streamResult, req._crsBridgeFailure, { statusCode: 502 })
       }
@@ -1515,6 +1519,8 @@ const handleImages = async (req, res) => {
       axiosConfig.httpAgent = proxyAgent
       axiosConfig.httpsAgent = proxyAgent
       axiosConfig.proxy = false
+    } else {
+      axiosConfig.httpsAgent = getHttpsAgentForStream()
     }
 
     const upstream = await timedUpstreamRequest(req, () =>

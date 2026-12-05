@@ -347,12 +347,19 @@ class ProxyPoolService {
     }
   }
 
-  // 重建包含某代理的路由条目（指定 context 或全部 context）
-  rebuildProxyRouteEntries(proxyId, contextKey) {
+  // 重建包含某代理的路由条目（指定 context 或全部 context；支持传入 rebuiltKeys 按组+context 去重）
+  rebuildProxyRouteEntries(proxyId, contextKey, rebuiltKeys = null) {
     const proxyConfig = this.proxyConfigs.get(proxyId)
     const affectedGroups = proxyConfig && proxyConfig.groupIds ? [...proxyConfig.groupIds, ALL_GROUP] : [ALL_GROUP]
     if (contextKey) {
       for (const groupId of affectedGroups) {
+        if (rebuiltKeys) {
+          const routeKey = `${groupId}:${contextKey}`
+          if (rebuiltKeys.has(routeKey)) {
+            continue
+          }
+          rebuiltKeys.add(routeKey)
+        }
         this.rebuildContextRouteEntry(groupId, contextKey)
       }
       return
@@ -822,13 +829,17 @@ class ProxyPoolService {
       }
 
       const indexedKeys = new Set()
+      const dirtyRoutes = new Map() // `${proxyId}:${contextKey}` -> [proxyId, contextKey]
       for await (const { key, value } of redis.iterateProxyStats()) {
         const parsed = this._parseStatsKey(key)
         if (!parsed || !this.proxyConfigs.has(parsed.proxyId)) {
           continue
         }
-        indexedKeys.add(`${parsed.proxyId}:${parsed.contextKey}`)
-        this._reconcileShards(parsed.proxyId, parsed.contextKey, key, value)
+        const sk = `${parsed.proxyId}:${parsed.contextKey}`
+        indexedKeys.add(sk)
+        if (this._reconcileShards(parsed.proxyId, parsed.contextKey, key, value, { deferRebuild: true })) {
+          dirtyRoutes.set(sk, [parsed.proxyId, parsed.contextKey])
+        }
       }
       for (const [stateKey, state] of this.proxyStates) {
         if (
@@ -839,7 +850,32 @@ class ProxyPoolService {
           const sepIndex = stateKey.lastIndexOf(':')
           const proxyId = stateKey.slice(0, sepIndex)
           const contextKey = stateKey.slice(sepIndex + 1)
-          this._reconcileShards(proxyId, contextKey, RedisKeys.proxy.stats(proxyId, contextKey), {})
+          if (
+            this._reconcileShards(
+              proxyId,
+              contextKey,
+              RedisKeys.proxy.stats(proxyId, contextKey),
+              {},
+              {
+                deferRebuild: true,
+              },
+            )
+          ) {
+            dirtyRoutes.set(stateKey, [proxyId, contextKey])
+          }
+        }
+      }
+      // 所有分片合并完成后按受影响分组去重重建一次，将 O(P^2 log P) 降为 O(P log P)
+      if (dirtyRoutes.size > 0) {
+        const rebuiltKeys = new Set()
+        for (const [proxyId, contextKey] of dirtyRoutes.values()) {
+          const proxyConfig = this.proxyConfigs.get(proxyId)
+          const affectedGroups =
+            proxyConfig && proxyConfig.groupIds ? [...proxyConfig.groupIds, ALL_GROUP] : [ALL_GROUP]
+          const hasUnrebuilt = affectedGroups.some((groupId) => !rebuiltKeys.has(`${groupId}:${contextKey}`))
+          if (hasUnrebuilt) {
+            this.rebuildProxyRouteEntries(proxyId, contextKey, rebuiltKeys)
+          }
         }
       }
     } finally {
@@ -877,7 +913,7 @@ class ProxyPoolService {
     return base
   }
 
-  _reconcileShards(proxyId, contextKey, statsKey, shardMap) {
+  _reconcileShards(proxyId, contextKey, statsKey, shardMap, { deferRebuild = false } = {}) {
     const client = redis.getClient()
     const now = Date.now()
     const activeStates = []
@@ -902,14 +938,20 @@ class ProxyPoolService {
       if (this.proxyStates.has(stateKey)) {
         this.proxyStates.delete(stateKey)
         this.statsDirty.delete(stateKey)
-        this.rebuildProxyRouteEntries(proxyId, contextKey)
+        if (!deferRebuild) {
+          this.rebuildProxyRouteEntries(proxyId, contextKey)
+        }
+        return true
       }
-      return
+      return false
     }
 
     const merged = this._mergeShards(proxyId, contextKey, activeStates)
     this.proxyStates.set(stateKey, merged)
-    this.rebuildProxyRouteEntries(proxyId, contextKey)
+    if (!deferRebuild) {
+      this.rebuildProxyRouteEntries(proxyId, contextKey)
+    }
+    return true
   }
 
   // === 只读访问器（健康检查 / 管理后台用） ===

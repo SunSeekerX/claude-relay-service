@@ -296,7 +296,18 @@ export const resolveRequestRoute = async (keyData, format, explicitCode = null) 
   if (!hasPermission(keyData.permissions, ROUTE_PROVIDERS[route.provider].permission)) {
     throw forbidden('此 Key 未获授权使用该入口的上游服务')
   }
-  if (!(await getRouteTarget(route))) {
+  let targetValid
+  if (route.binding.startsWith('group:')) {
+    const groupId = route.binding.slice(6)
+    const group =
+      typeof accountGroupService.getGroupBasic === 'function'
+        ? await accountGroupService.getGroupBasic(groupId)
+        : await accountGroupService.getGroup(groupId)
+    targetValid = Boolean(group && group.platform === route.provider)
+  } else {
+    targetValid = Boolean(await getRouteAccount(route.provider, route.binding, true))
+  }
+  if (!targetValid) {
     throw new HttpError(503, '调用入口绑定目标当前不可用')
   }
   return route

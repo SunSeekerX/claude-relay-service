@@ -8,7 +8,7 @@
       <div
         class="modal-content mx-auto flex h-[min(84dvh,760px)] w-full max-w-2xl flex-col p-3 dark:bg-gray-800 sm:p-4"
       >
-        <div class="mb-4 flex shrink-0 items-center justify-between">
+        <div class="mb-3 flex shrink-0 items-center justify-between gap-2">
           <div class="min-w-0">
             <div class="flex items-center gap-3">
               <div
@@ -34,6 +34,43 @@
           </button>
         </div>
 
+        <div class="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <button
+              :class="[
+                'rounded-lg px-3 py-1 text-sm font-medium transition-colors',
+                scope === 'all'
+                  ? 'bg-blue-600 text-white'
+                  : 'border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
+              ]"
+              type="button"
+              @click="switchScope('all')"
+            >
+              全部变更
+            </button>
+            <button
+              :class="[
+                'rounded-lg px-3 py-1 text-sm font-medium transition-colors',
+                scope === 'quota'
+                  ? 'bg-blue-600 text-white'
+                  : 'border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
+              ]"
+              type="button"
+              @click="switchScope('quota')"
+            >
+              仅额度变化
+            </button>
+          </div>
+          <button
+            class="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1 text-sm font-medium text-indigo-700 transition-colors hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300 dark:hover:bg-indigo-900/50"
+            type="button"
+            @click="openInUnifiedView"
+          >
+            <i class="i-lucide-arrow-up-right text-sm" />
+            <span>在统一额度视图查看</span>
+          </button>
+        </div>
+
         <div class="modal-scroll-content custom-scrollbar min-h-0 flex-1">
           <div v-if="loading" class="py-12 text-center">
             <div class="loading-spinner mx-auto" />
@@ -47,7 +84,7 @@
             <i class="i-lucide-inbox mb-3 text-3xl text-gray-300 dark:text-gray-600" />
             <p class="text-sm text-gray-500 dark:text-gray-400">暂无变更记录</p>
             <p class="mt-1 text-sm text-gray-400 dark:text-gray-500">
-              快捷调整额度/有效期、禁用/激活会记在这里
+              快捷调整、编辑改额、额度卡核销、预付费充值和禁用/激活会记在这里
             </p>
           </div>
 
@@ -58,16 +95,24 @@
               class="rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900/40"
             >
               <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <span
-                  :class="[
-                    'inline-flex items-center rounded-full px-2.5 py-1 text-sm font-medium',
-                    actionBadgeClass(item.action)
-                  ]"
-                >
-                  <i :class="[actionIcon(item.action), 'mr-1.5']" />
-                  {{ actionLabel(item.action) }}
-                </span>
-                <span class="whitespace-nowrap text-sm text-gray-500 dark:text-gray-400">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span
+                    :class="[
+                      'inline-flex items-center rounded-full px-2.5 py-0.5 text-sm font-medium',
+                      actionBadgeClass(item.action)
+                    ]"
+                  >
+                    <i :class="[actionIcon(item.action), 'mr-1.5']" />
+                    {{ actionLabel(item.action) }}
+                  </span>
+                  <span
+                    v-if="sourceLabel(item.source)"
+                    class="rounded bg-gray-100 px-2 py-0.5 text-sm text-gray-600 dark:bg-gray-800 dark:text-gray-300"
+                  >
+                    {{ sourceLabel(item.source) }}
+                  </span>
+                </div>
+                <span class="whitespace-nowrap text-sm tabular-nums text-gray-500 dark:text-gray-400">
                   {{ formatDateTime(item.time) }}
                 </span>
               </div>
@@ -75,6 +120,18 @@
               <p class="text-sm text-gray-700 dark:text-gray-200">
                 {{ formatChangeSummary(item) }}
               </p>
+
+              <div
+                v-if="extractMetaEntries(item).length > 0"
+                class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-gray-500 dark:text-gray-400"
+              >
+                <span
+                  v-for="meta in extractMetaEntries(item)"
+                  :key="`${meta.label}-${meta.value}`"
+                >
+                  {{ meta.label }}：{{ meta.value }}
+                </span>
+              </div>
 
               <div
                 class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-500 dark:text-gray-400"
@@ -88,10 +145,7 @@
           </div>
         </div>
 
-        <div
-          v-if="pagination.total > 0"
-          class="mt-3 shrink-0 border-t border-gray-100 pt-2 dark:border-gray-700"
-        >
+        <div class="mt-3 shrink-0 border-t border-gray-100 pt-2 dark:border-gray-700">
           <AppPagination
             v-model:current-page="pagination.page"
             v-model:page-size="pagination.pageSize"
@@ -124,6 +178,15 @@ import { ref, reactive, onMounted, onUnmounted } from 'vue'
 
 import AppPagination from '@/components/common/app_pagination.vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
+import {
+  actionBadgeClass,
+  actionIcon,
+  actionLabel,
+  extractMetaEntries,
+  formatChangeSummary,
+  formatOperator,
+  sourceLabel
+} from '@/libs/api_key_change_history'
 import { registerModalEscape } from '@/libs/modal_escape'
 import { formatDateTime, showToast } from '@/libs/tools'
 import * as httpApis from '@/libs/http_apis'
@@ -140,10 +203,11 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'open-unified'])
 
 const visible = ref(false)
 const loading = ref(false)
+const scope = ref('all')
 const items = ref([])
 const pagination = reactive({
   page: 1,
@@ -159,6 +223,11 @@ const requestClose = () => {
 }
 const onClosed = () => emit('close')
 
+const openInUnifiedView = () => {
+  emit('open-unified', { keyId: props.keyId, keyName: props.apiKeyName })
+  requestClose()
+}
+
 onMounted(() => {
   visible.value = true
   releaseEsc = registerModalEscape(requestClose)
@@ -172,128 +241,14 @@ onUnmounted(() => {
   }
 })
 
-const actionLabel = (action) => {
-  if (action === 'add_cost_limit') return '调整额度'
-  if (action === 'extend_expiry') return '延长有效期'
-  if (action === 'enable') return '激活'
-  if (action === 'disable') return '禁用'
-  return action || '变更'
-}
-
-const actionIcon = (action) => {
-  if (action === 'add_cost_limit') return 'i-lucide-dollar-sign'
-  if (action === 'extend_expiry') return 'i-lucide-clock'
-  if (action === 'enable') return 'i-lucide-circle-check'
-  if (action === 'disable') return 'i-lucide-ban'
-  return 'i-lucide-arrow-left-right'
-}
-
-const actionBadgeClass = (action) => {
-  if (action === 'add_cost_limit') {
-    return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
-  }
-  if (action === 'extend_expiry') {
-    return 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
-  }
-  if (action === 'enable') {
-    return 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
-  }
-  if (action === 'disable') {
-    return 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-300'
-  }
-  return 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'
-}
-
-const formatOperator = (item) => {
-  const name = item?.operator
-  if (item?.operatorType === 'system') {
-    if (!name || name === 'system') return '系统'
-    return `${name}（系统）`
-  }
-  return name || '系统'
-}
-
-const formatMoney = (value) => {
-  if (value === null || value === undefined || value === '') return '无限制'
-  const number = Number(value)
-  if (!Number.isFinite(number) || number <= 0) return '无限制'
-  return `$${number}`
-}
-
-const formatDeltaMoney = (value) => {
-  const number = Number(value)
-  if (!Number.isFinite(number) || number === 0) return ''
-  return number > 0 ? `（+$${number}）` : `（-$${Math.abs(number)}）`
-}
-
-const formatExpiry = (value) => {
-  if (!value) return '永不过期'
-  return formatDateTime(value)
-}
-
-const unitLabel = (unit) => {
-  if (unit === 'hours') return '小时'
-  if (unit === 'months') return '月'
-  return '天'
-}
-
-const FIELD_LABELS = {
-  name: '名称',
-  totalCostLimit: '总额度',
-  dailyCostLimit: '日额度',
-  weeklyCostLimit: '周额度',
-  expiresAt: '过期时间',
-  isActive: '启用状态',
-  concurrencyLimit: '并发限制',
-  rateLimitRequests: '速率限制',
-  description: '备注'
-}
-
-const formatFieldValue = (key, value) => {
-  if (value === null || value === undefined || value === '') return '-'
-  if (key === 'expiresAt') return formatExpiry(value)
-  if (key.endsWith('CostLimit')) return formatMoney(value)
-  if (typeof value === 'boolean') return value ? '是' : '否'
-  return String(value)
-}
-
-const formatChangeSummary = (item) => {
-  if (item.action === 'add_cost_limit') {
-    const before = item.before?.totalCostLimit
-    const after = item.after?.totalCostLimit
-    return `总额度 ${formatMoney(before)} → ${formatMoney(after)}${formatDeltaMoney(item.delta?.amount)}`
-  }
-  if (item.action === 'extend_expiry') {
-    const before = formatExpiry(item.before?.expiresAt)
-    const after = formatExpiry(item.after?.expiresAt)
-    const amount = item.delta?.amount
-    const unit = unitLabel(item.delta?.unit)
-    const suffix = amount ? `（+${amount}${unit}）` : ''
-    return `过期时间 ${before} → ${after}${suffix}`
-  }
-  if (item.action === 'enable') return '状态：禁用 → 激活'
-  if (item.action === 'disable') return '状态：激活 → 禁用'
-  const keys = Array.from(
-    new Set([...Object.keys(item.before || {}), ...Object.keys(item.after || {})])
-  )
-  if (keys.length > 0) {
-    return keys
-      .map(
-        (key) =>
-          `${FIELD_LABELS[key] || key}：${formatFieldValue(key, item.before?.[key])} → ${formatFieldValue(key, item.after?.[key])}`
-      )
-      .join('；')
-  }
-  return '配置已更新'
-}
-
 const loadHistory = async (page) => {
   const seq = ++loadSeq
   loading.value = true
   try {
     const result = await httpApis.getApiKeyChangeHistoryApi(props.keyId, {
       page,
-      pageSize: pagination.pageSize
+      pageSize: pagination.pageSize,
+      scope: scope.value
     })
     if (seq !== loadSeq) return
     if (isOk(result)) {
@@ -312,6 +267,13 @@ const loadHistory = async (page) => {
   } finally {
     if (seq === loadSeq) loading.value = false
   }
+}
+
+const switchScope = (nextScope) => {
+  if (scope.value === nextScope) return
+  scope.value = nextScope
+  pagination.page = 1
+  loadHistory(1)
 }
 
 const goPage = (page) => {

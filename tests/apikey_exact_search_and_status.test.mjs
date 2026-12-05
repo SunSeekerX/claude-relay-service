@@ -1,3 +1,4 @@
+import { installFinancialLuaFake } from './helpers/financial_lua_fake.js'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { describe, test, beforeEach, afterEach, after } from 'node:test'
@@ -49,17 +50,14 @@ try {
   ;({ costRankService } = await import('../src/modules/pricing/pricing_cost_rank_service.js'))
   ;({ userService } = await import('../src/modules/user/user_service.js'))
   ;({ router: apiKeyRouter } = await import('../src/modules/apikey/apikey_routes.js'))
-  ;({ queryCredentialHistory, queryCustomerCredentialHistory, rotateCredential } = await import(
-    '../src/modules/apikey/apikey_credential_history.js'
-  ))
-  ;({ API_KEY_STATUS_RANK, getApiKeyStatus, isApiKeyExpired, matchesApiKeyStatusFilter } = await import(
-    '../src/modules/apikey/apikey_status.js'
-  ))
+  ;({ queryCredentialHistory, queryCustomerCredentialHistory, rotateCredential } =
+    await import('../src/modules/apikey/apikey_credential_history.js'))
+  ;({ API_KEY_STATUS_RANK, getApiKeyStatus, isApiKeyExpired, matchesApiKeyStatusFilter } =
+    await import('../src/modules/apikey/apikey_status.js'))
   ;({ computeSaltedApiKeyHash, computeUnsaltedApiKeyHash, looksLikeApiKeySecret, resolveApiKeyBySecret } =
     await import('../src/modules/apikey/apikey_lookup.js'))
-  ;({ buildAccessLogPayload, sanitizeQueryForLog, sanitizeUrlForLog } = await import(
-    '../src/common/http_access_log.js'
-  ))
+  ;({ buildAccessLogPayload, sanitizeQueryForLog, sanitizeUrlForLog } =
+    await import('../src/common/http_access_log.js'))
 } finally {
   globalThis.setInterval = origSetInterval
 }
@@ -73,6 +71,7 @@ const createInMemoryRedisFixture = () => {
   const strings = new Map()
   const sets = new Map()
   const zsets = new Map()
+  const lists = new Map()
 
   const getSet = (key) => {
     if (!sets.has(key)) sets.set(key, new Set())
@@ -121,6 +120,7 @@ const createInMemoryRedisFixture = () => {
         strings.delete(k)
         sets.delete(k)
         zsets.delete(k)
+        lists.delete(k)
       }
       return keys.length
     },
@@ -156,6 +156,20 @@ const createInMemoryRedisFixture = () => {
       return end === -1 ? entries.slice(start) : entries.slice(start, end + 1)
     },
     eval: async () => 1,
+    lrange: async (key, start, end) => (lists.get(key) ?? []).slice(start, end < 0 ? undefined : end + 1),
+    rpush: async (key, ...items) => {
+      const list = lists.get(key) ?? []
+      list.push(...items)
+      lists.set(key, list)
+      return list.length
+    },
+    zrangebyscore: async (key, min, max) =>
+      [...(zsets.get(key)?.entries() ?? [])]
+        .filter(
+          ([, score]) =>
+            score >= Number(min === '-inf' ? -Infinity : min) && score < Number(String(max).replace(/^\(/, '')),
+        )
+        .map(([id]) => id),
     incr: async () => 1,
     lpush: async () => 1,
     ltrim: async () => 'OK',
@@ -247,7 +261,7 @@ const createInMemoryRedisFixture = () => {
     multi: () => client.pipeline(),
   }
 
-  return { client, hashes, strings, sets, zsets }
+  return { client: installFinancialLuaFake(client), hashes, strings, sets, zsets }
 }
 
 const findRouteHandler = (method, routePath) => {
@@ -635,7 +649,12 @@ describe('精确 API Key 检索、状态筛选与禁用/过期解耦集成测试
     // 7) 费用排序路径也同步支持 status 筛选
     costRankService.getRankStatus = async () => ({ '7days': { status: 'ready' } })
     costRankService.getSortedKeyIds = async () => ['k-dis', 'k-exp', 'k-act']
-    costRankService.getBatchKeyCosts = async () => new Map([['k-dis', 5], ['k-exp', 3], ['k-act', 1]])
+    costRankService.getBatchKeyCosts = async () =>
+      new Map([
+        ['k-dis', 5],
+        ['k-exp', 3],
+        ['k-act', 1],
+      ])
     const costExpiredOnly = await invokeRoute('get', '/api-keys', {
       query: { sortBy: 'cost', costTimeRange: '7days', status: 'expired' },
     })
@@ -758,7 +777,13 @@ describe('精确 API Key 检索、状态筛选与禁用/过期解耦集成测试
     const pastIso = new Date(Date.now() - 3600 * 1000).toISOString()
     const futureIso = new Date(Date.now() + 86400 * 1000).toISOString()
 
-    await seedKey({ id: 'c-active', name: 'Active', secret: makeSecret('c-active'), isActive: 'true', expiresAt: futureIso })
+    await seedKey({
+      id: 'c-active',
+      name: 'Active',
+      secret: makeSecret('c-active'),
+      isActive: 'true',
+      expiresAt: futureIso,
+    })
     await seedKey({
       id: 'c-unactivated',
       name: 'Pending Activation',
@@ -767,9 +792,27 @@ describe('精确 API Key 检索、状态筛选与禁用/过期解耦集成测试
       expirationMode: 'activation',
       isActivated: 'false',
     })
-    await seedKey({ id: 'c-expired', name: 'Expired', secret: makeSecret('c-exp'), isActive: 'true', expiresAt: pastIso })
-    await seedKey({ id: 'c-disabled', name: 'Disabled', secret: makeSecret('c-dis'), isActive: 'false', expiresAt: futureIso })
-    await seedKey({ id: 'c-deleted', name: 'Deleted', secret: makeSecret('c-del'), isActive: 'false', isDeleted: 'true' })
+    await seedKey({
+      id: 'c-expired',
+      name: 'Expired',
+      secret: makeSecret('c-exp'),
+      isActive: 'true',
+      expiresAt: pastIso,
+    })
+    await seedKey({
+      id: 'c-disabled',
+      name: 'Disabled',
+      secret: makeSecret('c-dis'),
+      isActive: 'false',
+      expiresAt: futureIso,
+    })
+    await seedKey({
+      id: 'c-deleted',
+      name: 'Deleted',
+      secret: makeSecret('c-del'),
+      isActive: 'false',
+      isDeleted: 'true',
+    })
 
     const count = await redis.getApiKeyCount()
     assert.equal(count.total, 4)
