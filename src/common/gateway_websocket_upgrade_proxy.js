@@ -19,7 +19,7 @@ import { buildWebSocketClientError } from './client_error_builder.js'
  * @param {import('http').Agent|null} [opts.agent]
  * @param {number} [opts.handshakeTimeoutMs]
  * @param {(text: string) => void} [opts.onUpstreamTextMessage]
- * @param {(err?: Error|null) => void} [opts.onClose]
+ * @param {(err: Error|null, clientDisconnected: boolean) => void} [opts.onClose]
  * @param {(upRes: import('http').IncomingMessage) => void} [opts.onUpgrade]
  */
 export const proxyWebSocketUpgrade = (
@@ -42,6 +42,7 @@ export const proxyWebSocketUpgrade = (
   } = {},
 ) => {
   let settled = false
+  let closeSource = null
   const settle = (err = null) => {
     if (settled) {
       return
@@ -49,7 +50,7 @@ export const proxyWebSocketUpgrade = (
     settled = true
     if (typeof onClose === 'function') {
       try {
-        onClose(err || null)
+        onClose(err || null, closeSource === 'client')
       } catch (callbackError) {
         console.error(callbackError)
       }
@@ -188,6 +189,9 @@ export const proxyWebSocketUpgrade = (
       typeof onUpstreamTextMessage === 'function'
         ? createWsFrameSniffer({
             onTextMessage: onUpstreamTextMessage,
+            onCloseFrame: () => {
+              closeSource ??= 'upstream'
+            },
             onParseError: (error) => queueMicrotask(() => closeBoth(error)),
             label: 'upstream',
           })
@@ -224,6 +228,9 @@ export const proxyWebSocketUpgrade = (
             label: 'client-to-upstream',
             rewriteText: onClientToUpstreamText,
             beforeText: beforeClientText,
+            onCloseFrame: () => {
+              closeSource ??= 'client'
+            },
             failClosed: validateClientFrames,
           })
         : null
@@ -330,10 +337,12 @@ export const proxyWebSocketUpgrade = (
     }
 
     upSocket.on('error', (err) => {
+      closeSource ??= 'upstream'
       logger.warn(`[WsProxy] upstream socket error: ${err.message}`)
       closeBoth(err)
     })
     socket.on('error', (err) => {
+      closeSource ??= 'client'
       logger.warn(`[WsProxy] client socket error: ${err.message}`)
       closeBoth(err)
     })
@@ -375,6 +384,7 @@ export const proxyWebSocketUpgrade = (
   // 客户端在握手阶段断开
   socket.on('close', () => {
     if (!settled) {
+      closeSource ??= 'client'
       try {
         upstreamReq.destroy()
       } catch (_) {

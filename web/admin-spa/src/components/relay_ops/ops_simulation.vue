@@ -28,6 +28,12 @@
           {{ item.name }} · {{ item.code }}
         </option>
       </select>
+      <select v-if="openAI" v-model="form.serviceTier" aria-label="服务档位">
+        <option value="">默认档位</option>
+        <option value="priority">Priority</option>
+        <option value="flex">Flex</option>
+        <option value="ultrafast">Ultrafast</option>
+      </select>
       <select v-if="!form.routeCode" v-model="form.provider" aria-label="原有绑定平台">
         <option value="">协议默认平台</option>
         <option v-for="(v, k) in providers" :key="k" :value="k">{{ v.label }}</option>
@@ -145,8 +151,15 @@ const form = reactive({
   format: original.format || 'openai-responses',
   routeCode: original.route === '默认' ? '' : (original.route ?? ''),
   provider: '',
+  serviceTier:
+    original.serviceTier === 'fast'
+      ? 'priority'
+      : ['priority', 'flex', 'ultrafast'].includes(original.serviceTier)
+        ? original.serviceTier
+        : '',
   model: original.requested || original.model || ''
 })
+const openAI = computed(() => ['openai-responses', 'openai-chat'].includes(form.format))
 const models = computed(() =>
   Object.keys(routes.value.find((x) => x.code === form.routeCode)?.modelMapping ?? {})
 )
@@ -189,7 +202,11 @@ const simulate = async () => {
   result.value = null
   try {
     const value = await unwrap(
-      api.simulate({ ...form, provider: form.routeCode ? '' : form.provider })
+      api.simulate({
+        ...form,
+        serviceTier: openAI.value ? form.serviceTier : '',
+        provider: form.routeCode ? '' : form.provider
+      })
     )
     if (run === request) result.value = value
   } catch (e) {

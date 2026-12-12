@@ -60,7 +60,7 @@
             </td>
             <td>
               {{ row.transport === 'ws' ? 'WS' : row.status || '—' }} /
-              {{ row.relayStatus || row.status || '—' }}
+              {{ row.forwarded === false ? '未转发' : row.relayStatus || row.status || '—' }}
             </td>
             <td>{{ duration(row.firstTokenMs) }} / {{ duration(row.durationMs) }}</td>
             <td><button @click="current = row">详情</button></td>
@@ -101,8 +101,25 @@
           </dd>
           <dt>协议终态</dt>
           <dd>{{ current.terminal || '—' }} {{ current.code }}</dd>
+          <template v-if="current.forwarded != null">
+            <dt>上游统计</dt>
+            <dd>
+              {{
+                current.eligible
+                  ? '计入上游成功率'
+                  : current.forwarded
+                    ? '不计入上游成功率'
+                    : '本地拒绝，未转发'
+              }}
+              <span v-if="current.broken"> · 流内失败</span>
+              <span v-if="current.disconnected"> · 客户端已断开</span>
+            </dd>
+          </template>
           <dt>费用</dt>
-          <dd>{{ money(current.cost) }} {{ current.source }}</dd>
+          <dd>
+            {{ current.source === 'ultrafast-unpriced' ? '待核实，未扣款' : money(current.cost) }}
+            {{ current.serviceTier }} {{ current.source }}
+          </dd>
           <template v-if="current.category === 'billing'"
             ><dt>价表 / 实际成本</dt>
             <dd>{{ money(current.baseCost) }} / {{ money(current.realCost) }}</dd></template
@@ -110,9 +127,21 @@
           <template v-if="current.category === 'health'"
             ><dt>最近 5 分钟</dt>
             <dd>
-              {{ current.total }} 次 · 完成 {{ percent(current.success) }} · 首字 P95
+              {{ current.total }} 次 · 客户完成 {{ percent(current.success) }} · 首字 P95 估算
               {{ duration(current.firstP95) }}
-            </dd></template
+            </dd>
+            <template v-if="current.upstream != null">
+              <dt>上游成功率</dt>
+              <dd>
+                {{ percent(current.upstreamSuccess) }} · 有效 {{ current.upstream }} 次 · 下限
+                {{ current.minSuccess }}%
+              </dd>
+              <dt>首字实测</dt>
+              <dd>
+                超过 {{ duration(current.firstLimit) }} 的请求 {{ current.firstOver }} /
+                {{ current.firstChecked }}
+              </dd>
+            </template></template
           >
           <template v-if="current.timings">
             <dt>上游尝试</dt>
@@ -122,13 +151,17 @@
               <dd>{{ duration(current.timings[k]) }}</dd></template
             >
           </template>
+          <template v-if="current.requestId && !current.hasDetail">
+            <dt>请求明细</dt>
+            <dd>{{ current.forwarded === false ? '准入阶段未生成明细' : '未采集或已过期' }}</dd>
+          </template>
         </dl>
       </div>
       <template #footer>
         <button class="ops-button" :disabled="!current?.keyId" @click="$emit('simulate', current)">
           模拟当前路由
         </button>
-        <button class="ops-button" :disabled="!current?.requestId" @click="openDetail">
+        <button class="ops-button" :disabled="!current?.hasDetail" @click="openDetail">
           查请求明细
         </button>
       </template>

@@ -1,4 +1,10 @@
 import { jest, test, expect } from '@jest/globals'
+import {
+  CODEX_CLI_VERSION,
+  CODEX_USER_AGENT,
+  buildResponsesWebsocketUpstreamHeaders,
+} from '../src/modules/relay/relay_codex_responses_ws.js'
+import catalog from '../src/modules/pricing/pricing_codex_client_models.json' with { type: 'json' }
 jest.unstable_mockModule('../src/common/logger.js', () => ({ logger: new Proxy({}, { get: () => jest.fn() }) }))
 const { buildCodexModelsManifest, normalizeCodexEfforts } =
   await import('../src/modules/relay/relay_codex_models_manifest.js')
@@ -9,6 +15,23 @@ const { convertClaudeRequestToResponses, convertResponsesRequestToClaude } =
 const { rejectResponsesBackground } = await import('../src/modules/relay/relay_responses_configuration.js')
 
 const astra = 'gpt-6.3-astra'
+test('the shared default client is compatible with every bundled model and keeps real client headers', () => {
+  const version = CODEX_CLI_VERSION.split('.').map(Number)
+  expect(CODEX_USER_AGENT).toBe('codex_cli_rs/0.177.3')
+  for (const item of catalog.models) {
+    if (!item.minimal_client_version) {
+      continue
+    }
+    const minimum = item.minimal_client_version.split('.').map(Number)
+    const differing = minimum.findIndex((value, i) => version[i] !== value)
+    expect({ model: item.slug, compatible: differing < 0 || version[differing] > minimum[differing] }).toEqual({
+      model: item.slug,
+      compatible: true,
+    })
+  }
+  const clientHeaders = { 'user-agent': 'custom-client/1.2.3', version: '1.2.3' }
+  expect(buildResponsesWebsocketUpstreamHeaders({ clientHeaders })).toMatchObject(clientHeaders)
+})
 const input = [{ role: 'user', content: 'hello' }]
 const update = (effort) => ({ type: 'configuration_update', reasoning: { effort } })
 test('Codex catalog preserves the seven client choices without inventing wire efforts', () => {

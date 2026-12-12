@@ -55,6 +55,41 @@ const GPT6_SHARED_META = {
 }
 
 // OpenAI 标准价按百万 Token 配置。长上下文按整单计价，缓存写入区分两种有效期。
+const gpt6Tier = (input, output, cacheRead, tier, multiplier) => {
+  const prices = {}
+  for (const long of [false, true]) {
+    const suffix = (long ? '_above_272k_tokens' : '') + tier
+    const scale = multiplier * (long ? 2 : 1)
+    prices[`input_cost_per_token${suffix}`] = (input * scale) / 1e6
+    prices[`output_cost_per_token${suffix}`] = (output * multiplier * (long ? 1.5 : 1)) / 1e6
+    prices[`cache_read_input_token_cost${suffix}`] = (cacheRead * scale) / 1e6
+    prices[`cache_creation_input_token_cost${suffix}`] = (input * 1.25 * scale) / 1e6
+    prices[`cache_creation_input_token_cost_above_12hr${suffix}`] = (input * 2.5 * scale) / 1e6
+  }
+  return prices
+}
+
+// https://developers.openai.com/api/docs/pricing.md 2026-12-12 核实的 Ultrafast 价。
+// 6.2 的三倍促销到太平洋时间 2027-02-28 结束，之后六倍。只影响内置价。
+const promoEnd = Date.parse('2027-03-01T00:00:00-08:00')
+export const isUltrafast = (tier) => typeof tier === 'string' && tier.trim().toLowerCase() === 'ultrafast'
+const ultrafastRates = {
+  'gpt-6-astra': gpt6Tier(10, 50, 1, '_ultrafast', 6),
+  'gpt-6.1-sol': gpt6Tier(2, 10, 0.1, '_ultrafast', 6),
+  'gpt-6.2-astra': gpt6Tier(8, 40, 0.4, '_ultrafast', 6),
+  'gpt-6.2-sol': gpt6Tier(2, 10, 0.1, '_ultrafast', 6),
+}
+const promoRates = {
+  'gpt-6.2-astra': gpt6Tier(8, 40, 0.4, '_ultrafast', 3),
+  'gpt-6.2-sol': gpt6Tier(2, 10, 0.1, '_ultrafast', 3),
+}
+export const officialUltrafastPricing = (model, at = Date.now()) => {
+  if (at < promoEnd && Object.hasOwn(promoRates, model)) {
+    return promoRates[model]
+  }
+  return Object.hasOwn(ultrafastRates, model) ? ultrafastRates[model] : null
+}
+
 const gpt6Pricing = (input, output, cacheRead, flex = false) => {
   const prices = { ...GPT6_SHARED_META }
   const tiers = { '': 1, _priority: 2, _batches: 0.5 }
@@ -62,15 +97,7 @@ const gpt6Pricing = (input, output, cacheRead, flex = false) => {
     tiers._flex = 0.5
   }
   for (const [tier, multiplier] of Object.entries(tiers)) {
-    for (const long of [false, true]) {
-      const suffix = (long ? '_above_272k_tokens' : '') + tier
-      const scale = multiplier * (long ? 2 : 1)
-      prices[`input_cost_per_token${suffix}`] = (input * scale) / 1e6
-      prices[`output_cost_per_token${suffix}`] = (output * multiplier * (long ? 1.5 : 1)) / 1e6
-      prices[`cache_read_input_token_cost${suffix}`] = (cacheRead * scale) / 1e6
-      prices[`cache_creation_input_token_cost${suffix}`] = (input * 1.25 * scale) / 1e6
-      prices[`cache_creation_input_token_cost_above_12hr${suffix}`] = (input * 2.5 * scale) / 1e6
-    }
+    Object.assign(prices, gpt6Tier(input, output, cacheRead, tier, multiplier))
   }
   return prices
 }

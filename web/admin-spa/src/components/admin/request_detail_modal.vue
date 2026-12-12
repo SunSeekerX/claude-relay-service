@@ -737,7 +737,13 @@ const billingAuditSummary = computed(() => {
     rows.push({ label: '计费模型', value: audit.pricingModel || audit.model })
   }
   if (audit.pricingSource || audit.source) {
-    rows.push({ label: '价表来源', value: audit.pricingSource || audit.source })
+    const source = audit.pricingSource || audit.source
+    const label = {
+      'official-ultrafast': 'Ultrafast 官方兜底价',
+      'mixed-ultrafast': 'Ultrafast 配置价与官方兜底价',
+      'ultrafast-unpriced': 'Ultrafast 缺价，未扣款，待人工核实'
+    }
+    rows.push({ label: '价表来源', value: label[source] ?? source })
   }
   if (audit.multiplier != null) {
     rows.push({ label: '计费倍率', value: `${audit.multiplier}x` })

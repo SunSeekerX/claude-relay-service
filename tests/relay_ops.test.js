@@ -191,12 +191,113 @@ test('length audit includes cache reads and does not flag unpriced or flat Claud
 })
 test('health alerts require samples, merge repeated problems and emit one recovery', async () => {
   const setting = { webhook: true, minRequests: 3, minSuccess: 95, firstP95: 1500 }
-  const row = { model: 'health', success: 60, firstP95: 2000, total: 3 }
-  for (const r of [{ ...row, total: 1 }, row, row, { ...row, success: 100, firstP95: 500 }]) {
+  const row = { model: 'health', upstream: 3, upstreamOk: 2, total: 3 }
+  for (const r of [{ ...row, upstream: 1 }, row, row, { ...row, upstreamOk: 3 }]) {
     await evaluateHealth([r], setting)
   }
   expect(notify).toHaveBeenCalledTimes(2)
   expect(opsBuffer.drain().feeds.incidents.map((e) => e.recovered)).toEqual([false, true])
+})
+const complete = {
+  model: 'gpt-6.2-sol',
+  stream: true,
+  status: 200,
+  relayStatus: 200,
+  terminal: 'response.completed',
+  hasUsage: true,
+  timings: { upstreamAttempts: 1 },
+}
+const healthRows = (buf, settings) => {
+  const { buckets } = buf.drain()
+  return aggregateHealth(
+    [...buckets].map(([slot, rows]) => ({ slot, rows })),
+    60000,
+    {},
+    settings,
+  )
+}
+test.each([
+  [10, 14216],
+  [11, 14913],
+  [10, 15000],
+])('does not alert on %i samples peaking at %i ms', async (n, max) => {
+  const buf = createOpsBuffer()
+  for (let i = 0; i < n; i++) {
+    buf.observe({ ...complete, firstTokenMs: i ? 6000 : max })
+  }
+  const { rows, total } = healthRows(buf)
+  expect(total).toMatchObject({ firstP95: max, firstChecked: n, firstOver: 0, health: 'ok' })
+  await evaluateHealth(rows, { minRequests: 10, firstP95: 15000, minSuccess: 95, webhook: true })
+  expect(notify).not.toHaveBeenCalled()
+})
+test('exact threshold across batches uses nearest rank including ties and waits for a new limit', () => {
+  const buf = createOpsBuffer()
+  for (let i = 0; i < 20; i++) {
+    buf.observe({ ...complete, firstTokenMs: i ? 15000 : 15001 })
+  }
+  const one = buf.drain()
+  buf.observe({ ...complete, firstTokenMs: 15001 })
+  const two = buf.drain()
+  const merged = [one, two].flatMap(({ buckets }) => [...buckets].map(([slot, rows]) => ({ slot, rows })))
+  expect(aggregateHealth(merged.slice(0, 1), 60000).total).toMatchObject({ health: 'ok', firstOver: 1 })
+  expect(aggregateHealth(merged, 60000).total).toMatchObject({ health: 'slow', firstChecked: 21, firstOver: 2 })
+  const next = { minRequests: 10, minSuccess: 95, firstP95: 350 }
+  expect(aggregateHealth(merged, 60000, {}, next).total).toMatchObject({ firstChecked: 0, firstOver: 0 })
+  buf.setFirstLimit(350)
+  for (let i = 0; i < 10; i++) {
+    buf.observe({ ...complete, firstTokenMs: 351 })
+  }
+  expect(healthRows(buf, next).rows[0]).toMatchObject({ firstOver: 10, health: 'slow' })
+})
+test('client outcome, admission, real upstream errors and disconnects are independent', () => {
+  const buf = createOpsBuffer()
+  for (let i = 0; i < 12; i++) {
+    buf.observe(complete)
+  }
+  buf.observe({ stream: true, status: 499, disconnected: true, timings: { upstreamAttempts: 1 } })
+  buf.observe({ status: 402, errorBody: { error: { code: 'total_cost_limit_exceeded' } } })
+  const rejected = { status: 400, relayStatus: 400, stream: true, timings: { upstreamAttempts: 1 } }
+  buf.observe({ ...rejected, errorBody: { error: { code: 'invalid_request_error', message: '当前版本低于最低要求' } } })
+  buf.observe({ ...rejected, code: 'invalid_parameter' })
+  const { total } = healthRows(buf)
+  expect(total).toMatchObject({
+    total: 16,
+    upstream: 12,
+    upstreamSuccess: 100,
+    success: 75,
+    cancelled: 1,
+    rejected: 1,
+    health: 'ok',
+  })
+  buf.observe({
+    ...rejected,
+    errorBody: { error: { code: 'invalid_request_error', message: '没有可用的渠道支持该模型 PRIVATE' } },
+  })
+  buf.observe({ ...rejected, status: 429, relayStatus: 429 })
+  buf.observe({ ...complete, disconnected: true })
+  for (const disconnected of [false, true]) {
+    buf.observe({
+      ...complete,
+      relayStatus: 502,
+      terminal: 'response.failed',
+      disconnected,
+      code: 'first_response_budget',
+    })
+  }
+  const { buckets, feeds } = buf.drain()
+  const combined = aggregateHealth(
+    [...buckets].map(([slot, rows]) => ({ slot, rows })),
+    60000,
+  )
+  expect(combined.total).toMatchObject({ upstream: 5, upstreamOk: 1, broken: 2, cancelled: 2, limited: 1, streams: 3 })
+  expect(feeds.samples[0].code).toBe('no_available_channel')
+  expect(feeds.samples.at(-1).reason).toContain('客户端也已断开')
+  expect(JSON.stringify(feeds)).not.toContain('PRIVATE')
+})
+test('unpriced upstream Ultrafast usage gets a billing incident even when the billed amount is zero', () => {
+  expect(
+    billingFindings({ totalTokens: 100, billingAudit: { pricingSource: 'ultrafast-unpriced', baseCost: 0 } }),
+  ).toEqual([expect.stringContaining('未扣款')])
 })
 test('route simulation uses read-only snapshots and rejects a disabled candidate', async () => {
   const input = { keyId: 'key', format: 'openai-responses', model: 'alias' }
@@ -207,6 +308,9 @@ test('route simulation uses read-only snapshots and rejects a disabled candidate
     chosen: { id: 'fixture', availableSlots: 1 },
   })
   expect(JSON.stringify(preview)).not.toContain('fixture-secret')
+  const unpriced = await simulateRelayRoute({ ...input, serviceTier: 'ultrafast' })
+  expect(unpriced.state).toBe('blocked')
+  expect(unpriced.steps.at(-1).detail).toContain('Ultrafast')
   account.schedulable = 'false'
   expect((await simulateRelayRoute(input)).candidates[0].reason).toContain('暂停')
   expect((await simulateRelayRoute({ ...input, model: 'bad' })).state).toBe('blocked')

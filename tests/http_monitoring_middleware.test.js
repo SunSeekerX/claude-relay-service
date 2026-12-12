@@ -1,5 +1,7 @@
 import { jest } from '@jest/globals'
 import { EventEmitter } from 'node:events'
+import { opsBuffer } from '../src/modules/relay/relay_ops_metrics.js'
+import { parseSSEEvent, writeParsedSSEFrame } from '../src/modules/relay/relay_sse_parser.js'
 import { httpRequestStats } from '../src/common/http_request_stats.js'
 import { createRequestResourceBudget } from '../src/infra/middleware_request_resources.js'
 import { createRequestDetailMeta, recordRequestUsageSummary } from '../src/modules/relay/relay_request_detail_helper.js'
@@ -171,6 +173,60 @@ it('warns when a custom tool input is the first content after a slow start', () 
     requestId: req.requestId,
     durationMs: 6000,
   })
+})
+
+it('waits across heartbeat, empty content and split UTF-8 frames without changing the output', () => {
+  const { req, res } = fixture('/openai/responses', true)
+  res.write(': keepalive\r\n\r\n')
+  expect(parseSSEEvent('data: \n\n')).toMatchObject({ type: 'event' })
+  res.write('data: [DONE]\n\ndata: {"type":"response.output_text.delta","delta":""}\n\n')
+  const first = Buffer.from('data: {"type":"response.output_text.delta","delta":"你"}\n\n')
+  const offset = first.indexOf('你') + 1
+  res.write(first.subarray(0, offset))
+  expect(req.firstTokenMs).toBeNull()
+  jest.advanceTimersByTime(670)
+  res.write(first.subarray(offset))
+  expect(req.firstTokenMs).toBe(670)
+})
+
+it('observes only meaningful deltas from parsed frames and keeps timing empty on failures', () => {
+  const { req, res } = fixture('/openai/responses', true)
+  for (const frame of [
+    ': ping\n\n',
+    'data: {"type":"response.created","response":{"error":null}}\n\n',
+    'data: {"type":"response.reasoning_text.delta","delta":""}\n\n',
+    'data: {"type":"response.failed","response":{"error":{"message":"no output"}}}\n\n',
+  ]) {
+    writeParsedSSEFrame(req, res, frame, parseSSEEvent(frame))
+    expect(req._crsParsedFrame).toBeNull()
+  }
+  expect(req.firstTokenMs).toBeNull()
+})
+
+it.each([
+  [{ choices: [{ delta: { role: 'assistant', content: '' } }] }, { choices: [{ delta: { content: 'text' } }] }],
+  [{ type: 'ping' }, { type: 'content_block_delta', delta: { type: 'text_delta', text: 'text' } }],
+  [{ candidates: [{ content: { parts: [] } }] }, { candidates: [{ content: { parts: [{ text: 'text' }] } }] }],
+])('skips protocol control frames before a real output', (control, delta) => {
+  const { req, res } = fixture('/openai/responses', true)
+  res.write(`data: ${JSON.stringify(control)}\n\n`)
+  expect(req.firstTokenMs).toBeNull()
+  jest.advanceTimersByTime(23)
+  res.write(`data: ${JSON.stringify(delta)}\n\n`)
+  expect(req.firstTokenMs).toBe(23)
+})
+
+it('reports a safe admission error without copying the client response or adding to upstream failures', () => {
+  opsBuffer.drain()
+  const { req, res } = fixture('/openai/responses', true)
+  req.body.model = 'test'
+  req._relayOpsKey = 'fixture'
+  res.statusCode = 402
+  res.json({ error: { code: 'total_cost_limit_exceeded', message: 'not for monitoring' } })
+  res.emit('finish')
+  const sample = opsBuffer.drain().feeds.samples[0]
+  expect(sample).toMatchObject({ code: 'total_cost_limit_exceeded', forwarded: false, eligible: false })
+  expect(JSON.stringify(sample)).not.toContain('not for monitoring')
 })
 
 it('retains slow nonstream request warnings and excludes query-string health requests', () => {

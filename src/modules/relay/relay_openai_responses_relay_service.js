@@ -37,7 +37,7 @@ import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { pricingService } from '../pricing/pricing_service.js'
 import { isNonProtocolUpstreamBody } from './relay_upstream_protocol_guard.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
-import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
+import { IncrementalSSEParser, parseSSEEvent, writeParsedSSEFrame } from './relay_sse_parser.js'
 import { readAudioResponse } from './relay_audio_response.js'
 import { ResponsesStreamState, isResponsesRateLimitError } from './relay_responses_stream_state.js'
 import { requestDetailService } from './relay_request_detail_service.js'
@@ -236,6 +236,7 @@ class OpenAIResponsesRelayService {
         normalizeCodexEfforts(outboundBody, requestedModelName)
       }
       await assertOutboundModelAccess(apiKeyData, outboundBody?.model, 'openai-responses')
+      req._serviceTier = outboundBody?.service_tier ?? null
       admitHttpModel(req, outboundBody?.model, requestedModelName)
 
       // 配置请求选项
@@ -672,10 +673,11 @@ class OpenAIResponsesRelayService {
     // 同步快速路径：res.write 返回 true 时不创建 Promise/微任务，仅背压时异步等 drain
     const processFrameSync = (frame) => {
       clientGone ||= Boolean(req?._crsClientGone)
-      observeEvents([parseSSEEvent(frame)])
+      const event = parseSSEEvent(frame)
+      observeEvents([event])
       if (!clientGone && !res.destroyed) {
         const rewritten = rewriteCapacityShedSseFrame(frame)
-        const writable = res.write(rewritten)
+        const writable = writeParsedSSEFrame(req, res, rewritten, event)
         if (rewritten.includes('"error"') || rewritten.includes('server_error')) {
           res._responseBody = res._responseBody || copyLogSnippet(rewritten)
         }

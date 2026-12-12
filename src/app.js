@@ -861,8 +861,8 @@ export class Application {
               onLeaseExpired: () => socket.destroy(),
             })
             const usageAcc = wsBilling
-            const finalizeBilling = async () => {
-              await wsBilling.close()
+            const finalizeBilling = async (outcome) => {
+              await wsBilling.close(outcome)
               const snap = usageAcc.snapshot()
               const event = snap.cyberPolicyEvent ?? snap.lastErrorEvent
               if (event && codexResponsesWsBridge.isSessionCyberPolicyBlock(event)) {
@@ -871,9 +871,9 @@ export class Application {
             }
             await codexResponsesWsBridge.handleResponsesWebSocketLazyPassthrough(req, socket, head, {
               apiKeyData,
-              releaseAuth: async () => {
+              releaseAuth: async (outcome) => {
                 try {
-                  await finalizeBilling()
+                  await finalizeBilling(outcome)
                 } catch (e) {
                   console.error(e)
                 }
@@ -1062,7 +1062,7 @@ export class Application {
         let billed = false
         let upgradedOk = false
 
-        const finalizeBilling = async () => {
+        const finalizeBilling = async (clientDisconnected) => {
           if (billed) {
             return
           }
@@ -1076,7 +1076,7 @@ export class Application {
           }
           try {
             if (wsBilling) {
-              await wsBilling.close()
+              await wsBilling.close({ clientDisconnected })
               return
             }
             const snap = usageAcc.snapshot()
@@ -1206,13 +1206,13 @@ export class Application {
 
         const releaseOnce = (() => {
           let done = false
-          return async (err = null) => {
+          return async (err = null, clientDisconnected = false) => {
             if (done) {
               return
             }
             done = true
             try {
-              await finalizeBilling()
+              await finalizeBilling(clientDisconnected)
             } catch (e) {
               console.error(e)
             }
@@ -1288,7 +1288,7 @@ export class Application {
             }
             return text
           },
-          onClose: (err) => {
+          onClose: (err, clientDisconnected) => {
             // DEC_20260905_194420 passthrough 路径补记会话级 cyber policy
             try {
               const snap = usageAcc.snapshot()
@@ -1304,7 +1304,7 @@ export class Application {
             } catch (e) {
               console.error(e)
             }
-            releaseOnce(err).catch((e) => console.error(e))
+            releaseOnce(err, clientDisconnected).catch((e) => console.error(e))
           },
         })
       } catch (error) {

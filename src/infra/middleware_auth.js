@@ -16,6 +16,7 @@ import { assertModelAccess, getRequestModels, modelAccessErrorBody } from '../mo
 import { rejectResponsesBackground } from '../modules/relay/relay_responses_configuration.js'
 import { checkRelayPricing } from '../modules/relay/relay_pricing_admission.js'
 import { opsBuffer } from '../modules/relay/relay_ops_metrics.js'
+import { hasStreamContent, IncrementalSSEParser } from '../modules/relay/relay_sse_parser.js'
 import { RedisKeys, TTL } from './redis_key.js'
 import { RedisLua } from './redis_lua.js'
 import { balanceLedger } from '../modules/payment/payment_balance_ledger.js'
@@ -1922,45 +1923,26 @@ export const requestLogger = (req, res, next) => {
   if (!res._firstTokenTimerAttached) {
     res._firstTokenTimerAttached = true
     const originalWrite = res.write.bind(res)
-    const looksLikeContentText = (text) => {
-      if (!text || !text.trim()) {
+    let firstParser
+    const writesContent = (chunk) => {
+      if (res.statusCode >= 400 || !chunk?.length) {
         return false
       }
-      // 仅有 SSE 事件名/空 data 不算首字
-      const stripped = text
-        .replace(/\r\n/g, '\n')
-        .split('\n')
-        .filter((line) => line.length > 0)
-      if (stripped.length === 0) {
+      if (req._crsParsedFrame?.frame === chunk) {
+        return hasStreamContent(req._crsParsedFrame.event.data)
+      }
+      if (!String(res.get('Content-Type') ?? '').includes('text/event-stream') && req.body?.stream !== true) {
+        return typeof chunk !== 'string' || Boolean(chunk.trim())
+      }
+      firstParser ??= new IncrementalSSEParser()
+      try {
+        return firstParser.feed(chunk).some((event) => event.type === 'data' && hasStreamContent(event.data))
+      } catch (error) {
+        // 监控解析不能影响转发，超大帧沿用中转解析器自己的错误处理。
+        firstParser = null
+        logger.warn('First content observation failed', { error, requestId })
         return false
       }
-      const joined = stripped.join('\n')
-      // OpenAI Responses 流：生命周期/结构帧很多；只认「正文类 delta」为真首字
-      // 覆盖 response.created / in_progress / output_item.* / content_part.* / completed 等
-      if (/"type"\s*:\s*"response\./.test(joined)) {
-        return /"type"\s*:\s*"(response\.output_text\.delta|response\.reasoning_text\.delta|response\.reasoning_summary_text\.delta|response\.function_call_arguments\.delta|response\.custom_tool_call_input\.delta|response\.audio\.delta|response\.output_audio\.delta)"/.test(
-          joined,
-        )
-      }
-      // Claude SSE：控制帧无 delta 不算首字
-      if (
-        /"type"\s*:\s*"(message_start|ping|error|message_stop|content_block_start|content_block_stop)"/.test(joined) &&
-        !/"type"\s*:\s*"(text_delta|thinking_delta|input_json_delta)"/.test(joined)
-      ) {
-        return false
-      }
-      if (
-        /event:\s*(message_start|ping|error|message_stop|content_block_start|content_block_stop)\b/i.test(joined) &&
-        !/content_block_delta|text_delta|thinking_delta|output_text\.delta/i.test(joined)
-      ) {
-        if (
-          !/"type"\s*:\s*"(text_delta|thinking_delta|input_json_delta)"/.test(joined) &&
-          !/"delta"\s*:\s*"/.test(joined)
-        ) {
-          return false
-        }
-      }
-      return true
     }
     res.write = (chunk, encoding, callback) => {
       const isString = typeof chunk === 'string'
@@ -1968,18 +1950,10 @@ export const requestLogger = (req, res, next) => {
       const checkMessageNeedle = res.statusCode >= 400 || Boolean(res._responseBody)
       let text = isString ? chunk : ''
 
-      if (req.firstTokenAt === null) {
-        if (isBuf) {
-          text = chunk.toString('utf8')
-        }
-        const contentText =
-          !text && chunk && typeof chunk === 'object' && typeof chunk.length === 'number'
-            ? Buffer.from(chunk).toString('utf8')
-            : text
-        if (looksLikeContentText(contentText)) {
-          req.firstTokenAt = Date.now()
-          req.firstTokenMs = Math.max(0, req.firstTokenAt - start)
-        }
+      if (req.firstTokenAt === null && writesContent(chunk)) {
+        req.firstTokenAt = Date.now()
+        req.firstTokenMs = Math.max(0, req.firstTokenAt - start)
+        firstParser = null
       }
 
       // 流式失败摘要：截获含 error 的 SSE；优先保留带 message/details 的更完整片段
@@ -2128,10 +2102,14 @@ export const requestLogger = (req, res, next) => {
         mapped: req._relayRouteModel?.mappedModel ?? req._crsRequestedModel,
         selection: req.apiKey?._ops?.reason ?? req._relayOpsSelection,
         format: req._relayOpsFormat,
+        serviceTier: req._serviceTier ?? req.body?.service_tier,
         status,
         relayStatus: result?.statusCode,
         terminal: relayMeta.protocolTerminal,
         code: req._relayOpsCode ?? result?.errorCode,
+        errorBody: status >= 400 ? res._responseBody : null,
+        errorMessage: result?.errorMessage,
+        upstreamHeaders: Boolean(req._crsUpstreamHeaders),
         disconnected: clientDisconnected,
         stream: streaming,
         hasUsage: Boolean(usage || result?.hasUsage || req._opsReportedUsage),

@@ -1,9 +1,24 @@
 import { jest } from '@jest/globals'
-import { encodeWsFrame } from '../src/common/gateway_ws_endpoint.js'
-import {
-  createWsFrameSniffer,
-  createWsClientTextRewriter,
-} from '../src/common/gateway_ws_frame_sniffer.js'
+import { EventEmitter } from 'node:events'
+import { acceptWebSocketEndpoint, encodeWsFrame, encodeWsClientClose } from '../src/common/gateway_ws_endpoint.js'
+import { createWsFrameSniffer, createWsClientTextRewriter } from '../src/common/gateway_ws_frame_sniffer.js'
+
+test('client CLOSE is detected even across split frames and before a socket close', () => {
+  const frame = encodeWsClientClose(Buffer.from([3, 232]))
+  const onCloseFrame = jest.fn()
+  const rewriter = createWsClientTextRewriter({ rewriteText: (text) => text, onCloseFrame })
+  rewriter.push(frame.subarray(0, 2))
+  expect(onCloseFrame).not.toHaveBeenCalled()
+  expect(rewriter.push(frame.subarray(2))).toEqual([frame])
+  expect(onCloseFrame).toHaveBeenCalledTimes(1)
+  const socket = Object.assign(new EventEmitter(), { write: jest.fn(() => true), destroy: jest.fn() })
+  const onClose = jest.fn()
+  acceptWebSocketEndpoint({ headers: { upgrade: 'websocket', 'sec-websocket-key': 'test' } }, socket, null, { onClose })
+  socket.emit('data', frame)
+  socket.emit('close')
+  expect(onClose).toHaveBeenCalledTimes(1)
+  expect(onClose).toHaveBeenCalledWith(null, true)
+})
 
 const buildUnmaskedTextFrame = (text, { fin = true, opcode = 0x1 } = {}) => {
   const payload = Buffer.from(text, 'utf8')

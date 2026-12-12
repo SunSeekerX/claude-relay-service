@@ -64,8 +64,10 @@ const mocks = {
 for (const [name, exports] of Object.entries(mocks)) {
   jest.unstable_mockModule(name, () => exports)
 }
-const { handleGrokResponsesWebSocket } =
-  await import('../src/modules/relay/relay_grok_responses_ws.js')
+const { handleGrokResponsesWebSocket } = await import('../src/modules/relay/relay_grok_responses_ws.js')
+const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
+const originalPricing = pricingService.pricingData
+pricingService.pricingData = { 'grok-test': { input_cost_per_token: 2e-6, output_cost_per_token: 6e-6 } }
 
 const servers = []
 const sockets = new Set()
@@ -90,6 +92,7 @@ const waitFor = async (condition) => {
   }
 }
 afterAll(async () => {
+  pricingService.pricingData = originalPricing
   sockets.forEach((socket) => socket.destroy())
   await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))))
 })

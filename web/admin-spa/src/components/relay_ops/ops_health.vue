@@ -55,7 +55,7 @@
           {{ when(data.timeline?.[0]?.at) }}</span
         >
         <div class="ops-controls">
-          <span class="ops-good">● 完成</span><span class="ops-bad">● 异常 / 未确认</span>
+          <span class="ops-good">● 客户完成</span><span class="ops-bad">● 未完成</span>
         </div>
       </div>
       <div v-if="total.total" aria-label="按时间排列的请求分布" class="ops-bars">
@@ -80,20 +80,17 @@
       <div v-else class="ops-quiet">等待当前时段的请求</div>
     </div>
     <div class="ops-scroll">
-      <table>
+      <table class="ops-health-table">
         <thead>
           <tr>
             <th>{{ dimension[group] }}</th>
-            <th>状态</th>
-            <th>请求</th>
-            <th>HTTP 成功</th>
-            <th>协议完成</th>
+            <th>请求次数</th>
+            <th>上游成功</th>
+            <th>客户完成</th>
             <th>首字 P50 / P95</th>
             <th>总耗时 P95</th>
-            <th>输出 t/s</th>
-            <th>限流</th>
+            <th>限流 / 断开</th>
             <th>流中断</th>
-            <th>断开</th>
             <th>操作</th>
           </tr>
         </thead>
@@ -101,19 +98,38 @@
           <tr v-for="(row, index) in rows" :key="index">
             <td>
               <b>{{ title(row) }}</b>
+              <small
+                ><span :class="status(row)[0]">{{ status(row)[1] }}</span></small
+              >
             </td>
             <td>
-              <span :class="status(row)[0]">{{ status(row)[1] }}</span>
+              {{ row.total }}
+              <small>本地拒绝 {{ row.rejected }}</small>
             </td>
-            <td>{{ row.total }}</td>
-            <td>{{ percent(row.httpSuccess) }}</td>
-            <td>{{ percent(row.success) }}</td>
-            <td>{{ duration(row.firstP50) }} / {{ duration(row.firstP95) }}</td>
-            <td>{{ duration(row.durationP95) }}</td>
-            <td>{{ row.tps ?? '—' }}</td>
-            <td>{{ row.limited }}</td>
-            <td>{{ row.broken }} · {{ percent(row.interruption) }}</td>
-            <td>{{ row.cancelled }}</td>
+            <td>
+              {{ percent(row.upstreamSuccess) }}
+              <small>{{ row.upstreamOk }} / {{ row.upstream }}</small>
+            </td>
+            <td>
+              {{ percent(row.success) }}
+              <small>HTTP {{ percent(row.httpSuccess) }}</small>
+            </td>
+            <td>
+              {{ duration(row.firstP50) }} / {{ duration(row.firstP95) }}
+              <small
+                >超过 {{ duration(row.firstLimit) }} · {{ row.firstOver }} /
+                {{ row.firstChecked }}</small
+              >
+            </td>
+            <td>
+              {{ duration(row.durationP95) }}
+              <small>{{ row.tps == null ? '—' : row.tps + ' t/s' }}</small>
+            </td>
+            <td>{{ row.limited }} / {{ row.cancelled }}</td>
+            <td>
+              {{ row.broken }}
+              <small>{{ percent(row.interruption) }}</small>
+            </td>
             <td>
               <button
                 :disabled="!row[group] || row[group].includes('超过统计上限')"
@@ -136,8 +152,8 @@
       </div>
     </div>
     <div class="ops-foot">
-      当前时间桶包含进行中的时段。分位数按直方图估算，输出速度仅统计有首字和用量的完整流。未确认
-      {{ total.unconfirmed ?? 0 }} 次。
+      上游成功率仅统计有效转发，客户完成率按全部请求统计。首字分位数为估算值，告警按实测超时比例判断。
+      本地拒绝 {{ total.rejected ?? 0 }} 次，未确认 {{ total.unconfirmed ?? 0 }} 次。
     </div>
     <AppDialog v-model="showCapacity" size="xl" title="账户容量快照">
       <div class="ops ops-dialog">
@@ -176,7 +192,10 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { relayOpsApi as api } from '@/libs/http_apis'
 import AppDialog from '@/components/common/app_dialog.vue'
 import { unwrap, windows, dimension, duration, percent, when, label } from './helpers'
-const props = defineProps({accounts: {type: Array,required:true}, settings: {type: Object,required:true}, refreshId: {type: Number,required:true}})
+const props = defineProps({
+  accounts: { type: Array, required: true },
+  refreshId: { type: Number, required: true }
+})
 const emit = defineEmits(['inspect'])
 const group = ref('model'),
   range = ref('1h'),
@@ -237,16 +256,16 @@ const rows = computed(() =>
 )
 const stats = computed(() => [
   ['请求次数', total.value.total ?? 0],
-  ['协议完成率', percent(total.value.success)],
+  ['上游成功率', percent(total.value.upstreamSuccess)],
+  ['客户完成率', percent(total.value.success)],
   ['首字 P95', duration(total.value.firstP95)],
   ['流内失败', total.value.broken ?? 0],
-  ['限流', total.value.limited ?? 0],
   ['客户端断开', total.value.cancelled ?? 0]
 ])
 const status = (row) => {
-  if (row.total < (props.settings.minRequests ?? 10)) return ['ops-muted', '样本较少']
-  if (row.success < (props.settings.minSuccess ?? 95)) return ['ops-bad', '异常']
-  if (row.firstP95 > (props.settings.firstP95 ?? 15000)) return ['ops-warn-text', '较慢']
+  if (row.health === 'insufficient') return ['ops-muted', '样本较少']
+  if (row.health === 'failed') return ['ops-bad', '异常']
+  if (row.health === 'slow') return ['ops-warn-text', '较慢']
   return ['ops-good', '正常']
 }
 const inspect = (row) =>

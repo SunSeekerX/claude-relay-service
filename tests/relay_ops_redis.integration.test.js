@@ -51,11 +51,53 @@ suite('isolated local Redis operations', () => {
     ]) {
       const loaded = await store.getRelayOpsBuckets(name, slot - 1, slot)
       const summary = aggregateHealth(loaded, step)
-      expect(summary.total).toMatchObject({ total: 12, ok: 12, success: 100, output: 1200, tps: 50 })
+      expect(summary.total).toMatchObject({
+        total: 12,
+        ok: 12,
+        success: 100,
+        upstream: 12,
+        firstP95: 200,
+        firstChecked: 12,
+        output: 1200,
+        tps: 50,
+      })
       const remaining = await client.ttl(keys.bucket(name, slot))
       expect(remaining).toBeGreaterThan(ttl - 10)
       expect(remaining).toBeLessThanOrEqual(ttl + step / 1000 + 1)
     }
+  })
+  test('threshold changes reset only latency counters and detail links follow actual retention', async () => {
+    const buf = createOpsBuffer()
+    const record = { model: 'threshold', status: 200, terminal: 'response.completed', stream: true, hasUsage: true }
+    const flush = async (limit, ms) => {
+      buf.setFirstLimit(limit)
+      buf.observe({ ...record, firstTokenMs: ms })
+      const { buckets, feeds } = buf.drain()
+      await store.writeRelayOps(buckets, feeds)
+    }
+    await flush(15000, 20000)
+    await flush(14000, 13500)
+    await flush(14000, 14001)
+    for (const [grain, step] of [
+      ['minute', 60000],
+      ['hour', 3600000],
+    ]) {
+      const slot = Math.floor(Date.now() / step)
+      const values = await store.getRelayOpsBuckets(grain, slot - 1, slot)
+      const options = { minRequests: 2, minSuccess: 95, firstP95: 14000 }
+      expect(aggregateHealth(values, step, { model: 'threshold' }, options).total).toMatchObject({
+        total: 3,
+        firstP95: 20000,
+        firstChecked: 2,
+        firstOver: 1,
+        health: 'slow',
+      })
+    }
+    const id = randomUUID()
+    await client.set(RedisKeys.requestDetail.item(id), 'no payload reads', 'EX', 60)
+    expect(await store.getRelayOpsDetailIds([id, 'absent'])).toEqual(new Set([id]))
+    await client.del(RedisKeys.requestDetail.item(id))
+    expect(await store.getRelayOpsDetailIds([id])).toEqual(new Set())
   })
   test('bounded feeds remove expired events and retain newest', async () => {
     const n = LIMITS.relayOps.changes

@@ -61,7 +61,7 @@ export const handleNativeResponsesWebSocket = async (
   const sendError = (error) => {
     endpoint.sendText(JSON.stringify(buildWebSocketClientError(error)))
   }
-  const close = async (error = null) => {
+  const close = async (error = null, clientDisconnected = false) => {
     if (closed) {
       return
     }
@@ -70,7 +70,7 @@ export const handleNativeResponsesWebSocket = async (
     upstream?.destroy()
     try {
       await queue
-      await billing.close()
+      await billing.close({ clientDisconnected })
     } catch (closeError) {
       logger.error(`${label} WebSocket billing close failed`, closeError)
     } finally {
@@ -219,8 +219,8 @@ export const handleNativeResponsesWebSocket = async (
           }
         })
     },
-    onClose: () => {
-      close().catch((error) => logger.error(`${label} WebSocket close failed`, error))
+    onClose: (_error, clientDisconnected) => {
+      close(null, clientDisconnected).catch((error) => logger.error(`${label} WebSocket close failed`, error))
     },
   })
   if (!endpoint) {

@@ -4,8 +4,8 @@
 
 export const CODEX_RESPONSES_WS_BETA = 'responses_websockets=2026-02-06'
 
-// DEC_20261001_114137 Codex 伪装/测试版本统一 0.161.0（满足 gpt-6-sol/luna minimal_client_version 0.155.0）
-export const CODEX_CLI_VERSION = '0.161.0'
+// DEC_20261212_210122 测试、目录同步和无版本请求统一使用 0.177.3，保留真实客户端版本。
+export const CODEX_CLI_VERSION = '0.177.3'
 export const CODEX_ORIGINATOR = 'codex_cli_rs'
 export const CODEX_USER_AGENT = `${CODEX_ORIGINATOR}/${CODEX_CLI_VERSION}`
 

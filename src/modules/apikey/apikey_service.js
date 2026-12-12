@@ -36,6 +36,7 @@ import { getActivationDurationMs, isPendingApiKeyActivation } from './apikey_exp
 import { withRedisTransaction } from '../../infra/redis_transaction.js'
 import { costRankService } from '../pricing/pricing_cost_rank_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
+import { isUltrafast } from '../pricing/pricing_model_fallback_pricing.js'
 import { buildBillingAudit } from '../pricing/pricing_billing_audit.js'
 import { billingEventPublisher } from '../payment/payment_billing_event_publisher.js'
 import { balanceLedger } from '../payment/payment_balance_ledger.js'
@@ -2191,6 +2192,9 @@ class ApiKeyService {
         },
         model,
         serviceTier,
+        ...(isUltrafast(serviceTier) && finalizedRequestMeta?.requestStartedAt
+          ? [Date.parse(finalizedRequestMeta.requestStartedAt)]
+          : []),
       )
 
       // 长上下文标记以计费结果为准，不在此重算。
@@ -2218,6 +2222,7 @@ class ApiKeyService {
         }
       }
       // DEC_20261013_143953 客户沿用价表与倍率，Grok 官方实付仅记真实成本。
+      const pendingPrice = costInfo.debug?.pricingSource === 'ultrafast-unpriced'
       const baseCost = costInfo.costs.total
       realCost = upstreamCost?.amount ?? baseCost
       ratedCost = baseCost
@@ -2306,7 +2311,7 @@ class ApiKeyService {
             realCost,
             // 本路径 calculateCost 无 try 包裹；执行到此即算成功（零价模型算出 0 也是权威结果）。
             // 仍显式要求金额有限：定价数据异常产出 NaN 时不得标记为权威
-            Number.isFinite(realCost),
+            !pendingPrice && Number.isFinite(realCost),
             cacheWriteDetails,
           )
           logger.database(`Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`)
@@ -2344,7 +2349,7 @@ class ApiKeyService {
         toolUsage: toolCost?.counts ?? null,
         toolCost: toolCost?.total ?? 0,
         upstreamCostTicks: upstreamCost?.ticks ?? null,
-        realCostSource: upstreamCost ? 'upstream' : 'price_table',
+        realCostSource: upstreamCost ? 'upstream' : pendingPrice ? 'unpriced' : 'price_table',
         ...(cacheWriteDetails
           ? {
               cacheWrite30mTokens: cacheWriteDetails.ttl_30m_tokens,
@@ -2360,7 +2365,7 @@ class ApiKeyService {
         model,
         serviceTier,
         usage: usageExtras,
-        pricing: costInfo.pricing,
+        pricing: pendingPrice ? null : costInfo.pricing,
         toolPricing: auditToolPricing,
         pricingSource: costInfo.debug?.pricingSource,
         baseCost,

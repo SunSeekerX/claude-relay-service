@@ -8,6 +8,9 @@ export const billingFindings = (record) => {
   if (!audit) {
     return ['计费快照缺失']
   }
+  if (audit.pricingSource === 'ultrafast-unpriced') {
+    return ['上游返回 Ultrafast 但缺少同档价格，用量已保留，未扣款，请人工核实']
+  }
   if (audit.pricingSource === 'unknown-fallback') {
     findings.push('使用了未知模型兜底价')
   }
@@ -110,6 +113,7 @@ const collectBilling = (keyId, meta, record, reason) => {
     realCost: audit?.realCost,
     baseCost: audit?.baseCost,
     source: safeId(audit?.pricingSource),
+    serviceTier: safeId(record.serviceTier, 24),
     tokens: record.totalTokens,
     terminal: safeId(audit?.protocolTerminal),
   })

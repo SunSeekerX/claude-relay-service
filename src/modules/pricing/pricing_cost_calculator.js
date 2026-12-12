@@ -1,4 +1,5 @@
 import { pricingService } from './pricing_service.js'
+import { isUltrafast } from './pricing_model_fallback_pricing.js'
 import { logger } from '../../common/logger.js'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
 const warnedDetailedPricingFallbackModels = new Set()
@@ -91,9 +92,12 @@ const MODEL_PRICING = {
 
 export class CostCalculator {
   // DEC_20261212_170445 计费请求仅允许明确的模型价格或已核实的内置价，缺价时转发前拒绝。
-  static hasBillablePrice(model) {
+  static hasBillablePrice(model, serviceTier = null) {
     if (typeof model !== 'string' || !model || model === 'unknown') {
       return false
+    }
+    if (isUltrafast(serviceTier)) {
+      return Boolean(pricingService.getUltrafastRates(model))
     }
     const pricing = pricingService.getModelPricing(model, { allowEstimate: false })
     if (!pricing) {
@@ -168,13 +172,10 @@ export class CostCalculator {
   }
 
   // 溢价档判定（白名单，禁黑名单）：未知 tier 一律按基础价。
-  // 与 pricingService._resolveServiceTierSuffix 同口径，两处白名单必须同步改：
-  // ① ultrafast 受控档、官方未公开价，暂按 Fast(_priority) 计费，不认它会整单按基础价漏收；
-  // ② scale 不是溢价档（Scale Tier 是预购 TPM/RPM 容量，与 Fast 独立计费、溢出也不转 Fast），
-  //    按基础价——理由详见 pricingService._resolveServiceTierSuffix 的人工决策注释
+  // Ultrafast 独立定价，Scale 沿用基础价。
   static isPriorityServiceTier(serviceTier) {
     const tier = typeof serviceTier === 'string' ? serviceTier.trim().toLowerCase() : ''
-    return tier === 'priority' || tier === 'fast' || tier === 'ultrafast'
+    return tier === 'priority' || tier === 'fast'
   }
 
   static isFlexServiceTier(serviceTier) {
@@ -277,8 +278,8 @@ export class CostCalculator {
         cacheWritePriceUsed: result.pricing.cacheCreate * 1000000,
         isLongContextModel: typeof model === 'string' && model.includes('[1m]'),
         isLongContextRequest: result.isLongContextRequest || false,
-        usedFallbackPricing: false,
-        pricingSource: 'dynamic',
+        usedFallbackPricing: ['official-ultrafast', 'mixed-ultrafast'].includes(result.pricingSource),
+        pricingSource: result.pricingSource ?? 'dynamic',
         serviceTier: serviceTier || null,
       },
     }
@@ -298,7 +299,7 @@ export class CostCalculator {
     let usingDynamicPricing = false
 
     if (pricingData) {
-      // 溢价档白名单（判定见 isPriorityServiceTier：priority/fast/ultrafast，scale 不算）。
+      // 溢价档白名单见 isPriorityServiceTier。
       // 不再要求 supports_service_tier——该字段在定价源里只有个别模型带，
       // 以它为门会让绝大多数已配 *_priority 价的模型按基础价少收；有档位价即视为支持
       const usePriority = this.isPriorityServiceTier(serviceTier)
@@ -457,11 +458,11 @@ export class CostCalculator {
    * @param {string} model - 模型名称
    * @returns {Object} 费用详情
    */
-  static calculateCost(usage, model = 'unknown', serviceTier = null) {
+  static calculateCost(usage, model = 'unknown', serviceTier = null, at = Date.now()) {
     // 如果 usage 包含详细的 cache_creation 对象、是 1M 模型或带 service_tier，优先使用 pricingService
     if (this.isDetailedPricingRequest(usage, model, serviceTier)) {
-      const result = pricingService.calculateCost(usage, model, serviceTier)
-      if (this.isValidPricingServiceResult(result)) {
+      const result = pricingService.calculateCost(usage, model, serviceTier, at)
+      if (result?.pricingSource === 'ultrafast-unpriced' || this.isValidPricingServiceResult(result)) {
         return this.buildDetailedPricingResult(usage, model, result, serviceTier)
       }
 

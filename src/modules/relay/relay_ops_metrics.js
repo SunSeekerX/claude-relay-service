@@ -1,6 +1,7 @@
 import { LIMITS } from '../../infra/redis_key.js'
 
 const limits = LIMITS.relayOps
+export const defaultOpsSettings = { webhook: false, minRequests: 10, minSuccess: 95, firstP95: 15000 }
 export const ranges = { '5m': 5, '1h': 60, '24h': 1440, '7d': 10080 }
 export const safeId = (value, size = 120) => {
   if (typeof value !== 'string' || /(?:bearer\s|sk-|cr_[a-z0-9]{10}|https?:|[\r\n])/i.test(value)) {
@@ -14,8 +15,21 @@ const count = (row, key, by = 1) => {
     row[key] = (row[key] ?? 0) + by
   }
 }
-const merge = (target, counters) => {
+const merge = (target, counters, firstLimit) => {
   for (const [key, value] of Object.entries(counters)) {
+    if (key === 'firstLimit') {
+      continue
+    }
+    if (key === 'firstMax') {
+      target.firstMax = Math.max(target.firstMax ?? 0, value)
+      continue
+    }
+    if (key === 'firstChecked' || key === 'firstOver') {
+      if (counters.firstLimit !== firstLimit) {
+        continue
+      }
+      target.firstLimit = firstLimit
+    }
     count(target, key, value)
   }
 }
@@ -29,29 +43,65 @@ const percentile = (counters, kind, ratio) => {
   const samples = Object.keys(counters)
     .filter((key) => key.startsWith(kind))
     .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
-  let rank = Math.ceil(samples.reduce((sum, key) => sum + counters[key], 0) * ratio)
+  const size = samples.reduce((sum, key) => sum + counters[key], 0)
+  const at = Math.ceil(size * ratio)
+  let rank = at
   for (const key of samples) {
     rank -= counters[key]
     if (rank <= 0) {
-      return Math.round(1.1 ** Number(key.slice(1)) - 1)
+      let upper = Math.round(1.1 ** Number(key.slice(1)) - 1)
+      if (kind === 'F' && counters.firstObserved === size) {
+        upper = Math.min(upper, counters.firstMax)
+        if (counters.firstChecked === size && at <= size - (counters.firstOver ?? 0)) {
+          upper = Math.min(upper, counters.firstLimit)
+        }
+      }
+      return upper
     }
   }
   return null
 }
 const failedTerminal = /(?:failed|error|cancelled|canceled|incomplete|aborted)$/i
-export const classifyOutcome = (entry) => {
-  if (entry.disconnected || entry.status === 499) {
-    return 'cancelled'
+const isDisconnected = (entry) => entry.disconnected || entry.status === 499
+const protocolFailed = (entry) => failedTerminal.test(entry.terminal) || entry.code === 'response_incomplete'
+const upstreamFailed = (entry) => protocolFailed(entry) || (entry.relayStatus >= 400 && entry.relayStatus !== 499)
+
+// 只提取可检索的分类，错误消息和响应正文均不进入监控记录。
+const requestCode = (raw) => {
+  const error = raw.errorBody?.error ?? raw.errorBody
+  const code = raw.code ?? error?.code ?? error?.type
+  if ([400, 404, 422].includes(raw.relayStatus || raw.status)) {
+    const message = String(raw.errorMessage ?? error?.message ?? '').slice(0, 500)
+    if (/没有可用的渠道|无可用渠道|no available channels?|no channels? available/i.test(message)) {
+      return 'no_available_channel'
+    }
+    if (/版本.*低于最低要求|minimum (?:client )?version|client version.*(?:too old|below)/i.test(message)) {
+      return 'client_version_unsupported'
+    }
   }
+  return /^[a-z0-9_.-]{1,64}$/i.test(code ?? '') ? safeId(code, 64) : ''
+}
+const parameterErrors = new Set([
+  'client_version_unsupported',
+  'invalid_parameter',
+  'unsupported_parameter',
+  'invalid_value',
+  'missing_required_parameter',
+  'invalid_type',
+  'context_length_exceeded',
+])
+
+export const classifyOutcome = (entry) => {
   if (entry.status === 429 || entry.relayStatus === 429) {
     return 'limited'
   }
-  if (
-    entry.relayStatus >= 400 ||
-    entry.status >= 400 ||
-    failedTerminal.test(entry.terminal) ||
-    entry.code === 'response_incomplete'
-  ) {
+  if (upstreamFailed(entry)) {
+    return 'failed'
+  }
+  if (isDisconnected(entry)) {
+    return 'cancelled'
+  }
+  if (entry.status >= 400) {
     return 'failed'
   }
   if ((entry.stream && !entry.terminal) || ['queued', 'in_progress'].includes(entry.terminal)) {
@@ -61,6 +111,19 @@ export const classifyOutcome = (entry) => {
 }
 export const diagnoseRequest = (entry) => {
   const { status, relayStatus, code, disconnected, timings = {} } = entry
+  if (entry.broken) {
+    const reason = code === 'first_response_budget' ? '上游等待有效输出超时' : '流内失败，检查协议终态与上游返回'
+    return disconnected ? `${reason}，客户端也已断开` : reason
+  }
+  if (code === 'no_available_channel') {
+    return '上游没有可用渠道，请检查模型与渠道容量'
+  }
+  if (code === 'client_version_unsupported') {
+    return '客户端版本过低，请检查模型的最低版本要求'
+  }
+  if (code === 'total_cost_limit_exceeded') {
+    return '密钥总额度已用尽'
+  }
   if (disconnected || status === 499) {
     return '客户端断开，请核对后续用量'
   }
@@ -85,11 +148,8 @@ export const diagnoseRequest = (entry) => {
   if (entry.terminal === 'response.incomplete' || code === 'response_incomplete') {
     return '响应未完整生成，请核对结束原因'
   }
-  if (entry.stream && status < 400 && entry.outcome === 'failed') {
-    return '流内失败，检查协议终态与上游返回'
-  }
   if (status >= 400 || relayStatus >= 400) {
-    return timings.upstreamAttempts ? '上游调用失败' : '请求准入或转发前失败'
+    return entry.forwarded ? '上游调用失败' : '请求准入或转发前失败'
   }
   if (entry.firstTokenMs >= 5000 || (!entry.stream && entry.durationMs >= 5000)) {
     const stages = [
@@ -119,13 +179,16 @@ export const requestSample = (raw) => {
     model: safeId(raw.model, 200) || '未识别',
     platform: safeId(raw.platform, 40),
     format: safeId(raw.format, 32) || (raw.transport === 'ws' ? 'openai-responses' : ''),
+    serviceTier: ['auto', 'default', 'priority', 'fast', 'flex', 'ultrafast'].includes(raw.serviceTier)
+      ? raw.serviceTier
+      : '',
     account: safeId(raw.account),
     route: safeId(raw.route, 80),
     keyId: safeId(raw.keyId),
     requestId: safeId(raw.requestId),
     status: num(raw.status),
     relayStatus: num(raw.relayStatus),
-    code: safeId(raw.code, 64),
+    code: requestCode(raw),
     terminal: safeId(raw.terminal, 64),
     stream: raw.stream === true,
     disconnected: Boolean(raw.disconnected),
@@ -153,22 +216,66 @@ export const requestSample = (raw) => {
     ),
   }
   entry.outcome = classifyOutcome(entry)
+  entry.disconnected = isDisconnected(entry)
+  entry.forwarded = Boolean(
+    entry.transport === 'ws' || t.upstreamAttempts || raw.upstreamHeaders || entry.terminal || entry.hasUsage,
+  )
+  const status = entry.relayStatus || entry.status
+  const invalid =
+    [400, 404, 422].includes(status) &&
+    (parameterErrors.has(entry.code) ||
+      (entry.code === 'invalid_request_error' && Boolean(raw.errorBody?.error?.param)))
+  const cancelled = entry.disconnected && !upstreamFailed(entry) && !entry.terminal
+  // DEC_20261212_210056 上游健康排除本地拒绝、纯客户端取消和明确参数错误，保留上游限流、无渠道及协议失败。
+  entry.eligible = entry.forwarded && !cancelled && !invalid
+  entry.broken =
+    entry.stream &&
+    entry.eligible &&
+    (entry.status < 400 || entry.transport === 'ws' || entry.disconnected) &&
+    (protocolFailed(entry) || (entry.transport === 'http' && upstreamFailed(entry)))
   entry.reason = diagnoseRequest(entry)
   return entry
 }
-const updateCounters = (c, entry) => {
+const updateCounters = (c, entry, firstLimit) => {
   count(c, 'total')
   count(c, entry.outcome)
+  if (entry.disconnected && entry.outcome !== 'cancelled') {
+    count(c, 'cancelled')
+  }
+  if (!entry.forwarded && entry.status >= 400 && !entry.disconnected) {
+    count(c, 'rejected')
+  }
+  if (entry.eligible) {
+    count(c, 'upstream')
+    if (entry.outcome === 'ok' || (entry.outcome === 'cancelled' && entry.terminal && !upstreamFailed(entry))) {
+      count(c, 'upstreamOk')
+    }
+  }
   count(c, 'http', Number(entry.transport === 'http'))
   count(c, 'httpOk', Number(entry.transport === 'http' && entry.status >= 200 && entry.status < 300))
-  count(c, 'streams', Number(entry.stream))
-  count(c, 'broken', Number(entry.stream && entry.status < 400 && entry.outcome === 'failed'))
+  count(
+    c,
+    'streams',
+    Number(entry.stream && entry.eligible && (entry.status < 400 || entry.broken || entry.transport === 'ws')),
+  )
+  count(c, 'broken', Number(entry.broken))
   count(c, 'slow', Number(entry.firstTokenMs >= 5000))
   count(c, 'output', entry.outputTokens)
   count(c, 'micro', Math.round(entry.cost * 1e6))
   histogram(c, 'D', entry.durationMs)
-  if (entry.stream && entry.firstTokenMs !== null) {
+  if (entry.eligible && entry.stream && entry.firstTokenMs !== null) {
     histogram(c, 'F', entry.firstTokenMs)
+    count(c, 'firstObserved')
+    c.firstMax = Math.max(c.firstMax ?? 0, entry.firstTokenMs)
+    if (c.firstLimit !== firstLimit) {
+      c.firstLimit = firstLimit
+      c.firstChecked = 0
+      c.firstOver = 0
+    }
+    c.firstChecked++
+    if (entry.firstTokenMs > firstLimit) {
+      c.firstOver++
+    }
     if (entry.durationMs > entry.firstTokenMs && entry.outputTokens > 0 && entry.outcome === 'ok') {
       count(c, 'genMs', entry.durationMs - entry.firstTokenMs)
       count(c, 'generated', entry.outputTokens)
@@ -176,12 +283,37 @@ const updateCounters = (c, entry) => {
   }
 }
 const percent = (n, total) => (total ? Math.round(((n ?? 0) * 10000) / total) / 100 : null)
-const summary = (c) => ({
+export const healthStatus = (c, settings) => {
+  if ((c.upstream ?? 0) < settings.minRequests) {
+    return 'insufficient'
+  }
+  if ((c.upstreamOk ?? 0) * 100 < settings.minSuccess * c.upstream) {
+    return 'failed'
+  }
+  // 最近秩 P95 严格大于阈值，等价于超过阈值的数量大于样本数的 5%。
+  if (
+    c.firstLimit === settings.firstP95 &&
+    c.firstChecked >= settings.minRequests &&
+    c.firstOver * 20 > c.firstChecked
+  ) {
+    return 'slow'
+  }
+  return 'ok'
+}
+const summary = (c, settings) => ({
   total: c.total ?? 0,
   ok: c.ok ?? 0,
   failed: c.failed ?? 0,
   limited: c.limited ?? 0,
   cancelled: c.cancelled ?? 0,
+  rejected: c.rejected ?? 0,
+  upstream: c.upstream ?? 0,
+  upstreamOk: c.upstreamOk ?? 0,
+  upstreamSuccess: percent(c.upstreamOk, c.upstream),
+  firstLimit: settings.firstP95,
+  firstChecked: c.firstChecked ?? 0,
+  firstOver: c.firstOver ?? 0,
+  health: healthStatus(c, settings),
   broken: c.broken ?? 0,
   unconfirmed: c.unconfirmed ?? 0,
   slow: c.slow ?? 0,
@@ -199,7 +331,7 @@ const summary = (c) => ({
 })
 export const matchesOps = (row, filters) =>
   ['model', 'platform', 'account', 'route'].every((k) => !filters[k] || row[k] === filters[k])
-export const aggregateHealth = (buckets, step, filters = {}) => {
+export const aggregateHealth = (buckets, step, filters = {}, settings = defaultOpsSettings) => {
   const total = {},
     groups = new Map(),
     timeline = []
@@ -222,20 +354,27 @@ export const aggregateHealth = (buckets, step, filters = {}) => {
           counters: {},
         })
       }
-      merge(groups.get(group).counters, values)
-      merge(counters, values)
+      merge(groups.get(group).counters, values, settings.firstP95)
+      merge(counters, values, settings.firstP95)
     }
-    merge(total, counters)
-    timeline.push({ at: bucket.slot * step, ...summary(counters) })
+    merge(total, counters, settings.firstP95)
+    timeline.push({ at: bucket.slot * step, ...summary(counters, settings) })
   }
   const rows = [...groups.values()]
-    .map(({ dims, counters }) => ({ ...dims, ...summary(counters) }))
+    .map(({ dims, counters }) => ({ ...dims, ...summary(counters, settings) }))
     .sort((a, b) => b.total - a.total)
-  return { total: summary(total), timeline, overflow, rows: rows.slice(0, limits.details), groupCount: rows.length }
+  return {
+    total: summary(total, settings),
+    timeline,
+    overflow,
+    rows: rows.slice(0, limits.details),
+    groupCount: rows.length,
+  }
 }
 
 export const createOpsBuffer = () => {
   let buckets = new Map()
+  let firstLimit = defaultOpsSettings.firstP95
   let feeds = { samples: [], incidents: [], changes: [] }
   const enqueue = (kind, record) => {
     const feed = feeds[kind]
@@ -261,7 +400,7 @@ export const createOpsBuffer = () => {
     if (!rows.has(id)) {
       rows.set(id, {})
     }
-    updateCounters(rows.get(id), event)
+    updateCounters(rows.get(id), event, firstLimit)
     enqueue('samples', event)
     if (event.outcome !== 'ok' || (event.stream ? event.firstTokenMs >= 5000 : event.durationMs >= 5000)) {
       enqueue('incidents', { ...event, category: 'request' })
@@ -283,6 +422,9 @@ export const createOpsBuffer = () => {
     feeds = { samples: [], incidents: [], changes: [] }
     return batch
   }
-  return { enqueue, observe, drain }
+  const setFirstLimit = (value) => {
+    firstLimit = value
+  }
+  return { enqueue, observe, drain, setFirstLimit }
 }
 export const opsBuffer = createOpsBuffer()

@@ -235,6 +235,9 @@
   min-height: 30px;
   padding: 3px 8px;
 }
+.ops .ops-health-table :is(td, th) {
+  padding-inline: min(var(--cell-padding-x, 12px), 8px);
+}
 .ops tbody tr:hover {
   background: var(--ops-soft);
 }

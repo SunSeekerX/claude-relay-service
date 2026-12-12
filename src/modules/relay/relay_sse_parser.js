@@ -51,6 +51,66 @@ export const parseSSELine = (line) => {
 
 const SSE_BOUNDARY_RE = /\r\n\r\n|\r\n\n|\n\r\n|\n\n|\r\r/g
 
+const nonempty = (value) => typeof value === 'string' && value.length > 0
+const responseDelta =
+  /^response\.(?:output_text|reasoning_text|reasoning_summary_text|function_call_arguments|custom_tool_call_input|audio|output_audio|refusal)\.delta$/
+export const hasStreamContent = (data) => {
+  if (!data || data.error) {
+    return false
+  }
+  if (responseDelta.test(data.type)) {
+    return nonempty(data.delta)
+  }
+  if (data.type === 'content_block_delta') {
+    const { delta } = data
+    return nonempty(delta?.text) || nonempty(delta?.thinking) || nonempty(delta?.partial_json)
+  }
+  if (data.type === 'content_block_start') {
+    return nonempty(data.content_block?.text) || nonempty(data.content_block?.thinking)
+  }
+  if (Array.isArray(data.choices)) {
+    return data.choices.some((choice) => {
+      const delta = choice?.delta
+      return (
+        nonempty(choice?.text) ||
+        nonempty(delta?.content) ||
+        nonempty(delta?.reasoning_content) ||
+        nonempty(delta?.reasoning) ||
+        nonempty(delta?.refusal) ||
+        nonempty(delta?.audio?.data) ||
+        nonempty(delta?.function_call?.arguments) ||
+        (Array.isArray(delta?.tool_calls) && delta.tool_calls.some((tool) => nonempty(tool?.function?.arguments)))
+      )
+    })
+  }
+  const candidates = data.candidates ?? data.response?.candidates
+  if (Array.isArray(candidates)) {
+    return candidates.some((candidate) => {
+      const parts = candidate?.content?.parts
+      return (
+        Array.isArray(parts) &&
+        parts.some(
+          (part) => nonempty(part?.text) || nonempty(part?.inlineData?.data) || nonempty(part?.functionCall?.name),
+        )
+      )
+    })
+  }
+  return data.type === 'content.delta' && (nonempty(data.delta?.text) || nonempty(data.delta?.data))
+}
+
+// 在实际写出时复用解析结果。协议桥改写了帧时，计时器按客户端最终收到的帧判断。
+export const writeParsedSSEFrame = (req, res, frame, event) => {
+  if (req.firstTokenAt !== null) {
+    return res.write(frame)
+  }
+  req._crsParsedFrame = { frame, event }
+  try {
+    return res.write(frame)
+  } finally {
+    req._crsParsedFrame = null
+  }
+}
+
 // data 字段允许省略冒号后的空格；同一事件的多行 data 必须合并后解析。
 export const parseSSEEvent = (frame) => {
   let name = ''
@@ -123,6 +183,9 @@ export const parseSSEEvent = (frame) => {
     return { type: 'event', name }
   }
   const raw = dataLines === null ? firstData : dataLines.join('\n')
+  if (!raw.trim()) {
+    return { type: 'event', name }
+  }
   if (raw === '[DONE]' || raw.trim() === '[DONE]') {
     return { type: 'done', name }
   }

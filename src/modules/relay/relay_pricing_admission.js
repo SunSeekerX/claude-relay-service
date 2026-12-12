@@ -1,4 +1,5 @@
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
+import { isUltrafast } from '../pricing/pricing_model_fallback_pricing.js'
 import { mapModel as mapGrokModel } from '../../common/xai_helper.js'
 import { getEffectiveModel } from './relay_model_helper.js'
 import { parseThinkingModelSuffix } from './translator/relay_translator_thinking.js'
@@ -20,33 +21,51 @@ const pricingCandidates = (model) => {
   return candidates
 }
 
-export const requireBillingModel = (...models) => {
-  for (const model of models) {
+export const requireBillingModel = (target, { serviceTier, aliases = [] } = {}) => {
+  const ultrafast = isUltrafast(serviceTier)
+  for (const model of [target, ...aliases]) {
     if (typeof model !== 'string' || !model.trim()) {
       continue
     }
     for (const name of pricingCandidates(model)) {
-      if (CostCalculator.hasBillablePrice(name)) {
+      if (CostCalculator.hasBillablePrice(name, serviceTier)) {
         return name
+      }
+      // 已识别的目标模型缺档时不能借用另一个请求模型的价格。
+      if (ultrafast && CostCalculator.hasBillablePrice(name)) {
+        throw missingPrice(true)
       }
     }
   }
-  throw Object.assign(
-    new Error('No pricing is configured for this model. Contact the administrator before retrying.'),
+  throw missingPrice(ultrafast)
+}
+
+const missingPrice = (ultrafast) =>
+  Object.assign(
+    new Error(
+      ultrafast
+        ? 'Ultrafast pricing is unavailable for this model.'
+        : 'No pricing is configured for this model. Contact the administrator before retrying.',
+    ),
     {
       statusCode: 400,
       code: 'model_pricing_unavailable',
+      ...(ultrafast ? { param: 'service_tier' } : {}),
     },
   )
-}
 
 export const admitHttpModel = (req, model, requested) => {
-  req._crsBillingModel = requireBillingModel(
-    model,
-    requested,
-    req._relayRouteModel?.mappedModel,
-    req._relayRouteModel?.requestedModel,
-  )
+  try {
+    req._crsBillingModel = requireBillingModel(model, {
+      serviceTier: req._serviceTier ?? req.body?.service_tier,
+      aliases: [requested, req._relayRouteModel?.mappedModel, req._relayRouteModel?.requestedModel],
+    })
+  } catch (error) {
+    if (error.code === 'model_pricing_unavailable') {
+      req._relayOpsCode = error.code
+    }
+    throw error
+  }
 }
 
 export const checkRelayPricing = (req, format) => {

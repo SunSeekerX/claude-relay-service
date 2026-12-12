@@ -70,6 +70,17 @@ export const attach = (redisClient) => {
     const min = Math.max(since, Date.now() - TTL.relayOpsFeed * 1000)
     return (await client().zrevrangebyscore(keys.feed(kind), '+inf', min, 'LIMIT', offset, count)).map(readJson)
   }
+  redisClient.getRelayOpsDetailIds = async (ids) => {
+    if (!ids.length) {
+      return new Set()
+    }
+    const pipeline = client().pipeline()
+    for (const id of ids) {
+      pipeline.exists(RedisKeys.requestDetail.item(id))
+    }
+    const exists = await runPipeline(pipeline)
+    return new Set(ids.filter((id, index) => exists[index] === 1))
+  }
   redisClient.getRelayChecks = async () =>
     Object.entries(await client().hgetall(keys.checks)).map(([key, raw]) => ({ key, ...readJson(raw) }))
   redisClient.setRelayCheck = async (field, config) =>

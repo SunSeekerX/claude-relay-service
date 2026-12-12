@@ -69,7 +69,7 @@ const keyCheck = async (key, model) => {
   }
   return null
 }
-const checkAccount = async (entry, support, model) => {
+const checkAccount = async (entry, support, model, serviceTier) => {
   const { account, accountType, accountId } = entry
   const result = {
     id: accountId,
@@ -84,6 +84,16 @@ const checkAccount = async (entry, support, model) => {
   }
   if (!support.supportsModel(entry, model)) {
     return { ...result, reason: '映射目标受权限、分组或协议限制' }
+  }
+  if (serviceTier === 'ultrafast' && result.model !== model) {
+    try {
+      requireBillingModel(result.model, { serviceTier, aliases: [model] })
+    } catch (error) {
+      if (error.code !== 'model_pricing_unavailable') {
+        throw error
+      }
+      return { ...result, reason: '账户映射后的模型缺少 Ultrafast 价格' }
+    }
   }
   const family = accountType === 'claude-official' ? getRateLimitModelFamily(model) : null
   if (family && !isAutoProtectionDisabled(account) && Date.parse(account[`${family}RateLimitEndAt`]) > Date.now()) {
@@ -109,12 +119,15 @@ const defaults = {
 }
 
 export const simulateRelayRoute = async (input) => {
-  const { keyId, format, routeCode, provider } = input
+  const { keyId, format, routeCode, provider, serviceTier } = input
   const model = typeof input.model === 'string' ? input.model.trim() : ''
   if (
     typeof keyId !== 'string' ||
     !/^[a-zA-Z0-9_-]{1,100}$/.test(keyId) ||
     !ROUTE_FORMATS.some((row) => row.value === format) ||
+    (serviceTier &&
+      (!['openai-chat', 'openai-responses'].includes(format) ||
+        !['default', 'auto', 'priority', 'fast', 'flex', 'ultrafast'].includes(serviceTier))) ||
     !model ||
     model.length > 200 ||
     (routeCode && (typeof routeCode !== 'string' || !isRouteCode(routeCode))) ||
@@ -200,15 +213,22 @@ export const simulateRelayRoute = async (input) => {
     step('分组策略', '当前分组模型、额度与频率检查通过')
   }
   try {
-    result.billingModel = requireBillingModel(mapped, model)
-    const price = CostCalculator.calculateCost({ input_tokens: 1000, output_tokens: 1000 }, result.billingModel)
+    result.billingModel = requireBillingModel(mapped, { serviceTier, aliases: [model] })
+    const price = CostCalculator.calculateCost(
+      { input_tokens: 1000, output_tokens: 1000 },
+      result.billingModel,
+      serviceTier,
+    )
     result.pricing = { source: price.debug?.pricingSource, input: price.pricing?.input, output: price.pricing?.output }
     step('计价依据', `${result.billingModel} · ${price.debug?.pricingSource ?? '已配置'}`)
   } catch (error) {
     if (error.code !== 'model_pricing_unavailable') {
       throw error
     }
-    return stop('计价依据', '未配置有效价格，转发前会拒绝此请求')
+    return stop(
+      '计价依据',
+      serviceTier === 'ultrafast' ? '缺少 Ultrafast 价格，转发前会拒绝此请求' : '未配置有效价格，转发前会拒绝此请求',
+    )
   }
   const entries = await readRouteCandidates(route, target, cache, true)
   const support = await routeModelSupport(route, target, key, format)
@@ -218,7 +238,7 @@ export const simulateRelayRoute = async (input) => {
   for (let i = 0; i < sorted.length; i += 8) {
     candidates.push(
       ...(await Promise.all(
-        sorted.slice(i, i + 8).map((account) => checkAccount(byAccount.get(account), support, mapped)),
+        sorted.slice(i, i + 8).map((account) => checkAccount(byAccount.get(account), support, mapped, serviceTier)),
       )),
     )
   }

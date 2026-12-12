@@ -7,11 +7,18 @@ import {
   accountModelReadiness,
   parseModelAccount,
 } from '../account/account_model_catalog_service.js'
-import { aggregateHealth, matchesOps, opsBuffer, ranges, safeId } from './relay_ops_metrics.js'
+import {
+  aggregateHealth,
+  defaultOpsSettings,
+  healthStatus,
+  matchesOps,
+  opsBuffer,
+  ranges,
+  safeId,
+} from './relay_ops_metrics.js'
 import { inspectPrices, runDueChecks } from './relay_ops_catalog.js'
 
 const limits = LIMITS.relayOps
-const defaults = { webhook: false, minRequests: 10, minSuccess: 95, firstP95: 15000 }
 let prices = null
 let scan = null
 let flushJob = null
@@ -23,7 +30,7 @@ const warnings = new Map()
 let inventory = null
 let reading = null
 
-export const opsSettings = async () => ({ ...defaults, ...(await redis.getRelayOpsSettings()) })
+export const opsSettings = async () => ({ ...defaultOpsSettings, ...(await redis.getRelayOpsSettings()) })
 export const saveOpsSettings = async (input) => {
   const { webhook, minRequests, minSuccess, firstP95 } = input
   if (
@@ -42,6 +49,7 @@ export const saveOpsSettings = async (input) => {
   }
   const result = { webhook, minRequests, minSuccess, firstP95 }
   await redis.setRelayOpsSettings(result)
+  opsBuffer.setFirstLimit(firstP95)
   return result
 }
 const notify = async (name, reason, settings) => {
@@ -144,7 +152,7 @@ export const accountInventory = async () => {
 }
 const filterFields = (query) =>
   Object.fromEntries(['model', 'route', 'account', 'platform'].map((key) => [key, safeId(query[key], 200)]))
-export const loadOpsHealth = async (query = {}) => {
+export const loadOpsHealth = async (query = {}, settings = null) => {
   const range = query.range ?? '1h'
   const group = query.group ?? 'model'
   if (
@@ -159,7 +167,7 @@ export const loadOpsHealth = async (query = {}) => {
   const now = Math.floor(Date.now() / step)
   const slots = ranges[range] / (hourly ? 60 : 1)
   const buckets = await redis.getRelayOpsBuckets(hourly ? 'hour' : 'minute', now - slots + 1, now)
-  const data = aggregateHealth(buckets, step, { ...filterFields(query), group })
+  const data = aggregateHealth(buckets, step, { ...filterFields(query), group }, settings ?? (await opsSettings()))
   return { ...data, range, group, lastFailure, at: Date.now(), step }
 }
 export const loadOpsFeed = async (query) => {
@@ -206,16 +214,25 @@ export const loadOpsFeed = async (query) => {
       break
     }
   }
-  return { rows: matching.slice((page - 1) * limit, page * limit), total: matching.length, page, limit }
+  const rows = matching.slice((page - 1) * limit, page * limit)
+  const ids = [...new Set(rows.map((row) => row.requestId).filter(Boolean))]
+  if (ids.length) {
+    const details = await redis.getRelayOpsDetailIds(ids)
+    for (const row of rows) {
+      row.hasDetail = details.has(row.requestId)
+    }
+  }
+  return { rows, total: matching.length, page, limit }
 }
 
 export const evaluateHealth = async (rows, settings) => {
   const raised = []
   for (const row of rows) {
-    if (row.total < settings.minRequests || !row.model) {
+    const status = healthStatus(row, settings)
+    if (status === 'insufficient' || !row.model) {
       continue
     }
-    const degraded = row.success < settings.minSuccess || row.firstP95 > settings.firstP95
+    const degraded = status !== 'ok'
     if (degraded === warnings.has(row.model)) {
       continue
     }
@@ -231,9 +248,15 @@ export const evaluateHealth = async (rows, settings) => {
       at: Date.now(),
       category: 'health',
       model: row.model,
-      reason: degraded ? '模型健康指标超出阈值' : '模型健康指标已恢复',
+      reason: status === 'slow' ? '首字 P95 超过阈值' : degraded ? '上游成功率低于阈值' : '模型健康指标已恢复',
       success: row.success,
+      upstream: row.upstream,
+      upstreamSuccess: row.upstreamSuccess,
+      minSuccess: settings.minSuccess,
       firstP95: row.firstP95,
+      firstLimit: settings.firstP95,
+      firstChecked: row.firstChecked,
+      firstOver: row.firstOver,
       total: row.total,
       recovered: !degraded,
     }
@@ -245,18 +268,20 @@ export const evaluateHealth = async (rows, settings) => {
     if (changes.length) {
       await notify(
         recovered ? 'recovery' : 'health',
-        `${changes[0].reason} · ${changes
+        changes
           .slice(0, 8)
-          .map((row) => row.model)
-          .join('、')}`,
+          .map((row) => `${row.model} · ${row.reason}`)
+          .join('，'),
         settings,
       )
     }
   }
 }
 const maintain = async () => {
-  const { rows } = await loadOpsHealth({ range: '5m' })
-  await evaluateHealth(rows, await opsSettings())
+  const settings = await opsSettings()
+  opsBuffer.setFirstLimit(settings.firstP95)
+  const { rows } = await loadOpsHealth({ range: '5m' }, settings)
+  await evaluateHealth(rows, settings)
   await Promise.all([runDueChecks(), reviewPrices()])
 }
 export const relayOpsService = {

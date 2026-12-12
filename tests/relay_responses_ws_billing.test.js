@@ -1,4 +1,5 @@
 import { jest } from '@jest/globals'
+import { opsBuffer } from '../src/modules/relay/relay_ops_metrics.js'
 
 const key = () => ({ id: 'key', permissions: ['openai'], name: 'fixture' })
 const validateWsApiKey = jest.fn()
@@ -72,6 +73,70 @@ beforeEach(() => {
 })
 
 describe('Responses WebSocket admission and settlement', () => {
+  it.each([true, false])(
+    'distinguishes a client exit from upstream truncation, client exit %s',
+    async (clientDisconnected) => {
+      const billing = makeBilling()
+      opsBuffer.drain()
+      await admit(billing, {})
+      await billing.close({ clientDisconnected })
+      const sample = opsBuffer.drain().feeds.samples[0]
+      expect(sample).toMatchObject({
+        status: clientDisconnected ? 499 : 502,
+        disconnected: clientDisconnected,
+        broken: !clientDisconnected,
+        eligible: !clientDisconnected,
+        outcome: clientDisconnected ? 'cancelled' : 'failed',
+      })
+      expect(captureUnmeteredRequest.mock.calls[0][1].result).toMatchObject({
+        statusCode: sample.status,
+        requestId: sample.requestId,
+        errorCode: sample.code,
+      })
+      expect(recordUsage).not.toHaveBeenCalled()
+      expect(releases[0]).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('does not overwrite an already received upstream failure while closing the client', async () => {
+    const billing = makeBilling()
+    opsBuffer.drain()
+    await admit(billing, {})
+    emit(billing, 'response.created', 'r')
+    emit(billing, 'response.failed', 'r', null, { error: { code: 'first_response_budget' } })
+    await billing.close({ clientDisconnected: true })
+    expect(opsBuffer.drain().feeds.samples).toMatchObject([
+      { terminal: 'response.failed', broken: true, eligible: true },
+    ])
+  })
+  it('requires exact Ultrafast rates before dispatch and honors an upstream downgrade', async () => {
+    const billing = makeBilling()
+    for (const event of [
+      { service_tier: 'ultrafast' },
+      { response: { model: 'gpt-test', service_tier: 'ultrafast' } },
+    ]) {
+      await expect(admit(billing, event)).rejects.toMatchObject({
+        code: 'model_pricing_unavailable',
+        param: 'service_tier',
+      })
+    }
+    expect(releases.slice(0, 2).map((release) => release.mock.calls.length)).toEqual([1, 1])
+    expect(billing.hasActiveTurns()).toBe(false)
+    await admit(billing, { model: 'gpt-6.2-sol', service_tier: 'ultrafast' })
+    emit(billing, 'response.created', 'tier')
+    emit(billing, 'response.completed', 'tier', null, {
+      service_tier: 'default',
+      usage: { input_tokens: 10, output_tokens: 5 },
+    })
+    await billing.flush()
+    expect(recordUsage.mock.calls[0][5]).toBe('default')
+    await admit(billing, { model: 'gpt-6.2-sol', service_tier: 'ultrafast' })
+    emit(billing, 'response.created', 'second', null, { service_tier: 'auto' })
+    emit(billing, 'response.completed', 'second', null, { usage: { input_tokens: 10, output_tokens: 5 } })
+    await billing.flush()
+    expect(recordUsage.mock.calls[1][5]).toBe('auto')
+    await billing.close()
+  })
   it('rejects deferred generation and releases an unpriced turn before dispatch', async () => {
     const billing = makeBilling()
     for (const event of [{ background: true }, { response: { background: true } }]) {

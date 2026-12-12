@@ -16,7 +16,7 @@ import {
 } from '../../common/gateway_ws_endpoint.js'
 import { connectWebSocketUpstream } from '../../common/gateway_ws_upstream.js'
 import { createWsFrameSniffer, parseWsClientMessage } from '../../common/gateway_ws_frame_sniffer.js'
-import { IncrementalSSEParser } from './relay_sse_parser.js'
+import { hasStreamContent, IncrementalSSEParser } from './relay_sse_parser.js'
 import { ResponsesStreamState } from './relay_responses_stream_state.js'
 import * as groupPolicy from '../account/account_group_policy.js'
 import { filterForOpenAI, codexCriticalRequestHeaders } from './relay_header_filter.js'
@@ -618,7 +618,7 @@ const relayOneHttpTurn = async ({
       }
       const { data } = event
       upstreamState.observe(data)
-      if (data?.delta && reqMeta && !Number.isFinite(reqMeta.firstTokenMs)) {
+      if (reqMeta && !Number.isFinite(reqMeta.firstTokenMs) && hasStreamContent(data)) {
         reqMeta.firstTokenMs = Date.now() - reqMeta.requestStartedAt
       }
       actualModel = upstreamState.model
@@ -658,10 +658,14 @@ const relayOneHttpTurn = async ({
       status: result.statusCode,
       code: result.errorCode,
       terminal: upstreamState.terminalType,
+      disconnected: contextAbortSignal?.aborted === true,
       model: actualModel,
       hasUsage: Boolean(usagePayload),
       inputTokens: usagePayload?.input_tokens,
       outputTokens: usagePayload?.output_tokens,
+    }
+    if (!hadTerminal && contextAbortSignal?.aborted) {
+      Object.assign(reqMeta._opsResult, { status: 499, code: 'client_disconnected', terminal: null })
     }
   }
   const terminalFailed = !['response.completed', 'response.done'].includes(upstreamState.terminalType)
@@ -677,7 +681,7 @@ const relayOneHttpTurn = async ({
   if (usagePayload && apiKeyData?.id) {
     try {
       const effectiveTier = resolveOpenAIServiceTier(
-        usagePayload.service_tier,
+        usagePayload.service_tier ?? upstreamState.serviceTier,
         body?.service_tier || state?.serviceTier || null,
       )
       await apiKeyService.recordUsage(
@@ -807,6 +811,7 @@ const runOneTurn = async (args) => {
   if (args.body.generate === false) {
     return relayOneHttpTurn({ ...args, reqMeta })
   }
+  reqMeta._serviceTier = args.body.service_tier ?? args.state?.serviceTier
   admitHttpModel(reqMeta, args.body.model)
   const lease = await acquireWsTurnConcurrency(auth.keyData)
   if (!lease.ok) {
@@ -827,6 +832,9 @@ const runOneTurn = async (args) => {
     return outcome
   } finally {
     await lease.release()
+    if (!reqMeta._opsResult && args.abortSignal?.aborted) {
+      reqMeta._opsResult = { status: 499, code: 'client_disconnected', disconnected: true }
+    }
     if (reqMeta._opsResult) {
       opsBuffer.observe({
         transport: 'ws',
@@ -839,6 +847,7 @@ const runOneTurn = async (args) => {
         route: auth.keyData._relayRoute?.code ?? '默认',
         durationMs: Date.now() - reqMeta.requestStartedAt,
         firstTokenMs: reqMeta.firstTokenMs,
+        serviceTier: reqMeta._serviceTier,
         ...reqMeta._opsResult,
       })
     }
@@ -1114,7 +1123,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
   let forwardingCount = 0
   const validateModelAccess = createWsModelAccessGuard(apiKeyData)
 
-  const settleClose = async (err = null) => {
+  const settleClose = async (err = null, clientDisconnected = false) => {
     if (closed) {
       return
     }
@@ -1137,7 +1146,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
     try {
       await clientForwardQueue
       await endpoint?._crsBridgeDrain?.()
-      await releaseAuth()
+      await releaseAuth({ clientDisconnected })
     } catch (e) {
       console.error(e)
     }
@@ -1535,7 +1544,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
         settleClose(error)
       })
     },
-    onClose: () => {
+    onClose: (_error, clientDisconnected) => {
       try {
         if (endpoint?._crsBridgeAbort) {
           endpoint._crsBridgeAbort.abort()
@@ -1543,7 +1552,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
       } catch (e) {
         console.error(e)
       }
-      settleClose()
+      settleClose(null, clientDisconnected)
     },
   })
 

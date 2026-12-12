@@ -23,7 +23,6 @@
       v-if="tab === 'health'"
       :accounts="accounts"
       :refresh-id="refreshId"
-      :settings="settings"
       @inspect="inspect"
     />
     <OpsRecords
@@ -39,14 +38,18 @@
     <AppDialog v-model="dialog" size="md" title="健康与异常告警">
       <div class="ops-form">
         <p>
-          按最近 5
-          分钟的模型流量检查。达到最少请求数后，任一指标越界会生成站内告警，恢复时另行提示。
+          按最近 5 分钟的实际转发检查。排除本地拒绝、纯客户端取消和明确参数错误。
+          上游限流、无可用渠道和流内失败计入异常。
         </p>
         <label
-          >最少请求数<input v-model.number="draft.minRequests" max="10000" min="1" type="number"
+          >每项最少样本数<input
+            v-model.number="draft.minRequests"
+            max="10000"
+            min="1"
+            type="number"
         /></label>
         <label
-          >协议完成率下限（%）<input
+          >上游成功率下限（%）<input
             v-model.number="draft.minSuccess"
             max="100"
             min="1"
@@ -59,6 +62,9 @@
             min="100"
             type="number"
         /></label>
+        <p class="ops-muted">
+          首字告警按实测值判断。超过上限的样本多于 5% 时告警，修改上限后重新累计。
+        </p>
         <label><input v-model="draft.webhook" type="checkbox" />同时通知现有 Webhook</label>
         <p class="ops-muted">
           包括模型异常与恢复、计费巡检和目录变更。需在系统设置中开启 Webhook
@@ -98,8 +104,7 @@ const tab = ref('health'),
   recordKey = ref(0),
   scope = ref({}),
   prefill = ref({})
-const settings = ref({}),
-  accounts = ref([]),
+const accounts = ref([]),
   error = ref(''),
   refreshing = ref(false)
 const dialog = ref(false),
@@ -127,11 +132,9 @@ const refresh = async () => {
   error.value = ''
   refreshId.value++
   try {
-    const [inv, opts] = await Promise.allSettled([unwrap(api.inventory()), unwrap(api.settings())])
-    if (inv.status === 'fulfilled') accounts.value = inv.value.accounts
-    else error.value = inv.reason.message
-    if (opts.status === 'fulfilled') settings.value = opts.value
-    else error.value = opts.reason.message
+    accounts.value = (await unwrap(api.inventory())).accounts
+  } catch (e) {
+    error.value = e.message
   } finally {
     refreshing.value = false
   }
@@ -148,7 +151,8 @@ const openSettings = async () => {
 const save = async () => {
   saving.value = true
   try {
-    settings.value = await unwrap(api.saveSettings(draft.value))
+    await unwrap(api.saveSettings(draft.value))
+    refreshId.value++
     dialog.value = false
     showToast('告警设置已保存', 'success')
   } catch (e) {

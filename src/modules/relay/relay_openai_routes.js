@@ -13,7 +13,7 @@ import { redis } from '../../infra/redis.js'
 import crypto from 'node:crypto'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
-import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
+import { IncrementalSSEParser, parseSSEEvent, writeParsedSSEFrame } from './relay_sse_parser.js'
 import { createStreamBackpressure } from '../../common/stream_helper.js'
 import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
 import { ResponsesStreamState, isResponsesRateLimitError } from './relay_responses_stream_state.js'
@@ -1189,7 +1189,7 @@ export const handleResponses = async (req, res) => {
           console.error(e)
         }
         if (rewritten) {
-          const writable = res.write(rewritten)
+          const writable = writeParsedSSEFrame(req, res, rewritten, item)
           if (rewritten.includes('"error"') || rewritten.includes('server_error')) {
             res._responseBody = res._responseBody || rewritten.slice(0, 2000)
           }

@@ -169,22 +169,22 @@ export const acceptWebSocketEndpoint = (
     fragmentedBytes = 0
   }
 
-  const settleClose = (err = null) => {
+  const settleClose = (err = null, clientDisconnected = false) => {
     if (closed) {
       return
     }
     closed = true
     if (typeof onClose === 'function') {
       try {
-        onClose(err)
+        onClose(err, clientDisconnected)
       } catch (callbackError) {
         console.error(callbackError)
       }
     }
   }
 
-  const destroy = (err = null) => {
-    settleClose(err)
+  const destroy = (err = null, clientDisconnected = false) => {
+    settleClose(err, clientDisconnected)
     try {
       socket.destroy()
     } catch (_) {
@@ -308,7 +308,7 @@ export const acceptWebSocketEndpoint = (
           code = payload.readUInt16BE(0)
         }
         sendRaw(encodeWsClose(code))
-        destroy()
+        destroy(null, true)
         return
       }
       if (opcode === OP_PING) {
@@ -374,10 +374,10 @@ export const acceptWebSocketEndpoint = (
   socket.on('data', push)
   socket.on('error', (error) => {
     console.error(error)
-    destroy(error)
+    destroy(error, true)
   })
-  socket.on('close', () => destroy())
-  socket.on('end', () => destroy())
+  socket.on('close', () => destroy(null, true))
+  socket.on('end', () => destroy(null, true))
 
   return { sendText, close, destroy, socket }
 }

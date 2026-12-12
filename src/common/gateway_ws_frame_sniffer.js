@@ -225,6 +225,7 @@ const WS_REWRITE_MAX_FRAGMENT_FRAMES = 4096
 export const createWsClientTextRewriter = ({
   rewriteText,
   beforeText = null,
+  onCloseFrame = null,
   label = 'ws-rewrite',
   failClosed = false,
 } = {}) => {
@@ -424,6 +425,7 @@ export const createWsClientTextRewriter = ({
       // 控制帧：原样转发，不打断分片状态（除 CLOSE 清分片）
       if (opcode >= 0x8) {
         if (opcode === OP_CLOSE) {
+          onCloseFrame?.()
           flushHeldRawFrames(out)
         }
         out.push(rawFrame)

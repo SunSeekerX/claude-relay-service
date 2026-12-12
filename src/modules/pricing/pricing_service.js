@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
 import path from 'node:path'
 import { GPT56_SERIES_FALLBACK_PRICING } from './pricing_gpt56_series_pricing.js'
-import { resolveModelFallbackPricing } from './pricing_model_fallback_pricing.js'
+import { isUltrafast, officialUltrafastPricing, resolveModelFallbackPricing } from './pricing_model_fallback_pricing.js'
 import https from 'node:https'
 import http from 'node:http'
 import { createPricingDnsLookup, privateIpReason } from './pricing_source_dns.js'
@@ -38,6 +38,15 @@ const MAX_PRICING_BYTES = 16 * 1024 * 1024
 const MAX_HASH_BYTES = 1024
 // 重定向跟随上限:GitHub/CDN 通常 1-2 跳,5 跳足够且能挡住跳转环
 const MAX_REDIRECTS = 5
+
+const ultrafastFields = {
+  inputPrice: 'input_cost_per_token',
+  outputPrice: 'output_cost_per_token',
+  cacheReadPrice: 'cache_read_input_token_cost',
+  cacheCreatePrice: 'cache_creation_input_token_cost',
+  cacheWrite12hPrice: 'cache_creation_input_token_cost_above_12hr',
+}
+const validRate = (value) => Number.isFinite(value) && value >= 0
 
 // 落库用:origin 明文(运维核对数据源),pathname + query 一起加密。
 // 凭据可在 query 也可在路径(/token/SECRET/…)；除 origin 外整段当敏感数据。
@@ -239,14 +248,8 @@ class PricingService {
   // usage:cost:total 是中转对下游 Key 的计价（叠服务/Key 倍率），不是 OpenAI 主体账单；
   // 本项目无 Scale 容量包建模。推不出真实成本时按基础价（与 default/未知 tier 同口径）。
   //
-  // [人工决策-2026-08-24 11:33:43] ultrafast 暂按 Fast(_priority) 同价。
-  // 官方回包会带 ultrafast，未公开价格、定价源无 *_ultrafast；不进白名单会按基础价漏收。
-  // 后缀链 _ultrafast 在 _priority 前，源补字段后自动生效。偏少收优于按基础价漏收。
   _resolveServiceTierSuffix(serviceTier) {
     const tier = typeof serviceTier === 'string' ? serviceTier.trim().toLowerCase() : ''
-    if (tier === 'ultrafast') {
-      return ['_ultrafast', '_priority']
-    }
     if (tier === 'priority' || tier === 'fast') {
       return ['_priority']
     }
@@ -254,6 +257,42 @@ class PricingService {
       return ['_flex']
     }
     return []
+  }
+
+  // DEC_20261212_210054 Ultrafast 只用配置的同档价格或同模型官方价，仍缺价时转发前拒绝。
+  getUltrafastRates(modelName, at = Date.now()) {
+    const name = this.stripLongContextSuffix(modelName)
+    const pricing = this.getModelPricing(name, { allowEstimate: false })
+    const official = officialUltrafastPricing(modelNameBasename(name), at)
+    if (!pricing && !official) {
+      return null
+    }
+    const thresholds = new Set(this._extractContextThresholds(pricing))
+    if (official) {
+      thresholds.add(272000)
+    }
+    const tiers = []
+    for (const above of [...thresholds].sort((a, b) => b - a).concat(0)) {
+      const suffix = above ? `_above_${above / 1000}k_tokens_ultrafast` : '_ultrafast'
+      const rates = { above }
+      let fromOfficial = 0
+      for (const [field, base] of Object.entries(ultrafastFields)) {
+        const key = base + suffix
+        if (validRate(pricing?.[key])) {
+          rates[field] = pricing[key]
+        } else if (validRate(official?.[key])) {
+          rates[field] = official[key]
+          fromOfficial++
+        } else if (pricing?.supports_prompt_caching === false && field.startsWith('cache')) {
+          rates[field] = 0
+        } else {
+          return null
+        }
+      }
+      rates.source = fromOfficial === 0 ? 'dynamic' : fromOfficial === 5 ? 'official-ultrafast' : 'mixed-ultrafast'
+      tiers.push(rates)
+    }
+    return tiers
   }
 
   // usage 是否带 Claude 扩展计费信号（fast mode / 1M 上下文 beta）。
@@ -310,8 +349,7 @@ class PricingService {
   //    放大 tier 档价（两档独立维度，对齐 sub2api 的 tier 价 × 长上下文倍率）；
   // ③ 只命中一档取该档字段；④ 都没有回退基础价
   //
-  // tierSuffixes 按优先级排后缀链（如 ultrafast → ['_ultrafast','_priority']），
-  // 取该模型定价里第一个真实存在的后缀；新档位只登记链、不必等定价源补齐字段
+  // 仅用于允许按基础档回退的档位。Ultrafast 的完整价格单独解析。
   _resolveTieredPrice(pricing, baseField, contextSuffix, tierSuffixes) {
     const readField = (field) => {
       const value = pricing[field]
@@ -1233,7 +1271,7 @@ class PricingService {
   }
 
   // 计算使用费用。serviceTier 为客户端请求/上游回包中的 OpenAI service_tier（priority/fast/flex 等）
-  calculateCost(usage, modelName, serviceTier = null) {
+  calculateCost(usage, modelName, serviceTier = null, at = Date.now()) {
     const normalizedModelName = this.stripLongContextSuffix(modelName)
 
     // 检查是否为 1M 上下文模型（用户通过 [1m] 后缀主动选择长上下文模式）
@@ -1246,6 +1284,24 @@ class PricingService {
     const cacheCreationTokens = usage.cache_creation_input_tokens || 0
     const cacheReadTokens = usage.cache_read_input_tokens || 0
     const totalInputTokens = inputTokens + cacheCreationTokens + cacheReadTokens
+    if (isUltrafast(serviceTier)) {
+      const rates = this.getUltrafastRates(normalizedModelName, at)?.find(
+        (tier) => tier.above === 0 || totalInputTokens > tier.above,
+      )
+      // DEC_20261212_211332 上游返回无法定价的 Ultrafast 时保留用量并告警，等待人工核实，不自动扣款。
+      const result = this._buildCostResult(usage, {
+        inputPrice: rates?.inputPrice ?? 0,
+        outputPrice: rates?.outputPrice ?? 0,
+        cacheReadPrice: rates?.cacheReadPrice ?? 0,
+        cacheCreatePrice: rates?.cacheCreatePrice ?? 0,
+        cacheWrite12hPrice: rates?.cacheWrite12hPrice ?? 0,
+        ephemeral1hPrice: rates?.cacheCreatePrice ?? 0,
+        isLongContextRequest: Boolean(rates?.above),
+      })
+      result.hasPricing = Boolean(rates)
+      result.pricingSource = rates?.source ?? 'ultrafast-unpriced'
+      return result
+    }
     const hasCacheWriteLifetimes = getOpenAICacheWriteDetails(usage) !== null
 
     // 识别 Claude 特性标识

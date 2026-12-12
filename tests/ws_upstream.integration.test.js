@@ -1,7 +1,8 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
 import { connectWebSocketUpstream } from '../src/common/gateway_ws_upstream.js'
-import { encodeWsFrame } from '../src/common/gateway_ws_endpoint.js'
+import { acceptWebSocketEndpoint, encodeWsClientClose, encodeWsFrame } from '../src/common/gateway_ws_endpoint.js'
+import { proxyWebSocketUpgrade } from '../src/common/gateway_websocket_upgrade_proxy.js'
 import { createWsFrameSniffer } from '../src/common/gateway_ws_frame_sniffer.js'
 
 let server
@@ -25,6 +26,45 @@ afterEach(async () => {
 })
 
 describe('native WebSocket upstream wire', () => {
+  it.each([true, false])('records which peer closed the upgrade tunnel, client first %s', async (clientFirst) => {
+    let peer
+    let finish
+    const closed = new Promise((resolve) => {
+      finish = resolve
+    })
+    const targetUrl = await listen((req, socket, head) => {
+      peer = acceptWebSocketEndpoint(req, socket, head)
+    })
+    const relay = http.createServer()
+    relay.on('upgrade', (req, socket, head) => {
+      proxyWebSocketUpgrade(req, socket, head, {
+        targetUrl,
+        onClose: (_err, disconnected) => finish(disconnected),
+        onClientToUpstreamText: (text) => text,
+        onUpstreamTextMessage: () => {},
+        validateClientFrames: true,
+      })
+    })
+    await new Promise((resolve) => relay.listen(0, '127.0.0.1', resolve))
+    let client
+    try {
+      client = await connectWebSocketUpstream({
+        targetUrl: `http://127.0.0.1:${relay.address().port}/v1/responses`,
+        headers: {},
+      })
+      client.socket.on('data', () => {})
+      if (clientFirst) {
+        client.socket.write(encodeWsClientClose(Buffer.from([3, 232])))
+      } else {
+        peer.destroy()
+      }
+      expect(await closed).toBe(clientFirst)
+    } finally {
+      client?.socket.destroy()
+      peer?.destroy()
+      await new Promise((resolve) => relay.close(resolve))
+    }
+  })
   it('keeps the official path and first upgrade packet and strips compression negotiation', async () => {
     let received
     const targetUrl = await listen((req, socket) => {

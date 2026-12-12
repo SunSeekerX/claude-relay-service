@@ -113,11 +113,21 @@ test('cache-write fallback covers long-context and combined tiers without discar
   expect(CostCalculator.calculateCost(payload, model, 'priority').costs.cacheWrite12h).toBeCloseTo(0.06, 10)
 })
 
-test('ultrafast alias pricing follows the configured tier chain and legacy unbucketed usage keeps its old fallback', () => {
+test('ultrafast never borrows priority rates and legacy unbucketed priority usage keeps its old fallback', () => {
   const pricing = pricingService.pricingData[model]
   const payload = buildTokenUsagePayload({ ...normalizeOpenAITokenUsage(officialUsage), rawUsage: officialUsage })
-  expect(CostCalculator.calculateCost(payload, model, 'ultrafast').costs.cacheWrite12h).toBeCloseTo(0.02, 10)
-  pricing.cache_creation_input_token_cost_above_12hr_priority = 0
+  const missing = CostCalculator.calculateCost(payload, model, 'ultrafast')
+  expect(missing.debug.pricingSource).toBe('ultrafast-unpriced')
+  expect(missing.costs.total).toBe(0)
+  Object.assign(pricing, {
+    input_cost_per_token_ultrafast: 6e-6,
+    output_cost_per_token_ultrafast: 30e-6,
+    cache_read_input_token_cost_ultrafast: 3e-7,
+    cache_creation_input_token_cost_ultrafast: 7.5e-6,
+    cache_creation_input_token_cost_above_12hr_ultrafast: 15e-6,
+  })
+  expect(CostCalculator.calculateCost(payload, model, 'ultrafast').costs.cacheWrite12h).toBeCloseTo(0.06, 10)
+  pricing.cache_creation_input_token_cost_above_12hr_ultrafast = 0
   expect(CostCalculator.calculateCost(payload, model, 'ultrafast').costs.cacheWrite12h).toBe(0)
   delete pricing.cache_creation_input_token_cost
   delete pricing.cache_creation_input_token_cost_priority

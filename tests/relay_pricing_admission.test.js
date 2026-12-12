@@ -24,6 +24,86 @@ const cost = (name, input, cached = 0, tier = null) =>
     tier,
   )
 
+const promo = Date.parse('2027-03-01T07:59:59.999Z')
+test.each([
+  ['gpt-6.2-sol', 6, 30, 0.3, 2],
+  ['gpt-6.2-astra', 24, 120, 1.2, 2],
+  ['gpt-6.1-sol', 12, 60, 0.6, 1],
+  ['gpt-6-astra', 60, 300, 6, 1],
+])(
+  'verified Ultrafast fallback %s honors cached context, TTLs and the Pacific promotion end',
+  (name, input, output, read, next) => {
+    pricingService.pricingData = {}
+    const quote = (tokens, at) =>
+      CostCalculator.calculateCost(
+        {
+          input_tokens: tokens,
+          cache_read_input_tokens: 260000,
+          cache_creation_input_tokens: 2000,
+          cache_write_tokens_details: { ttl_30m_tokens: 1000, ttl_12h_tokens: 1000 },
+          output_tokens: 150,
+        },
+        name,
+        'ultrafast',
+        at,
+      )
+    const short = quote(10000, promo)
+    expect(short.debug).toMatchObject({ isLongContextRequest: false, pricingSource: 'official-ultrafast' })
+    expect(short.pricing.input).toBeCloseTo(input)
+    expect(short.pricing.output).toBeCloseTo(output)
+    expect(short.pricing.cacheRead).toBeCloseTo(read)
+    expect(short.costs.total).toBeCloseTo(
+      (10000 * input + 260000 * read + 1000 * input * 3.75 + 150 * output) / 1e6,
+      10,
+    )
+    const long = quote(10001, promo)
+    expect(long.debug.isLongContextRequest).toBe(true)
+    expect(long.pricing.input).toBeCloseTo(input * 2)
+    expect(long.pricing.output).toBeCloseTo(output * 1.5)
+    expect(long.pricing.cacheRead).toBeCloseTo(read * 2)
+    expect(long.costs.cacheWrite12h).toBeCloseTo((input * 5) / 1000, 10)
+    expect(quote(10001, promo + 1).costs.total).toBeCloseTo(long.costs.total * next, 10)
+  },
+)
+test('configured Ultrafast fields, including zero, take precedence in their own tier', () => {
+  const name = 'gpt-6.2-sol'
+  pricingService.pricingData = {
+    [name]: {
+      input_cost_per_token: 9e-6,
+      input_cost_per_token_ultrafast: 11e-6,
+      output_cost_per_token_priority: 22e-6,
+      cache_read_input_token_cost_ultrafast: 0,
+      output_cost_per_token_above_272k_tokens_ultrafast: 91e-6,
+    },
+  }
+  const quote = (n) => CostCalculator.calculateCost({ input_tokens: n, output_tokens: 5 }, name, 'ultrafast', promo)
+  expect(quote(2).pricing.input).toBeCloseTo(11)
+  expect(quote(2).pricing.cacheRead).toBe(0)
+  expect(quote(2).pricing.output).toBeCloseTo(30)
+  expect(quote(2).debug.pricingSource).toBe('mixed-ultrafast')
+  expect(quote(300000).pricing.output).toBeCloseTo(91)
+  expect(quote(300000).pricing.input).toBeCloseTo(12)
+})
+test('Ultrafast is checked before dispatch and cannot borrow a different mapped model or fall through to Priority', () => {
+  pricingService.pricingData = {}
+  const req = { method: 'POST', path: '/v1/responses', body: { model, service_tier: 'ultrafast' } }
+  expect(() => checkRelayPricing(req, 'openai-responses')).toThrow(
+    expect.objectContaining({
+      code: 'model_pricing_unavailable',
+      param: 'service_tier',
+    }),
+  )
+  expect(req._relayOpsCode).toBe('model_pricing_unavailable')
+  expect(() => requireBillingModel(model, { serviceTier: 'ultrafast', aliases: ['gpt-6.2-sol'] })).toThrow()
+  expect(requireBillingModel('gpt-6.2-sol', { serviceTier: 'ultrafast' })).toBe('gpt-6.2-sol')
+  expect(cost(model, 1000, 0, 'ultrafast')).toMatchObject({
+    costs: { total: 0 },
+    usage: { totalTokens: 2000 },
+    debug: { pricingSource: 'ultrafast-unpriced' },
+  })
+  expect(cost(model, 1000, 0, 'priority').costs.total).toBeGreaterThan(0)
+})
+
 test('Astra can be admitted before pricing sync and refreshed prices override its fallback', () => {
   pricingService.pricingData = null
   expect(requireBillingModel(model)).toBe(model)

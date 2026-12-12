@@ -32,6 +32,63 @@ await jest.unstable_mockModule('../src/modules/pricing/pricing_model_service.js'
 }))
 const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
 const { apiKeyService } = await import('../src/modules/apikey/apikey_service.js')
+const { opsBuffer } = await import('../src/modules/relay/relay_ops_metrics.js')
+
+test('unexpected unpriced service tier preserves upstream evidence, does not charge and raises a billing incident', async () => {
+  const original = pricingService.pricingData
+  const group = jest.spyOn(apiKeyService, '_recordBoundGroupCost').mockResolvedValue(undefined)
+  const publish = jest.spyOn(apiKeyService, '_publishUsageRecordEvent').mockResolvedValue(undefined)
+  const rate = jest.spyOn(apiKeyService, 'calculateRatedCost')
+  try {
+    opsBuffer.drain()
+    pricingService.pricingData = {}
+    const raw = { input_tokens: 160, output_tokens: 10, input_tokens_details: { cached_tokens: 120 } }
+    const usage = buildTokenUsagePayload({ ...normalizeOpenAITokenUsage(raw), rawUsage: raw })
+    const model = 'gpt-6.3-astra'
+    const result = await apiKeyService.recordUsage(
+      'fixture-key',
+      usage,
+      model,
+      'fixture-account',
+      'openai-responses',
+      'ultrafast',
+      { requestId: 'unpriced', billingModel: model, endpoint: '/v1/responses', statusCode: 200, stream: true },
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(result).toMatchObject({ realCost: 0, ratedCost: 0 })
+    expect(rate).not.toHaveBeenCalled()
+    expect(redis.incrementDailyCost).not.toHaveBeenCalled()
+    expect(redis.incrementTokenUsage).toHaveBeenCalledTimes(1)
+    expect(redis.addUsageRecord.mock.calls[0][1]).toMatchObject({
+      totalTokens: 170,
+      cost: 0,
+      realCostSource: 'unpriced',
+      billingAudit: {
+        serviceTier: 'ultrafast',
+        pricingSource: 'ultrafast-unpriced',
+        pricingSnapshot: null,
+        upstreamUsage: raw,
+      },
+    })
+    expect(captureRequestDetail.mock.calls[0][0].billingAudit.pricingSource).toBe('ultrafast-unpriced')
+    expect(opsBuffer.drain().feeds.incidents).toEqual([
+      expect.objectContaining({
+        category: 'billing',
+        requestId: 'unpriced',
+        serviceTier: 'ultrafast',
+        tokens: 170,
+        reason: expect.stringContaining('未扣款'),
+      }),
+    ])
+  } finally {
+    group.mockRestore()
+    publish.mockRestore()
+    rate.mockRestore()
+    pricingService.pricingData = original
+    jest.clearAllMocks()
+    opsBuffer.drain()
+  }
+})
 
 test('actual usage recording charges once and propagates TTL through quota statistics, records and request details', async () => {
   const originalPricing = pricingService.pricingData
