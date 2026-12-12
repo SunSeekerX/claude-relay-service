@@ -34,6 +34,8 @@ import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { createStreamBackpressure, isStreamWritable } from '../../common/stream_helper.js'
 import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
 import * as xaiHelper from '../../common/xai_helper.js'
+import { admitHttpModel } from './relay_pricing_admission.js'
+import { rejectResponsesBackground } from './relay_responses_configuration.js'
 import { applyFilteredResponseHeaders, pickGrokPassthroughHeaders } from './relay_header_filter.js'
 import { isNonProtocolUpstreamBody, handleNonProtocolUpstream } from './relay_upstream_protocol_guard.js'
 import * as grokProtocol from './relay_grok_protocol.js'
@@ -181,6 +183,7 @@ class GrokRelayService {
   }
 
   async relayResponses(req, res, apiKeyData, sessionHash = null) {
+    rejectResponsesBackground(req.body)
     // compact 使用 xAI 原生接口, 不生成替代摘要。
     const path = String(req.path || req.url || '')
     if (path.includes('/compact')) {
@@ -362,6 +365,9 @@ class GrokRelayService {
       const prepareAttempt = () => {
         targetUrl = this._buildTargetUrl(account, endpointKind, req)
         body = this._prepareBody(req.body, endpointKind)
+        if (req.method === 'POST' && body?.model) {
+          admitHttpModel(req, body.model, requestedModel)
+        }
         toolAdapter =
           endpointKind === 'responses' && requiresResponsesToolAdapter(body) ? adaptResponsesTools(body) : null
         if (toolAdapter) {
@@ -1344,6 +1350,7 @@ class GrokRelayService {
     }
     const hadTerminal = Boolean(upstreamState.terminalType)
     const result = upstreamState.finish(transportError)
+    req._crsProtocolTerminal = upstreamState.terminalType
     if (bridgeError) {
       result.statusCode = 502
       result.errorCode = 'protocol_conversion_failed'

@@ -24,7 +24,7 @@ export const attach = (redisClient) => {
         : await client.hgetall(RedisKeys.accounts[name](id))
     return raw && Object.keys(raw).length ? { ...raw, id } : null
   }
-  redisClient.getAccountModelStates = async (type) => {
+  redisClient.getAccountModelStates = async (type, { readOnly = false } = {}) => {
     const name = storageNames[type]
     const prefix = RedisKeys.accounts[name]('')
     const indexKey = RedisKeys.accounts[`${name}Index`]
@@ -32,7 +32,12 @@ export const attach = (redisClient) => {
     const extractRegex = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(.+)$`)
 
     let ids
-    if (indexKey && typeof redisClient.getAllIdsByIndex === 'function') {
+    if (readOnly && indexKey) {
+      const indexed = await redisClient.getClientSafe().smembers(indexKey)
+      ids = (
+        indexed.length ? indexed : (await redisClient.scanKeys(pattern)).map((key) => key.slice(prefix.length))
+      ).filter((id) => id && id !== 'index' && !id.includes(':'))
+    } else if (indexKey && typeof redisClient.getAllIdsByIndex === 'function') {
       ids = (await redisClient.getAllIdsByIndex(indexKey, pattern, extractRegex)).filter(
         (id) => id && id !== 'index' && !id.includes(':'),
       )

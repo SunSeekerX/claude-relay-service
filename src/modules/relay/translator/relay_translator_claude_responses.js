@@ -159,6 +159,9 @@ export const convertClaudeRequestToResponses = (claudeRequest, options = {}) => 
         const toolResults = content.filter((block) => block && block.type === 'tool_result')
         const other = content.filter((block) => block && block.type !== 'tool_result')
         for (const result of toolResults) {
+          if (result.status === 'running') {
+            throw unsupportedReplay('Responses cannot represent a running Claude tool. Send its final result instead.')
+          }
           const parts = Array.isArray(result.content) ? claudeContentToResponsesInputParts(result.content) : null
           input.push({
             type: 'function_call_output',
@@ -469,7 +472,7 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
   }
   const effort = body.reasoning?.effort
   if (effort) {
-    const mapped = thinkingMap.effortToClaudeThinking(effort, { supportsAdaptive: true, modelId: claude.model })
+    const mapped = thinkingMap.responsesEffortToClaudeThinking(effort, claude.model)
     if (mapped?.thinking) {
       claude.thinking = mapped.thinking
     }

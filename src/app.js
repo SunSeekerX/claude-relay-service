@@ -74,6 +74,7 @@ import { rateLimitCleanupService } from './modules/relay/relay_rate_limit_cleanu
 import { webhookAlertService } from './modules/webhook/webhook_alert_service.js'
 import { userMessageQueueService } from './modules/user/user_message_queue_service.js'
 import { accountTestSchedulerService } from './modules/account/account_test_scheduler_service.js'
+import { relayOpsService } from './modules/relay/relay_ops_service.js'
 import { proxyHealthService } from './modules/proxy/proxy_health_service.js'
 import * as authMod from './infra/middleware_auth.js'
 import * as codexRealtime from './modules/relay/relay_codex_realtime.js'
@@ -1280,7 +1281,7 @@ export class Application {
             }
             try {
               if (typeof codexResponsesWsBridge.rewriteClientWsTextForUpstream === 'function') {
-                return codexResponsesWsBridge.rewriteClientWsTextForUpstream(text)
+                return codexResponsesWsBridge.rewriteClientWsTextForUpstream(text, wsBilling?.modelForStream)
               }
             } catch (e) {
               console.error(e)
@@ -1541,6 +1542,7 @@ export class Application {
       logger.info('Skipping concurrency queue cleanup on startup (CLEAR_CONCURRENCY_QUEUES_ON_STARTUP=false)')
     }
 
+    relayOpsService.start()
     // 启动账户定时测试调度器
     // 根据配置定期测试账户连通性并保存测试历史
     const accountTestSchedulerEnabled =
@@ -1573,6 +1575,7 @@ export class Application {
       if (this.server) {
         this.server.close(async () => {
           logger.info('HTTP server closed')
+          await relayOpsService.stop()
 
           try {
             const { stopTokenizerTasks } = await import('./modules/tokenizer/tokenizer_tasks.js')

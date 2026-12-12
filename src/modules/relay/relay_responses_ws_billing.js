@@ -6,6 +6,9 @@ import { apiKeyService } from '../apikey/apikey_service.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
 import { createRealtimeUsageAccumulator } from './relay_codex_realtime.js'
 import { assertModelAccess } from './relay_model_access.js'
+import { lastResponsesEffortUpdate, rejectResponsesBackground } from './relay_responses_configuration.js'
+import { requireBillingModel } from './relay_pricing_admission.js'
+import { opsBuffer } from './relay_ops_metrics.js'
 import {
   ResponsesStreamState,
   hasReportedTokenUsage,
@@ -117,6 +120,8 @@ export const createResponsesWsBilling = ({
     state.observe(event)
     const result = state.finish()
     const requestId = entry.responseId ?? crypto.randomUUID()
+    const started = turn?.startedAt ?? Date.now()
+    let charged
     const meta = createRequestDetailMeta(req, {
       ...result,
       requestId,
@@ -126,7 +131,17 @@ export const createResponsesWsBilling = ({
       stream: true,
       billingDedupId: crypto.createHash('sha256').update([apiKeyData.id, accountId, requestId].join(':')).digest('hex'),
       throwOnBillingFailure: true,
-      requestBody: { model: entry.model, stream_id: entry.streamId, transport: 'websocket' },
+      billingModel: turn?.billingModel,
+      requestBody: {
+        model: entry.model,
+        stream_id: entry.streamId,
+        transport: 'websocket',
+        ...(turn?.configEffort
+          ? { input: [{ type: 'configuration_update', reasoning: { effort: turn.configEffort } }] }
+          : turn?.effort
+            ? { reasoning: { effort: turn.effort } }
+            : {}),
+      },
     })
     try {
       try {
@@ -168,6 +183,7 @@ export const createResponsesWsBilling = ({
         entry.serviceTier,
         meta,
       )
+      charged = costs?.ratedCost
       if (turn?.keyData) {
         turn.keyData.groupCostHoldGroupId = null
         turn.keyData.groupCostHoldMeta = null
@@ -197,6 +213,27 @@ export const createResponsesWsBilling = ({
         }
       }
     } finally {
+      if (!entry.warmup) {
+        opsBuffer.observe({
+          transport: 'ws',
+          stream: true,
+          model: entry.model,
+          platform: accountType,
+          account: accountId,
+          requestId,
+          keyId: apiKeyData.id,
+          route: apiKeyData._relayRoute?.code ?? '默认',
+          status: result.statusCode,
+          code: result.errorCode,
+          terminal: state.terminalType,
+          hasUsage: hasReportedTokenUsage(entry.rawUsage),
+          durationMs: Date.now() - started,
+          firstTokenMs: turn?.firstTokenMs,
+          inputTokens: entry.rawUsage?.input_tokens,
+          outputTokens: entry.rawUsage?.output_tokens,
+          cost: charged,
+        })
+      }
       if (turn && !turn.transferred) {
         await turn.release()
       }
@@ -238,6 +275,8 @@ export const createResponsesWsBilling = ({
     if (!['response.create', 'response.append', 'response.steer'].includes(message.type)) {
       return
     }
+    rejectResponsesBackground(message)
+    rejectResponsesBackground(message.response)
     await flush()
     if (accumulator.snapshot().cyberPolicyEvent) {
       throw Object.assign(new Error('Session blocked by cyber policy; start a new session'), {
@@ -303,6 +342,7 @@ export const createResponsesWsBilling = ({
       assertModelAccess(auth.keyData, candidate)
     }
     if (steering) {
+      requireBillingModel(parent.billingModel ?? model)
       await accountValidator?.(model, auth.keyData, { deferGroupAdmission: true })
     }
     if (!steering) {
@@ -313,6 +353,7 @@ export const createResponsesWsBilling = ({
         })
       }
       const warmup = message.generate === false || message.response?.generate === false
+      let billingModel
       const lease = await acquireWsTurnConcurrency(auth.keyData, {
         onLeaseExpired,
         acquireConcurrency: !warmup,
@@ -330,6 +371,9 @@ export const createResponsesWsBilling = ({
           }
         }
         upstreamModel = (await accountValidator?.(model, auth.keyData)) ?? model
+        if (!warmup) {
+          billingModel = requireBillingModel(upstreamModel, model)
+        }
         if (closing) {
           throw Object.assign(new Error('WebSocket closed'), { statusCode: 503 })
         }
@@ -338,8 +382,15 @@ export const createResponsesWsBilling = ({
         throw error
       }
       const turns = turnsByStream.get(streamId) ?? []
+      const source = message.response ?? message
+      const previous = responseContexts.get(source.previous_response_id)
+      const configEffort =
+        lastResponsesEffortUpdate(source.input) ??
+        (previous && previous.model === model && previous.streamId === streamId ? previous.configEffort : undefined)
       turns.push({
         startedAt: Date.now(),
+        configEffort,
+        effort: source.reasoning?.effort,
         release: lease.release,
         responseId: null,
         model,
@@ -347,6 +398,7 @@ export const createResponsesWsBilling = ({
         transferred: false,
         terminal: false,
         warmup,
+        billingModel,
         keyData: auth.keyData,
       })
       turnsByStream.set(streamId, turns)
@@ -399,6 +451,17 @@ export const createResponsesWsBilling = ({
           }
         }
       }
+      if (
+        event.delta &&
+        /^response\.(output_text|reasoning_text|reasoning_summary_text|function_call_arguments)\.delta$/.test(
+          event.type,
+        )
+      ) {
+        const turn = responseContexts.get(event.response_id) ?? turns.find((item) => !item.terminal)
+        if (turn && !Number.isFinite(turn.firstTokenMs)) {
+          turn.firstTokenMs = Date.now() - turn.startedAt
+        }
+      }
       if (isResponsesTerminalEvent(event.type)) {
         const turn = event.response?.id
           ? responseContexts.get(event.response.id)
@@ -432,6 +495,21 @@ export const createResponsesWsBilling = ({
         for (const turn of turns) {
           try {
             if (!turn.warmup) {
+              opsBuffer.observe({
+                transport: 'ws',
+                stream: true,
+                platform: accountType,
+                account: accountId,
+                model: turn.model,
+                keyId: apiKeyData.id,
+                requestId: turn.responseId,
+                route: apiKeyData._relayRoute?.code ?? '默认',
+                durationMs: Date.now() - turn.startedAt,
+                firstTokenMs: turn.firstTokenMs,
+                status: 502,
+                code: 'upstream_stream_incomplete',
+                terminal: 'response.failed',
+              })
               await requestDetailService.captureUnmeteredRequest(req, {
                 apiKeyId: apiKeyData.id,
                 accountId,
@@ -462,6 +540,7 @@ export const createResponsesWsBilling = ({
 
   return {
     beforeClientText,
+    modelForStream: (streamId) => modelsByStream.get(streamId) ?? initialModel,
     ingestClientText: (text) => {
       const message = parseWsClientMessage(text)
       const source = message.response ?? message

@@ -261,6 +261,8 @@ export const importWebBackup = async (archive, { forceOverwrite = false, skipCon
       if (order.status === 'pending' && order.expiresAt) {
         queue.zadd(RedisKeys.payment.orderIdxPending, Date.parse(order.expiresAt), order.id)
       }
+      queue.incr(RedisKeys.payment.orderSummaryVersion)
+      queue.del(RedisKeys.payment.orderSummaryCache)
     })
   }
   for (const card of data.quotaCards) {

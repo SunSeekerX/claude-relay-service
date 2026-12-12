@@ -4,7 +4,7 @@ import { asyncRoute, SEND_RAW } from '../../common/route_handler.js'
 import { badRequest, notFound, HttpError } from '../../common/http_result.js'
 import { paymentConfig } from './payment_config.js'
 import { planRepository } from './payment_plan_repository.js'
-import { orderRepository } from './payment_order_repository.js'
+import { orderRepository, parseOrderTimeRange } from './payment_order_repository.js'
 import { providerRepository } from './payment_provider_repository.js'
 import { paymentOrderService } from './payment_order_service.js'
 import {
@@ -63,22 +63,10 @@ const parseOrderQueryFilters = (query) => {
   if (status && !VALID_ORDER_STATUSES.has(status)) {
     throw badRequest('无效的订单状态筛选')
   }
-  let startMs = null
-  let endMs = null
-  if (startTime) {
-    startMs = Date.parse(startTime)
-    if (!Number.isFinite(startMs)) {
-      throw badRequest('startTime 时间格式无效')
-    }
-  }
-  if (endTime) {
-    endMs = Date.parse(endTime)
-    if (!Number.isFinite(endMs)) {
-      throw badRequest('endTime 时间格式无效')
-    }
-  }
-  if (startMs !== null && endMs !== null && startMs > endMs) {
-    throw badRequest('开始时间不能晚于结束时间')
+  try {
+    parseOrderTimeRange(startTime, endTime)
+  } catch (error) {
+    throw badRequest(error.message)
   }
 
   return { status, paymentType, search, startTime, endTime }

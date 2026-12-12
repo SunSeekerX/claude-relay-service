@@ -286,7 +286,7 @@ const relayClaudeMessagesViaOpenAIResponses = async (req, res, _apiKey) => {
       res.status(error.statusCode || 500).json({
         type: 'error',
         error: {
-          type: 'api_error',
+          type: error.statusCode === 400 ? 'invalid_request_error' : 'api_error',
           message: error.message || 'messages gateway failed',
         },
       })

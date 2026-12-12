@@ -245,6 +245,12 @@ const routes = [
     ]
   },
   {
+    path: '/relay-ops',
+    component: MainLayout,
+    meta: { requiresAuth: true },
+    children: [{ path: '', name: 'RelayOps', component: () => import('@/views/relay_ops_view.vue') }]
+  },
+  {
     path: '/request-details',
     component: MainLayout,
     meta: { requiresAuth: true },

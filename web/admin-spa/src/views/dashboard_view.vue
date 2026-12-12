@@ -519,16 +519,30 @@
           />
 
           <!-- Element Plus 日期范围选择器 -->
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <AppDateRangePicker
-              v-model="dateFilter.customRange"
               class="max-w-md"
+              :model-value="dateFilter.customRange"
               :presets="false"
               size="sm"
               @change="onCustomDateRangeChange"
             />
-            <span v-if="trendGranularity === 'hour'" class="text-sm text-orange-600">
-              <i class="i-lucide-info" /> 最多24小时
+            <span
+              class="inline-flex items-center gap-1 rounded-md bg-gray-100 px-2 py-1 text-sm font-medium text-gray-700 dark:bg-gray-700 dark:text-gray-200"
+              data-test="effective-granularity-badge"
+            >
+              <i
+                :class="
+                  effectiveGranularity === 'hour' ? 'i-lucide-clock text-blue-600 dark:text-blue-400' : 'i-lucide-calendar-days text-gray-500 dark:text-gray-300'
+                "
+              />
+              <span>
+                统计粒度：{{ effectiveGranularity === 'hour' ? '按小时' : '按天'
+                }}{{ isAutoHourlyForToday ? '（今日自动细化）' : '' }}
+              </span>
+            </span>
+            <span v-if="trendGranularity === 'hour'" class="text-sm text-orange-600 dark:text-orange-400">
+              <i class="i-lucide-info" /> {{ dateFilter.preset === 'last24h' ? '含当前小时' : '最多24个小时桶' }}
             </span>
           </div>
 
@@ -570,12 +584,31 @@
         </div>
       </div>
 
+      <div
+        v-if="modelStatsMeta?.coverage?.incomplete"
+        class="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800/60 dark:bg-amber-900/20 dark:text-amber-200"
+        data-test="hourly-coverage-warning"
+      >
+        <i class="i-lucide-triangle-alert mt-0.5 shrink-0" />
+        <span>{{
+          modelStatsMeta.coverage.message ||
+          '当前时段小时数据覆盖不足，仅展示已有小时统计，未以整日数据代替。'
+        }}</span>
+      </div>
+
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <!-- 饼图 -->
         <div class="card p-3 sm:p-4">
-          <h4 class="mb-2 text-base font-semibold text-gray-800 dark:text-gray-200 sm:text-lg">
-            Token使用分布
-          </h4>
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h4 class="text-base font-semibold text-gray-800 dark:text-gray-200 sm:text-lg">
+              Token使用分布
+            </h4>
+            <span
+              class="rounded bg-gray-100 px-2 py-0.5 text-sm text-gray-600 dark:bg-gray-700 dark:text-gray-300"
+            >
+              {{ (modelStatsMeta?.granularity || effectiveGranularity) === 'hour' ? '按小时' : '按天' }}
+            </span>
+          </div>
           <div class="relative" style="height: 250px">
             <canvas ref="modelUsageChart" />
           </div>
@@ -583,11 +616,24 @@
 
         <!-- 详细数据表格 -->
         <div class="card p-3 sm:p-4">
-          <h4 class="mb-2 text-base font-semibold text-gray-800 dark:text-gray-200 sm:text-lg">
-            详细统计数据
-          </h4>
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h4 class="text-base font-semibold text-gray-800 dark:text-gray-200 sm:text-lg">
+              详细统计数据
+            </h4>
+            <span
+              class="rounded bg-gray-100 px-2 py-0.5 text-sm text-gray-600 dark:bg-gray-700 dark:text-gray-300"
+            >
+              {{ (modelStatsMeta?.granularity || effectiveGranularity) === 'hour' ? '按小时' : '按天' }}
+            </span>
+          </div>
           <div v-if="dashboardModelStats.length === 0" class="py-8 text-center">
-            <p class="text-sm text-gray-500 sm:text-base">暂无模型使用数据</p>
+            <p class="text-sm text-gray-500 dark:text-gray-400 sm:text-base">
+              {{
+                modelStatsMeta?.coverage?.incomplete
+                  ? '所选时段小时数据覆盖不足（未以整日数据代替）'
+                  : '暂无模型使用数据'
+              }}
+            </p>
           </div>
           <VirtualTable v-else class="max-h-[250px] overflow-auto sm:max-h-[300px]" :row-key="stat => stat.model" :rows="dashboardModelStats">
 <table class="min-w-full">
@@ -769,6 +815,7 @@ const {
   dashboardData,
   costsData,
   dashboardModelStats,
+  modelStatsMeta,
   trendData,
   apiKeysTrendData,
   accountUsageTrendData,
@@ -776,6 +823,8 @@ const {
   formattedUptime,
   dateFilter,
   trendGranularity,
+  effectiveGranularity,
+  isAutoHourlyForToday,
   apiKeysTrendMetric
 } = storeToRefs(dashboardStore)
 
@@ -1182,7 +1231,7 @@ function createUsageTrendChart() {
           display: true,
           title: {
             display: true,
-            text: trendGranularity.value === 'hour' ? '时间' : '日期',
+            text: effectiveGranularity.value === 'hour' ? '时间' : '日期',
             color: chartColors.value.text
           },
           ticks: {
@@ -1406,7 +1455,7 @@ function createApiKeysUsageTrendChart() {
           display: true,
           title: {
             display: true,
-            text: trendGranularity.value === 'hour' ? '时间' : '日期',
+            text: effectiveGranularity.value === 'hour' ? '时间' : '日期',
             color: chartColors.value.text
           },
           ticks: {
@@ -1590,7 +1639,7 @@ function createAccountUsageTrendChart() {
           display: true,
           title: {
             display: true,
-            text: trendGranularity.value === 'hour' ? '时间' : '日期',
+            text: effectiveGranularity.value === 'hour' ? '时间' : '日期',
             color: chartColors.value.text
           },
           ticks: {

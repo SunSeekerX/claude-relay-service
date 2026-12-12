@@ -14,6 +14,24 @@ export const localDateTimeInputToISOString = (value) => {
   return date.toDate().toISOString()
 }
 
+// 订单报表等包含式结束分钟上界：覆盖至该分钟最后一毫秒（:59.999），不改变其他场景时间输入精度
+export const localDateTimeInputToEndOfMinuteISOString = (value) => {
+  if (!value) return ''
+  const date = dayjs(value)
+  if (!date.isValid()) return ''
+  return date.second(59).millisecond(999).toDate().toISOString()
+}
+
+export const normalizeStoreDateTimeMinute = (value, { endOfMinute = false } = {}) => {
+  if (value == null || value === '') return ''
+  const date = dayjs(value)
+  if (!date.isValid()) return ''
+  return date
+    .second(endOfMinute ? 59 : 0)
+    .millisecond(0)
+    .format('YYYY-MM-DD HH:mm:ss')
+}
+
 export const formatLocalDateTime = (value, format = 'YYYY-MM-DD HH:mm:ss') => {
   if (!value) return ''
   const date = dayjs(value)
@@ -98,6 +116,16 @@ export const buildDateRangePreset = (key, now = dayjs()) => {
     default:
       return null
   }
+}
+
+// 统一预设与手选的完整分钟范围语义（起点 :00，终点 :59），供订单报表等包含式上界场景使用
+export const buildInclusiveMinuteDateRangePreset = (key, now = dayjs()) => {
+  const built = buildDateRangePreset(key, now)
+  if (!built || built.length !== 2) return null
+  return [
+    normalizeStoreDateTimeMinute(built[0], { endOfMinute: false }),
+    normalizeStoreDateTimeMinute(built[1], { endOfMinute: true })
+  ]
 }
 
 // 默认筛选预设集（用量/请求明细）

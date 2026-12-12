@@ -57,7 +57,7 @@ await jest.unstable_mockModule('../src/modules/account/account_group_policy.js',
   releaseGroupCostHolds: jest.fn(),
 }))
 await jest.unstable_mockModule('../src/modules/pricing/pricing_model_service.js', () => ({
-  modelService: { getAllModels: () => [{ id: 'claude-a' }] },
+  modelService: { getInternalBillingModel: () => null, getAllModels: () => [{ id: 'claude-a' }] },
 }))
 await jest.unstable_mockModule('../src/modules/account/account_claude_service.js', () => ({
   claudeAccountService: { getAccount: async (id) => ({ id, supportedModels: ['claude-a'] }) },
@@ -71,7 +71,8 @@ await jest.unstable_mockModule('../src/modules/relay/relay_claude_relay_config_s
   claudeRelayConfigService: { isClaudeCodeOnlyEnabled: async () => false },
 }))
 await jest.unstable_mockModule('../src/modules/payment/payment_balance_ledger.js', () => ({ balanceLedger: {} }))
-const { authenticateApiKey } = await import('../src/infra/middleware_auth.js')
+const { authenticateApiKey,requestLogger } = await import('../src/infra/middleware_auth.js')
+const {opsBuffer}=await import('../src/modules/relay/relay_ops_metrics.js')
 
 const app = express()
 app.use(express.json())
@@ -79,6 +80,7 @@ const named = express.Router({ mergeParams: true })
 named.use(authenticateApiKey)
 app.use('/r/:routeCode', named)
 const legacyApi = express.Router()
+legacyApi.post('/v1/responses', authenticateApiKey, (_req, res) => res.json({ forwarded: true }))
 legacyApi.get('/v1/models', authenticateApiKey, (_req, res) => res.json({ legacyModels: true }))
 app.use('/api', legacyApi)
 app.post('/v1/messages', authenticateApiKey, (req, res) =>
@@ -114,6 +116,9 @@ beforeEach(() => {
     weeklyOpusCostLimit: 0,
   }
 })
+const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
+pricingService.pricingData = { 'claude-a': { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 } }
+
 const invoke = (path, model = 'alias') =>
   request(app)
     .post(path)
@@ -121,6 +126,37 @@ const invoke = (path, model = 'alias') =>
     .send({ model, messages: [{ role: 'user', content: 'hello' }] })
 
 describe('real HTTP authentication with entry routing', () => {
+  test('a failed terminal is visible even with HTTP 200 and usage, without copying payloads',async()=>{
+    const fixture=express()
+    fixture.use(express.json(),requestLogger)
+    fixture.post('/v1/responses',authenticateApiKey,(req,res)=>{
+      req._crsUsageSummary={model:req.body.model,protocolTerminal:'response.failed',outputTokens:32,accountType:'openai'}
+      req._crsRelayResult={statusCode:502,errorCode:'upstream_stream_error'}
+      res.type('text/event-stream').end('data: {"type":"response.failed"}\n\n')
+    })
+    opsBuffer.drain()
+    const result=await request(fixture).post('/v1/responses').set('x-api-key','test-api-key-at-least-ten-chars').send({model:'gpt-6.3-astra',stream:true,input:'sample-private-body'})
+    expect(result.status).toBe(200)
+    const {feeds}=opsBuffer.drain()
+    expect(feeds.samples).toHaveLength(1)
+    expect(feeds.samples[0]).toMatchObject({outcome:'failed',status:200,relayStatus:502,terminal:'response.failed',format:'openai-responses'})
+    expect(JSON.stringify(feeds)).not.toContain('sample-private-body')
+    expect(JSON.stringify(feeds)).not.toContain('test-api-key')
+  })
+  test('checks background and unpriced models before dispatch, without blocking normal calls', async () => {
+    const post = (body) =>
+      request(app).post('/api/v1/responses').set('x-api-key', 'test-api-key-at-least-ten-chars').send(body)
+    const deferred = await post({ model: 'gpt-6.3-astra', background: true })
+    expect(deferred.status).toBe(400)
+    expect(deferred.body.error).toMatchObject({ code: 'unsupported_parameter', param: 'background' })
+    const unpriced = await post({ model: 'future-unpriced' })
+    expect(unpriced.status).toBe(400)
+    expect(unpriced.body.error.code).toBe('model_pricing_unavailable')
+    for (const stream of [true, false]) {
+      const normal = await post({ model: 'gpt-6.3-astra', background: false, stream })
+      expect(normal.body.forwarded).toBe(true)
+    }
+  })
   test('default model discovery exposes configured aliases instead of the legacy model list', async () => {
     const before = await request(app).get('/api/v1/models').set('x-api-key', 'fixture-long-key')
     expect(before.body.legacyModels).toBe(true)

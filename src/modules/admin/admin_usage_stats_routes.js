@@ -18,7 +18,14 @@ import { logger } from '../../common/logger.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { createUsageRecordCostResolver } from '../pricing/pricing_usage_record_cost.js'
 import { pricingService } from '../pricing/pricing_service.js'
-import { getUsageDataByIndex } from './admin_usage_index_service.js'
+import {
+  getUsageDataByIndex,
+  getGlobalModelUsageByBuckets,
+  getKeyUsageByBuckets,
+  getKeyModelUsageByBuckets,
+  getAccountUsageByBuckets,
+} from './admin_usage_index_service.js'
+import { resolveUsageDayRange, resolveUsageHourRange } from './admin_usage_range.js'
 import { parseDateTimeQuery } from '../../common/date_time.js'
 import { asyncRoute } from '../../common/route_handler.js'
 import { badRequest, notFound } from '../../common/http_result.js'
@@ -486,112 +493,27 @@ router.get(
   '/usage-trend',
   authenticateAdmin,
   asyncRoute('Failed to get usage trend', async (req) => {
-    const { days = 7, granularity = 'day', startDate, endDate } = req.query
+    const { days = 7, granularity = 'day', startDate, endDate, refreshId } = req.query
+    const scopeKey = typeof refreshId === 'string' ? refreshId.trim() : ''
 
     const trendData = []
 
     if (granularity === 'hour') {
-      // 小时粒度统计
-      let startTime, endTime
+      // 小时粒度统计：与模型分布共用同一套小时边界与批量模型小时索引
+      const { hours: hourInfos } = resolveUsageHourRange({ startDate, endDate })
+      const hourKeys = hourInfos.map((item) => item.hourKey)
 
-      if (startDate && endDate) {
-        startTime = new Date(startDate)
-        endTime = new Date(endDate)
-      } else {
-        endTime = new Date()
-        startTime = new Date(endTime.getTime() - 24 * 60 * 60 * 1000)
-      }
-
-      // 确保时间范围不超过24小时
-      const timeDiff = endTime - startTime
-      if (timeDiff > 24 * 60 * 60 * 1000) {
-        throw badRequest('小时粒度查询时间范围不能超过24小时')
-      }
-
-      // 收集所有小时的元数据和涉及的日期
-      const hourInfos = []
-      const dateSet = new Set()
-      const currentHour = new Date(startTime)
-      currentHour.setMinutes(0, 0, 0)
-
-      while (currentHour <= endTime) {
-        const tzCurrentHour = redis.getDateInTimezone(currentHour)
-        const dateStr = redis.getDateStringInTimezone(currentHour)
-        const hour = String(tzCurrentHour.getUTCHours()).padStart(2, '0')
-        const hourKey = `${dateStr}:${hour}`
-
-        dateSet.add(dateStr)
-
-        const tzDateForLabel = redis.getDateInTimezone(currentHour)
-        const month = String(tzDateForLabel.getUTCMonth() + 1).padStart(2, '0')
-        const day = String(tzDateForLabel.getUTCDate()).padStart(2, '0')
-        const hourStr = String(tzDateForLabel.getUTCHours()).padStart(2, '0')
-
-        hourInfos.push({
-          hourKey,
-          dateStr,
-          isoTime: currentHour.toISOString(),
-          label: `${month}/${day} ${hourStr}:00`,
-        })
-
-        currentHour.setHours(currentHour.getHours() + 1)
-      }
-
-      // 使用索引获取数据，按小时批量查询
-      const modelDataMap = new Map()
-      const usageDataMap = new Map()
-
-      // 并行获取所有小时的数据
-      const fetchPromises = hourInfos.map(async (hourInfo) => {
-        const [modelResults, usageResults] = await Promise.all([
-          getUsageDataByIndex(
-            RedisKeys.usage.modelHourlyIndex(hourInfo.hourKey),
-            `usage:model:hourly:{id}:${hourInfo.hourKey}`,
-            `usage:model:hourly:*:${hourInfo.hourKey}`,
-          ),
-          getUsageDataByIndex(
-            RedisKeys.usage.hourlyIndex(hourInfo.hourKey),
-            `usage:hourly:{id}:${hourInfo.hourKey}`,
-            `usage:hourly:*:${hourInfo.hourKey}`,
-          ),
-        ])
-        return { modelResults, usageResults }
-      })
-
-      const allResults = await Promise.all(fetchPromises)
-      allResults.forEach(({ modelResults, usageResults }) => {
-        modelResults.forEach(({ key, data }) => modelDataMap.set(key, data))
-        usageResults.forEach(({ key, data }) => usageDataMap.set(key, data))
-      })
-
-      // 按 hourKey 分组
-      const modelKeysByHour = new Map()
-      const usageKeysByHour = new Map()
-      for (const key of modelDataMap.keys()) {
-        const match = key.match(/usage:model:hourly:.+?:(\d{4}-\d{2}-\d{2}:\d{2})/)
-        if (match) {
-          const hourKey = match[1]
-          if (!modelKeysByHour.has(hourKey)) {
-            modelKeysByHour.set(hourKey, [])
-          }
-          modelKeysByHour.get(hourKey).push(key)
-        }
-      }
-      for (const key of usageDataMap.keys()) {
-        const match = key.match(/usage:hourly:.+?:(\d{4}-\d{2}-\d{2}:\d{2})/)
-        if (match) {
-          const hourKey = match[1]
-          if (!usageKeysByHour.has(hourKey)) {
-            usageKeysByHour.set(hourKey, [])
-          }
-          usageKeysByHour.get(hourKey).push(key)
-        }
-      }
+      const modelByHour = await getGlobalModelUsageByBuckets('hourly', hourKeys, { scopeKey })
+      const emptyModelHourKeys = hourKeys.filter((hourKey) => (modelByHour.get(hourKey) || []).length === 0)
+      const usageByHour =
+        emptyModelHourKeys.length > 0
+          ? await getKeyUsageByBuckets('hourly', emptyModelHourKeys, { scopeKey })
+          : new Map()
 
       // 处理每个小时的数据
       for (const hourInfo of hourInfos) {
-        const modelKeys = modelKeysByHour.get(hourInfo.hourKey) || []
-        const usageKeys = usageKeysByHour.get(hourInfo.hourKey) || []
+        const modelEntries = modelByHour.get(hourInfo.hourKey) || []
+        const usageEntries = usageByHour.get(hourInfo.hourKey) || []
 
         let hourInputTokens = 0
         let hourOutputTokens = 0
@@ -601,23 +523,22 @@ router.get(
         let hourCost = 0
 
         // 处理模型级别数据
-        for (const modelKey of modelKeys) {
-          const modelMatch = modelKey.match(/usage:model:hourly:(.+?):\d{4}-\d{2}-\d{2}:\d{2}/)
+        for (const { key: modelKey, data } of modelEntries) {
+          const modelMatch = modelKey.match(/usage:model:hourly:(.+):\d{4}-\d{2}-\d{2}:\d{2}$/)
           if (!modelMatch) {
             continue
           }
 
           const model = modelMatch[1]
-          const data = modelDataMap.get(modelKey)
           if (!data || Object.keys(data).length === 0) {
             continue
           }
 
-          const modelInputTokens = parseInt(data.inputTokens) || 0
-          const modelOutputTokens = parseInt(data.outputTokens) || 0
-          const modelCacheCreateTokens = parseInt(data.cacheCreateTokens) || 0
-          const modelCacheReadTokens = parseInt(data.cacheReadTokens) || 0
-          const modelRequests = parseInt(data.requests) || 0
+          const modelInputTokens = parseInt(data.inputTokens, 10) || 0
+          const modelOutputTokens = parseInt(data.outputTokens, 10) || 0
+          const modelCacheCreateTokens = parseInt(data.cacheCreateTokens, 10) || 0
+          const modelCacheReadTokens = parseInt(data.cacheReadTokens, 10) || 0
+          const modelRequests = parseInt(data.requests, 10) || 0
 
           hourInputTokens += modelInputTokens
           hourOutputTokens += modelOutputTokens
@@ -625,39 +546,22 @@ router.get(
           hourCacheReadTokens += modelCacheReadTokens
           hourRequests += modelRequests
 
-          const modelUsage = {
-            input_tokens: modelInputTokens,
-            output_tokens: modelOutputTokens,
-            cache_creation_input_tokens: modelCacheCreateTokens,
-            cache_read_input_tokens: modelCacheReadTokens,
-          }
-          // 如果有 ephemeral 5m/1h 拆分数据，添加 cache_creation 子对象以实现精确计费
-          const mEph5m = parseInt(data.ephemeral5mTokens) || 0
-          const mEph1h = parseInt(data.ephemeral1hTokens) || 0
-          if (mEph5m > 0 || mEph1h > 0) {
-            modelUsage.cache_creation = {
-              ephemeral_5m_input_tokens: mEph5m,
-              ephemeral_1h_input_tokens: mEph1h,
-            }
-          }
-          const modelCostResult = CostCalculator.calculateCost(modelUsage, model)
-          hourCost += modelCostResult.costs.total
+          hourCost += CostCalculator.resolveModelStatsCost(data, model).costs.total
         }
 
         // 如果没有模型级别的数据，尝试API Key级别的数据
-        if (modelKeys.length === 0) {
+        if (modelEntries.length === 0 && usageEntries.length > 0) {
           let hourEph5m = 0
           let hourEph1h = 0
-          for (const key of usageKeys) {
-            const data = usageDataMap.get(key)
+          for (const { data } of usageEntries) {
             if (data) {
-              hourInputTokens += parseInt(data.inputTokens) || 0
-              hourOutputTokens += parseInt(data.outputTokens) || 0
-              hourRequests += parseInt(data.requests) || 0
-              hourCacheCreateTokens += parseInt(data.cacheCreateTokens) || 0
-              hourCacheReadTokens += parseInt(data.cacheReadTokens) || 0
-              hourEph5m += parseInt(data.ephemeral5mTokens) || 0
-              hourEph1h += parseInt(data.ephemeral1hTokens) || 0
+              hourInputTokens += parseInt(data.inputTokens, 10) || 0
+              hourOutputTokens += parseInt(data.outputTokens, 10) || 0
+              hourRequests += parseInt(data.requests, 10) || 0
+              hourCacheCreateTokens += parseInt(data.cacheCreateTokens, 10) || 0
+              hourCacheReadTokens += parseInt(data.cacheReadTokens, 10) || 0
+              hourEph5m += parseInt(data.ephemeral5mTokens, 10) || 0
+              hourEph1h += parseInt(data.ephemeral1hTokens, 10) || 0
             }
           }
 
@@ -691,73 +595,17 @@ router.get(
         })
       }
     } else {
-      // 天粒度统计（按日期集合扫描）
-      const daysCount = parseInt(days) || 7
-      const today = new Date()
-
-      // 收集所有天的元数据
-      const dayInfos = []
-      for (let i = 0; i < daysCount; i++) {
-        const date = new Date(today)
-        date.setDate(date.getDate() - i)
-        const dateStr = redis.getDateStringInTimezone(date)
-        dayInfos.push({ dateStr })
-      }
-
-      // 使用索引获取数据，按日期批量查询
-      const modelDataMap = new Map()
-      const usageDataMap = new Map()
-
-      const fetchPromises = dayInfos.map(async (dayInfo) => {
-        const [modelResults, usageResults] = await Promise.all([
-          getUsageDataByIndex(
-            RedisKeys.usage.modelDailyIndex(dayInfo.dateStr),
-            `usage:model:daily:{id}:${dayInfo.dateStr}`,
-            `usage:model:daily:*:${dayInfo.dateStr}`,
-          ),
-          getUsageDataByIndex(
-            RedisKeys.usage.dailyIndex(dayInfo.dateStr),
-            `usage:daily:{id}:${dayInfo.dateStr}`,
-            `usage:daily:*:${dayInfo.dateStr}`,
-          ),
-        ])
-        return { modelResults, usageResults }
-      })
-
-      const allResults = await Promise.all(fetchPromises)
-      allResults.forEach(({ modelResults, usageResults }) => {
-        modelResults.forEach(({ key, data }) => modelDataMap.set(key, data))
-        usageResults.forEach(({ key, data }) => usageDataMap.set(key, data))
-      })
-
-      // 按 dateStr 分组
-      const modelKeysByDate = new Map()
-      const usageKeysByDate = new Map()
-      for (const key of modelDataMap.keys()) {
-        const match = key.match(/usage:model:daily:.+?:(\d{4}-\d{2}-\d{2})/)
-        if (match) {
-          const dateStr = match[1]
-          if (!modelKeysByDate.has(dateStr)) {
-            modelKeysByDate.set(dateStr, [])
-          }
-          modelKeysByDate.get(dateStr).push(key)
-        }
-      }
-      for (const key of usageDataMap.keys()) {
-        const match = key.match(/usage:daily:.+?:(\d{4}-\d{2}-\d{2})/)
-        if (match) {
-          const dateStr = match[1]
-          if (!usageKeysByDate.has(dateStr)) {
-            usageKeysByDate.set(dateStr, [])
-          }
-          usageKeysByDate.get(dateStr).push(key)
-        }
-      }
+      // 天粒度统计：指定起止日期时按自然日包含式枚举，否则按最近 N 天；与模型分布共享批量日索引读取
+      const { dates } = resolveUsageDayRange({ startDate, endDate, days, maxDays: 365 })
+      const modelByDate = await getGlobalModelUsageByBuckets('daily', dates, { scopeKey })
+      const emptyModelDates = dates.filter((dateStr) => (modelByDate.get(dateStr) || []).length === 0)
+      const usageByDate =
+        emptyModelDates.length > 0 ? await getKeyUsageByBuckets('daily', emptyModelDates, { scopeKey }) : new Map()
 
       // 处理每天的数据
-      for (const dayInfo of dayInfos) {
-        const modelKeys = modelKeysByDate.get(dayInfo.dateStr) || []
-        const usageKeys = usageKeysByDate.get(dayInfo.dateStr) || []
+      for (const dateStr of dates) {
+        const modelEntries = modelByDate.get(dateStr) || []
+        const usageEntries = usageByDate.get(dateStr) || []
 
         let dayInputTokens = 0
         let dayOutputTokens = 0
@@ -767,25 +615,22 @@ router.get(
         let dayCost = 0
 
         // 处理模型级别数据
-        for (const modelKey of modelKeys) {
-          const modelMatch = modelKey.match(/usage:model:daily:(.+?):\d{4}-\d{2}-\d{2}/)
+        for (const { key: modelKey, data } of modelEntries) {
+          const modelMatch = modelKey.match(/usage:model:daily:(.+):\d{4}-\d{2}-\d{2}$/)
           if (!modelMatch) {
             continue
           }
 
           const model = modelMatch[1]
-          const data = modelDataMap.get(modelKey)
           if (!data || Object.keys(data).length === 0) {
             continue
           }
 
-          const modelInputTokens = parseInt(data.inputTokens) || 0
-          const modelOutputTokens = parseInt(data.outputTokens) || 0
-          const modelCacheCreateTokens = parseInt(data.cacheCreateTokens) || 0
-          const modelCacheReadTokens = parseInt(data.cacheReadTokens) || 0
-          const modelEphemeral5mTokens = parseInt(data.ephemeral5mTokens) || 0
-          const modelEphemeral1hTokens = parseInt(data.ephemeral1hTokens) || 0
-          const modelRequests = parseInt(data.requests) || 0
+          const modelInputTokens = parseInt(data.inputTokens, 10) || 0
+          const modelOutputTokens = parseInt(data.outputTokens, 10) || 0
+          const modelCacheCreateTokens = parseInt(data.cacheCreateTokens, 10) || 0
+          const modelCacheReadTokens = parseInt(data.cacheReadTokens, 10) || 0
+          const modelRequests = parseInt(data.requests, 10) || 0
 
           dayInputTokens += modelInputTokens
           dayOutputTokens += modelOutputTokens
@@ -793,39 +638,22 @@ router.get(
           dayCacheReadTokens += modelCacheReadTokens
           dayRequests += modelRequests
 
-          const modelUsage = {
-            input_tokens: modelInputTokens,
-            output_tokens: modelOutputTokens,
-            cache_creation_input_tokens: modelCacheCreateTokens,
-            cache_read_input_tokens: modelCacheReadTokens,
-          }
-
-          // 如果有 ephemeral 5m/1h 拆分数据，添加 cache_creation 子对象以实现精确计费
-          if (modelEphemeral5mTokens > 0 || modelEphemeral1hTokens > 0) {
-            modelUsage.cache_creation = {
-              ephemeral_5m_input_tokens: modelEphemeral5mTokens,
-              ephemeral_1h_input_tokens: modelEphemeral1hTokens,
-            }
-          }
-
-          const modelCostResult = CostCalculator.calculateCost(modelUsage, model)
-          dayCost += modelCostResult.costs.total
+          dayCost += CostCalculator.resolveModelStatsCost(data, model).costs.total
         }
 
         // 如果没有模型级别的数据，回退到原始方法
-        if (modelKeys.length === 0 && usageKeys.length > 0) {
+        if (modelEntries.length === 0 && usageEntries.length > 0) {
           let dayEph5m = 0
           let dayEph1h = 0
-          for (const key of usageKeys) {
-            const data = usageDataMap.get(key)
+          for (const { data } of usageEntries) {
             if (data) {
-              dayInputTokens += parseInt(data.inputTokens) || 0
-              dayOutputTokens += parseInt(data.outputTokens) || 0
-              dayRequests += parseInt(data.requests) || 0
-              dayCacheCreateTokens += parseInt(data.cacheCreateTokens) || 0
-              dayCacheReadTokens += parseInt(data.cacheReadTokens) || 0
-              dayEph5m += parseInt(data.ephemeral5mTokens) || 0
-              dayEph1h += parseInt(data.ephemeral1hTokens) || 0
+              dayInputTokens += parseInt(data.inputTokens, 10) || 0
+              dayOutputTokens += parseInt(data.outputTokens, 10) || 0
+              dayRequests += parseInt(data.requests, 10) || 0
+              dayCacheCreateTokens += parseInt(data.cacheCreateTokens, 10) || 0
+              dayCacheReadTokens += parseInt(data.cacheReadTokens, 10) || 0
+              dayEph5m += parseInt(data.ephemeral5mTokens, 10) || 0
+              dayEph1h += parseInt(data.ephemeral1hTokens, 10) || 0
             }
           }
 
@@ -847,7 +675,7 @@ router.get(
         }
 
         trendData.push({
-          date: dayInfo.dateStr,
+          date: dateStr,
           inputTokens: dayInputTokens,
           outputTokens: dayOutputTokens,
           requests: dayRequests,
@@ -1359,97 +1187,36 @@ router.get(
     const accountCostTotals = new Map()
 
     if (granularity === 'hour') {
-      let startTime
-      let endTime
-
-      if (startDate && endDate) {
-        startTime = new Date(startDate)
-        endTime = new Date(endDate)
-      } else {
-        endTime = new Date()
-        startTime = new Date(endTime.getTime() - 24 * 60 * 60 * 1000)
-      }
-
-      // 收集所有小时的元数据和涉及的日期
-      const hourInfos = []
-      const dateSet = new Set()
-      const currentHour = new Date(startTime)
-      currentHour.setMinutes(0, 0, 0)
-
-      while (currentHour <= endTime) {
-        const tzCurrentHour = redis.getDateInTimezone(currentHour)
-        const dateStr = redis.getDateStringInTimezone(currentHour)
-        const hour = String(tzCurrentHour.getUTCHours()).padStart(2, '0')
-        const hourKey = `${dateStr}:${hour}`
-
-        dateSet.add(dateStr)
-
-        const tzDateForLabel = redis.getDateInTimezone(currentHour)
-        const monthLabel = String(tzDateForLabel.getUTCMonth() + 1).padStart(2, '0')
-        const dayLabel = String(tzDateForLabel.getUTCDate()).padStart(2, '0')
-        const hourLabel = String(tzDateForLabel.getUTCHours()).padStart(2, '0')
-
-        hourInfos.push({
-          hourKey,
-          dateStr,
-          isoTime: currentHour.toISOString(),
-          label: `${monthLabel}/${dayLabel} ${hourLabel}:00`,
-        })
-
-        currentHour.setHours(currentHour.getHours() + 1)
-      }
-
-      // 按小时获取 account_usage 数据（避免全库扫描）
-      const _dates = [...dateSet]
-      const usageDataMap = new Map()
-      const modelDataMap = new Map()
-
-      // 并行获取每个小时的数据
-      const fetchPromises = hourInfos.map(async (hourInfo) => {
-        const [usageResults, modelResults] = await Promise.all([
-          getUsageDataByIndex(
-            RedisKeys.accountUsage.hourlyIndex(hourInfo.hourKey),
-            `account_usage:hourly:{id}:${hourInfo.hourKey}`,
-            `account_usage:hourly:*:${hourInfo.hourKey}`,
-          ),
-          getUsageDataByIndex(
-            RedisKeys.accountUsage.modelHourlyIndex(hourInfo.hourKey),
-            `account_usage:model:hourly:{accountId}:{model}:${hourInfo.hourKey}`,
-            `account_usage:model:hourly:*:${hourInfo.hourKey}`,
-          ),
-        ])
-        return { usageResults, modelResults }
-      })
-
-      const allResults = await Promise.all(fetchPromises)
-      allResults.forEach(({ usageResults, modelResults }) => {
-        usageResults.forEach(({ key, data }) => usageDataMap.set(key, data))
-        modelResults.forEach(({ key, data }) => modelDataMap.set(key, data))
-      })
+      const { hours: hourInfos } = resolveUsageHourRange({ startDate, endDate })
+      const hourKeys = hourInfos.map((item) => item.hourKey)
+      const scopeKey = typeof req.query.refreshId === 'string' ? req.query.refreshId.trim() : ''
+      const { usageByBucket, modelByBucket } = await getAccountUsageByBuckets('hourly', hourKeys, { scopeKey })
 
       // 按 hourKey 分组
+      const usageDataMap = new Map()
+      const modelDataMap = new Map()
       const usageKeysByHour = new Map()
       const modelKeysByHour = new Map()
-      for (const key of usageDataMap.keys()) {
-        const match = key.match(/account_usage:hourly:.+?:(\d{4}-\d{2}-\d{2}:\d{2})/)
-        if (match) {
-          const hourKey = match[1]
-          if (!usageKeysByHour.has(hourKey)) {
-            usageKeysByHour.set(hourKey, [])
+      for (const hourKey of hourKeys) {
+        const usageRows = usageByBucket.get(hourKey) || []
+        const modelRows = modelByBucket.get(hourKey) || []
+        usageKeysByHour.set(
+          hourKey,
+          usageRows.map(({ key, data }) => {
+            usageDataMap.set(key, data)
+            return key
+          }),
+        )
+        for (const { key, data } of modelRows) {
+          modelDataMap.set(key, data)
+          const match = key.match(/account_usage:model:hourly:([^:]+):.+:(\d{4}-\d{2}-\d{2}:\d{2})$/)
+          if (match) {
+            const mapKey = `${match[1]}:${match[2]}`
+            if (!modelKeysByHour.has(mapKey)) {
+              modelKeysByHour.set(mapKey, [])
+            }
+            modelKeysByHour.get(mapKey).push(key)
           }
-          usageKeysByHour.get(hourKey).push(key)
-        }
-      }
-      for (const key of modelDataMap.keys()) {
-        const match = key.match(/account_usage:model:hourly:(.+?):.+?:(\d{4}-\d{2}-\d{2}:\d{2})/)
-        if (match) {
-          const accountId = match[1]
-          const hourKey = match[2]
-          const mapKey = `${accountId}:${hourKey}`
-          if (!modelKeysByHour.has(mapKey)) {
-            modelKeysByHour.set(mapKey, [])
-          }
-          modelKeysByHour.get(mapKey).push(key)
         }
       }
 
@@ -1558,74 +1325,35 @@ router.get(
         trendData.push(hourData)
       }
     } else {
-      const daysCount = parseInt(days) || 7
-      const today = new Date()
-
-      // 收集所有天的元数据
-      const dayInfos = []
-      for (let i = 0; i < daysCount; i++) {
-        const date = new Date(today)
-        date.setDate(date.getDate() - i)
-        const dateStr = redis.getDateStringInTimezone(date)
-        dayInfos.push({ dateStr })
-      }
-
-      // 使用索引获取数据
-      const usagePromises = dayInfos.map((d) =>
-        getUsageDataByIndex(
-          RedisKeys.accountUsage.dailyIndex(d.dateStr),
-          `account_usage:daily:{id}:${d.dateStr}`,
-          `account_usage:daily:*:${d.dateStr}`,
-        ),
-      )
-      const modelPromises = dayInfos.map((d) =>
-        getUsageDataByIndex(
-          RedisKeys.accountUsage.modelDailyIndex(d.dateStr),
-          `account_usage:model:daily:{accountId}:{model}:${d.dateStr}`,
-          `account_usage:model:daily:*:${d.dateStr}`,
-        ),
-      )
-      const [usageResultsArr, modelResultsArr] = await Promise.all([
-        Promise.all(usagePromises),
-        Promise.all(modelPromises),
-      ])
+      const { dates } = resolveUsageDayRange({ startDate, endDate, days, maxDays: 365 })
+      const dayInfos = dates.map((dateStr) => ({ dateStr }))
+      const scopeKey = typeof req.query.refreshId === 'string' ? req.query.refreshId.trim() : ''
+      const { usageByBucket, modelByBucket } = await getAccountUsageByBuckets('daily', dates, { scopeKey })
 
       const usageDataMap = new Map()
       const modelDataMap = new Map()
-      for (const results of usageResultsArr) {
-        for (const { key, data } of results) {
-          usageDataMap.set(key, data)
-        }
-      }
-      for (const results of modelResultsArr) {
-        for (const { key, data } of results) {
-          modelDataMap.set(key, data)
-        }
-      }
-
-      // 按 dateStr 分组
       const usageKeysByDate = new Map()
       const modelKeysByDate = new Map()
-      for (const key of usageDataMap.keys()) {
-        const match = key.match(/account_usage:daily:.+?:(\d{4}-\d{2}-\d{2})/)
-        if (match) {
-          const dateStr = match[1]
-          if (!usageKeysByDate.has(dateStr)) {
-            usageKeysByDate.set(dateStr, [])
+      for (const dateStr of dates) {
+        const usageRows = usageByBucket.get(dateStr) || []
+        const modelRows = modelByBucket.get(dateStr) || []
+        usageKeysByDate.set(
+          dateStr,
+          usageRows.map(({ key, data }) => {
+            usageDataMap.set(key, data)
+            return key
+          }),
+        )
+        for (const { key, data } of modelRows) {
+          modelDataMap.set(key, data)
+          const match = key.match(/account_usage:model:daily:([^:]+):.+:(\d{4}-\d{2}-\d{2})$/)
+          if (match) {
+            const mapKey = `${match[1]}:${match[2]}`
+            if (!modelKeysByDate.has(mapKey)) {
+              modelKeysByDate.set(mapKey, [])
+            }
+            modelKeysByDate.get(mapKey).push(key)
           }
-          usageKeysByDate.get(dateStr).push(key)
-        }
-      }
-      for (const key of modelDataMap.keys()) {
-        const match = key.match(/account_usage:model:daily:(.+?):.+?:(\d{4}-\d{2}-\d{2})/)
-        if (match) {
-          const accountId = match[1]
-          const dateStr = match[2]
-          const mapKey = `${accountId}:${dateStr}`
-          if (!modelKeysByDate.has(mapKey)) {
-            modelKeysByDate.set(mapKey, [])
-          }
-          modelKeysByDate.get(mapKey).push(key)
         }
       }
 
@@ -1768,101 +1496,35 @@ router.get(
     const trendData = []
 
     // DEC_20260906_230856 趋势不预载全量 API Key，聚合后再只取前 10 个名字
+    const scopeKey = typeof req.query.refreshId === 'string' ? req.query.refreshId.trim() : ''
     if (granularity === 'hour') {
-      // 小时粒度统计
-      let endTime, startTime
+      const { hours: hourInfos } = resolveUsageHourRange({ startDate, endDate })
+      const hourKeys = hourInfos.map((item) => item.hourKey)
 
-      if (startDate && endDate) {
-        startTime = new Date(startDate)
-        endTime = new Date(endDate)
-      } else {
-        endTime = new Date()
-        startTime = new Date(endTime.getTime() - 24 * 60 * 60 * 1000)
-      }
+      const [usageByHour, modelByHour] = await Promise.all([
+        getKeyUsageByBuckets('hourly', hourKeys, { scopeKey }),
+        getKeyModelUsageByBuckets('hourly', hourKeys, { scopeKey }),
+      ])
 
-      const timeDiff = endTime - startTime
-      if (timeDiff > 24 * 60 * 60 * 1000) {
-        throw badRequest('小时粒度查询时间范围不能超过24小时')
-      }
-
-      // 收集所有小时的元数据和涉及的日期
-      const hourInfos = []
-      const dateSet = new Set()
-      const currentHour = new Date(startTime)
-      currentHour.setMinutes(0, 0, 0)
-
-      while (currentHour <= endTime) {
-        const tzCurrentHour = redis.getDateInTimezone(currentHour)
-        const dateStr = redis.getDateStringInTimezone(currentHour)
-        const hour = String(tzCurrentHour.getUTCHours()).padStart(2, '0')
-        const hourKey = `${dateStr}:${hour}`
-
-        dateSet.add(dateStr)
-
-        const tzDateForLabel = redis.getDateInTimezone(currentHour)
-        const monthLabel = String(tzDateForLabel.getUTCMonth() + 1).padStart(2, '0')
-        const dayLabel = String(tzDateForLabel.getUTCDate()).padStart(2, '0')
-        const hourLabel = String(tzDateForLabel.getUTCHours()).padStart(2, '0')
-
-        hourInfos.push({
-          hourKey,
-          dateStr,
-          isoTime: currentHour.toISOString(),
-          label: `${monthLabel}/${dayLabel} ${hourLabel}:00`,
-        })
-
-        currentHour.setHours(currentHour.getHours() + 1)
-      }
-
-      // 使用索引获取数据，按小时批量查询
-      const _dates = [...dateSet]
       const usageDataMap = new Map()
       const modelDataMap = new Map()
-
-      const fetchPromises = hourInfos.map(async (hourInfo) => {
-        const [usageResults, modelResults] = await Promise.all([
-          getUsageDataByIndex(
-            RedisKeys.usage.hourlyIndex(hourInfo.hourKey),
-            `usage:hourly:{id}:${hourInfo.hourKey}`,
-            `usage:hourly:*:${hourInfo.hourKey}`,
-          ),
-          getUsageDataByIndex(
-            RedisKeys.usage.keymodelHourlyIndex(hourInfo.hourKey),
-            `usage:{keyId}:model:hourly:{model}:${hourInfo.hourKey}`,
-            `usage:*:model:hourly:*:${hourInfo.hourKey}`,
-          ),
-        ])
-        return { usageResults, modelResults }
-      })
-
-      const allResults = await Promise.all(fetchPromises)
-      allResults.forEach(({ usageResults, modelResults }) => {
-        usageResults.forEach(({ key, data }) => usageDataMap.set(key, data))
-        modelResults.forEach(({ key, data }) => modelDataMap.set(key, data))
-      })
-
-      // 按 hourKey 分组 keys
       const usageKeysByHour = new Map()
       const modelKeysByHour = new Map()
-      for (const key of usageDataMap.keys()) {
-        const match = key.match(/usage:hourly:.+?:(\d{4}-\d{2}-\d{2}:\d{2})/)
-        if (match) {
-          const hourKey = match[1]
-          if (!usageKeysByHour.has(hourKey)) {
-            usageKeysByHour.set(hourKey, [])
-          }
-          usageKeysByHour.get(hourKey).push(key)
-        }
-      }
-      for (const key of modelDataMap.keys()) {
-        const match = key.match(/usage:.+?:model:hourly:.+?:(\d{4}-\d{2}-\d{2}:\d{2})/)
-        if (match) {
-          const hourKey = match[1]
-          if (!modelKeysByHour.has(hourKey)) {
-            modelKeysByHour.set(hourKey, [])
-          }
-          modelKeysByHour.get(hourKey).push(key)
-        }
+      for (const hourKey of hourKeys) {
+        usageKeysByHour.set(
+          hourKey,
+          (usageByHour.get(hourKey) || []).map(({ key, data }) => {
+            usageDataMap.set(key, data)
+            return key
+          }),
+        )
+        modelKeysByHour.set(
+          hourKey,
+          (modelByHour.get(hourKey) || []).map(({ key, data }) => {
+            modelDataMap.set(key, data)
+            return key
+          }),
+        )
       }
 
       // 处理每个小时的数据
@@ -1992,67 +1654,34 @@ router.get(
         trendData.push(hourData)
       }
     } else {
-      // 天粒度统计（按日期集合扫描）
-      const daysCount = parseInt(days) || 7
-      const today = new Date()
+      // 天粒度统计：支持自定义自然日包含式区间，无范围时按最近 N 天
+      const { dates } = resolveUsageDayRange({ startDate, endDate, days, maxDays: 365 })
+      const dayInfos = dates.map((dateStr) => ({ dateStr }))
 
-      // 收集所有天的元数据
-      const dayInfos = []
-      for (let i = 0; i < daysCount; i++) {
-        const date = new Date(today)
-        date.setDate(date.getDate() - i)
-        const dateStr = redis.getDateStringInTimezone(date)
-        dayInfos.push({ dateStr })
-      }
+      const [usageByDate, modelByDate] = await Promise.all([
+        getKeyUsageByBuckets('daily', dates, { scopeKey }),
+        getKeyModelUsageByBuckets('daily', dates, { scopeKey }),
+      ])
 
-      // 使用索引获取数据，按日期批量查询
       const usageDataMap = new Map()
       const modelDataMap = new Map()
-
-      const fetchPromises = dayInfos.map(async (dayInfo) => {
-        const [usageResults, modelResults] = await Promise.all([
-          getUsageDataByIndex(
-            RedisKeys.usage.dailyIndex(dayInfo.dateStr),
-            `usage:daily:{id}:${dayInfo.dateStr}`,
-            `usage:daily:*:${dayInfo.dateStr}`,
-          ),
-          getUsageDataByIndex(
-            RedisKeys.usage.keymodelDailyIndex(dayInfo.dateStr),
-            `usage:{keyId}:model:daily:{model}:${dayInfo.dateStr}`,
-            `usage:*:model:daily:*:${dayInfo.dateStr}`,
-          ),
-        ])
-        return { usageResults, modelResults }
-      })
-
-      const allResults = await Promise.all(fetchPromises)
-      allResults.forEach(({ usageResults, modelResults }) => {
-        usageResults.forEach(({ key, data }) => usageDataMap.set(key, data))
-        modelResults.forEach(({ key, data }) => modelDataMap.set(key, data))
-      })
-
-      // 按 dateStr 分组 keys
       const usageKeysByDate = new Map()
       const modelKeysByDate = new Map()
-      for (const key of usageDataMap.keys()) {
-        const match = key.match(/usage:daily:.+?:(\d{4}-\d{2}-\d{2})/)
-        if (match) {
-          const dateStr = match[1]
-          if (!usageKeysByDate.has(dateStr)) {
-            usageKeysByDate.set(dateStr, [])
-          }
-          usageKeysByDate.get(dateStr).push(key)
-        }
-      }
-      for (const key of modelDataMap.keys()) {
-        const match = key.match(/usage:.+?:model:daily:.+?:(\d{4}-\d{2}-\d{2})/)
-        if (match) {
-          const dateStr = match[1]
-          if (!modelKeysByDate.has(dateStr)) {
-            modelKeysByDate.set(dateStr, [])
-          }
-          modelKeysByDate.get(dateStr).push(key)
-        }
+      for (const dateStr of dates) {
+        usageKeysByDate.set(
+          dateStr,
+          (usageByDate.get(dateStr) || []).map(({ key, data }) => {
+            usageDataMap.set(key, data)
+            return key
+          }),
+        )
+        modelKeysByDate.set(
+          dateStr,
+          (modelByDate.get(dateStr) || []).map(({ key, data }) => {
+            modelDataMap.set(key, data)
+            return key
+          }),
+        )
       }
 
       // 处理每天的数据

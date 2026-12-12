@@ -374,8 +374,7 @@ class PricingService {
     return inputPrice * multiplier
   }
 
-  // 是否为 OpenAI 侧定价。长上下文档（272k）与 service_tier 档目前只对 OpenAI 生效：
-  // Claude 200k 档由本文件既有分支处理（且 Claude 官方为平价），gemini 走各自链路不传 service_tier
+  // service_tier 只适用于 OpenAI，长上下文阈值由各模型价表决定。
   _isOpenAIPricing(modelName, pricing) {
     if (pricing?.litellm_provider === 'openai') {
       return true
@@ -943,8 +942,8 @@ class PricingService {
   }
 
   // [人工决策-2026-08-24 20:52:04] 计费查价：内部完整模型整模优先，否则回落外部种子；禁止字段级 merge
-  getModelPricing(modelName) {
-    if (!modelName) {
+  getModelPricing(modelName, { allowEstimate = true } = {}) {
+    if (typeof modelName !== 'string' || !modelName) {
       return null
     }
 
@@ -962,9 +961,7 @@ class PricingService {
       }
     }
 
-    if (!this.pricingData) {
-      return null
-    }
+    const table = this.pricingData ?? {}
 
     // pricingData 引用变化（重新加载/测试注入）时自动失效查找缓存
     if (this._modelPricingCacheSource !== this.pricingData) {
@@ -973,9 +970,9 @@ class PricingService {
     }
 
     // 尝试直接匹配
-    if (this.pricingData[modelName]) {
+    if (Object.hasOwn(table, modelName) && table[modelName]) {
       logger.debug(`Found exact pricing match for ${modelName}`)
-      return this.pricingData[modelName]
+      return table[modelName]
     }
 
     const baseName = modelNameBasename(modelName)
@@ -983,7 +980,7 @@ class PricingService {
       GROK_MEDIA_FALLBACK_PRICING[modelName] ||
       (baseName && baseName !== modelName && GROK_MEDIA_FALLBACK_PRICING[baseName]),
     )
-    if (!isGrokMedia && this._modelPricingCache.has(modelName)) {
+    if (allowEstimate && !isGrokMedia && this._modelPricingCache.has(modelName)) {
       return this._modelPricingCache.get(modelName)
     }
 
@@ -998,9 +995,9 @@ class PricingService {
     }
 
     // basename 双查（vendor/foo → foo）
-    if (baseName && baseName !== modelName && this.pricingData[baseName]) {
+    if (baseName && baseName !== modelName && Object.hasOwn(table, baseName) && table[baseName]) {
       logger.debug(`Found pricing for ${modelName} via basename: ${baseName}`)
-      return cacheAndReturn(this.pricingData[baseName])
+      return cacheAndReturn(table[baseName])
     }
     if (baseName && baseName !== modelName && GROK_MEDIA_FALLBACK_PRICING[baseName]) {
       logger.debug(`Using bundled Grok media fallback pricing for basename ${baseName}`)
@@ -1019,16 +1016,23 @@ class PricingService {
     }
 
     // DEC_20261001_114137 新模型内置兜底须在模糊匹配前（防 opus-5-5 命中 opus-5 多收）
-    const bundledFallbackPricing = resolveModelFallbackPricing(modelName)
+    const bundledFallbackPricing = resolveModelFallbackPricing(baseName)
     if (bundledFallbackPricing) {
       const withoutRegion = modelName.replace(/\[1m\]$/, '').replace(/^(us|eu|apac|global)\./, '')
-      const seededPricing =
-        this.pricingData[withoutRegion] || this.pricingData[withoutRegion.replace(/^anthropic\./, '')]
+      const seededPricing = table[withoutRegion] || table[withoutRegion.replace(/^anthropic\./, '')]
       if (seededPricing) {
         return seededPricing
       }
       logger.debug(`Using bundled fallback pricing for ${modelName} (not in pricing table)`)
       return this.ensureCachePricing({ ...bundledFallbackPricing })
+    }
+
+    // 报价准入不复用历史报表的模糊估价，含未知型号的缓存项也不能作为收费依据。
+    if (!allowEstimate || !this.pricingData) {
+      const bundled = Object.hasOwn(GPT56_SERIES_FALLBACK_PRICING, baseName)
+        ? GPT56_SERIES_FALLBACK_PRICING[baseName]
+        : null
+      return bundled ? this.ensureCachePricing({ ...bundled }) : null
     }
 
     // 特殊处理：gpt-5.5 回退到 gpt-5
@@ -1250,7 +1254,7 @@ class PricingService {
     const { responseSpeed, requestSpeed } = this.extractSpeedSignal(usage)
     // 上游明确返回 standard 时，不能再按客户端请求的 fast 收费。
     const isFastModeRequest = (responseSpeed || requestSpeed) === this.claudeFeatureFlags.fastModeSpeed
-    const standardPricing = this.getModelPricing(modelName)
+    const standardPricing = this.getModelPricing(normalizedModelName)
     const pricing = standardPricing
     const isLongContextModeEnabled = isLongContextModel || hasContext1mBeta
     // Per official Anthropic pricing: all Claude models have flat pricing with no 200K+ premium
@@ -1291,28 +1295,19 @@ class PricingService {
       }
     }
 
-    // OpenAI 侧档位：service_tier 溢价档 + 长上下文档（如 gpt-5.4/5.5/5.6 的 272k）。
-    // 两者是独立维度，可同时命中；阈值从定价字段推导，不写死
+    // service_tier 与上下文阶梯是独立维度。Claude 另有 Haiku 100k 和 Fast 计价规则。
     const isOpenAIPricing = this._isOpenAIPricing(normalizedModelName, pricing)
     // 后缀链（数组）：空数组 = 未命中溢价档，判空必须看 length，不能靠真值
     const tierSuffixes = isOpenAIPricing ? this._resolveServiceTierSuffix(serviceTier) : []
     let contextSuffix = ''
-    let openaiContextThreshold = 0
-    if (isOpenAIPricing) {
+    if (!ignores200kLongContextPricing) {
       for (const threshold of this._extractContextThresholds(pricing)) {
         if (totalInputTokens > threshold) {
-          openaiContextThreshold = threshold
+          isLongContextRequest = true
           contextSuffix = `_above_${threshold / 1000}k_tokens`
           break
         }
       }
-    }
-    const useOpenAITieredPricing = tierSuffixes.length > 0 || !!contextSuffix
-    if (openaiContextThreshold > 0) {
-      isLongContextRequest = true
-      logger.debug(
-        `OpenAI long-context pricing for ${modelName}: total input ${totalInputTokens.toLocaleString()} > ${openaiContextThreshold.toLocaleString()}`,
-      )
     }
     if (tierSuffixes.length > 0) {
       logger.debug(
@@ -1354,10 +1349,9 @@ class PricingService {
       })
     }
 
-    // OpenAI 档位命中时整单改走档位价，跳过下方 Claude 200k 分支（两套阈值语义不同，互不叠加）
-    if (useOpenAITieredPricing) {
-      const tieredPrice = (baseField) => this._resolveTieredPrice(pricing, baseField, contextSuffix, tierSuffixes) || 0
-      const tieredInputPrice = tieredPrice('input_cost_per_token')
+    if (tierSuffixes.length > 0 || contextSuffix) {
+      const tieredPrice = (baseField) => this._resolveTieredPrice(pricing, baseField, contextSuffix, tierSuffixes)
+      const tieredInputPrice = tieredPrice('input_cost_per_token') ?? tieredPrice('input_cost_per_image_token') ?? 0
       // TTL 写入缺价时按当前输入档位推导；旧的未分桶用量沿用输入价兜底。
       const tieredCacheCreatePrice = hasCacheWriteLifetimes
         ? this._resolveOpenAICacheWritePrice(
@@ -1370,9 +1364,9 @@ class PricingService {
           )
         : (this._resolveTieredPrice(pricing, 'cache_creation_input_token_cost', contextSuffix, tierSuffixes) ??
           tieredInputPrice)
-      const tieredOutputPrice = tieredPrice('output_cost_per_token') || tieredPrice('output_cost_per_image_token') || 0
+      const tieredOutputPrice = tieredPrice('output_cost_per_token') ?? tieredPrice('output_cost_per_image_token') ?? 0
       return this._buildCostResult(usage, {
-        inputPrice: tieredInputPrice || tieredPrice('input_cost_per_image_token') || 0,
+        inputPrice: tieredInputPrice,
         outputPrice: tieredOutputPrice,
         cacheCreatePrice: tieredCacheCreatePrice,
         cacheWrite12hPrice: this._resolveOpenAICacheWritePrice(
@@ -1384,8 +1378,8 @@ class PricingService {
           2.5,
         ),
         cacheReadPrice:
-          tieredPrice('cache_read_input_token_cost') || tieredPrice('cache_read_input_image_token_cost') || 0,
-        ephemeral1hPrice: tieredPrice('cache_creation_input_token_cost_above_1hr') || tieredCacheCreatePrice,
+          tieredPrice('cache_read_input_token_cost') ?? tieredPrice('cache_read_input_image_token_cost') ?? 0,
+        ephemeral1hPrice: tieredPrice('cache_creation_input_token_cost_above_1hr') ?? tieredCacheCreatePrice,
         isLongContextRequest,
         ...this._unitPricesFromPricing(pricing, usage),
       })

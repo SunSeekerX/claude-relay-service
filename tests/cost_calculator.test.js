@@ -1,38 +1,20 @@
-import { createRequire } from 'node:module'
+import { jest } from '@jest/globals'
 
-const require = createRequire(import.meta.url)
-
-jest.mock('../src/modules/pricing/pricing_service.js', () => ({
+const pricingService = {
   calculateCost: jest.fn(),
   getModelPricing: jest.fn(),
-  // isDetailedPricingRequest 用这两项判断走详细还是 legacy 分支，mock 需覆盖真实依赖面
   hasClaudeBillingSignal: jest.fn(() => false),
-  minContextTierThreshold: 200000
-}))
-
-jest.mock('../src/common/logger.js', () => ({
-  warn: jest.fn(),
-  error: jest.fn(),
-  info: jest.fn(),
-  debug: jest.fn(),
-  success: jest.fn(),
-  database: jest.fn(),
-  api: jest.fn(),
-  security: jest.fn()
-}))
+  minContextTierThreshold: 100000,
+}
+const logger = { warn: jest.fn(), error: jest.fn(), info: jest.fn(), debug: jest.fn() }
+jest.unstable_mockModule('../src/modules/pricing/pricing_service.js', () => ({ pricingService }))
+jest.unstable_mockModule('../src/common/logger.js', () => ({ logger }))
 
 describe('CostCalculator', () => {
   let CostCalculator
-  let pricingService
-  let logger
-
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.resetModules()
-
-    pricingService = require('../src/modules/pricing/pricing_service.js')
-    logger = require('../src/common/logger.js')
-    CostCalculator = require('../src/modules/pricing/pricing_cost_calculator.js')
-
+    ;({ CostCalculator } = await import('../src/modules/pricing/pricing_cost_calculator.js'))
     jest.clearAllMocks()
     pricingService.calculateCost.mockReset()
     pricingService.getModelPricing.mockReset()

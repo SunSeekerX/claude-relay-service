@@ -37,6 +37,9 @@ const scheduler = { selectAccountForApiKey: jest.fn(), _isAccountAvailable: jest
 const outbound = jest.fn()
 const markUnavailable = jest.fn().mockResolvedValue({ success: true })
 const mocks = {
+  '../src/modules/pricing/pricing_cost_calculator.js': {
+    CostCalculator: { hasBillablePrice: (name) => name === 'gemini-test' },
+  },
   axios: { default: axios },
   '../config/config.js': { config: { proxy: { timeout: 1000 } } },
   '../src/common/logger.js': { logger: new Proxy({}, { get: () => jest.fn() }) },

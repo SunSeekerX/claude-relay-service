@@ -45,6 +45,8 @@ import {
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
 import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
+import { rejectResponsesBackground } from './relay_responses_configuration.js'
+import { admitHttpModel } from './relay_pricing_admission.js'
 import {
   isNonProtocolUpstreamBody,
   handleNonProtocolUpstream,
@@ -467,6 +469,10 @@ export const handleResponses = async (req, res) => {
       }
     }
 
+    if (/\/responses\/?$/.test(req.path)) {
+      rejectResponsesBackground(req.body)
+      codexModelsManifest.normalizeCodexEfforts(req.body)
+    }
     // 计费档取「出站实际值」：改包后读；fast 已归一 priority
     // （旧注释写 adaptation 会删 service_tier 已过时，现保留 tier）
     req._serviceTier = req.body?.service_tier || null
@@ -626,6 +632,9 @@ export const handleResponses = async (req, res) => {
       })
     }
 
+    if (!searchRoute && !realtimeRoute) {
+      admitHttpModel(req, req.body?.model, requestedModel)
+    }
     // 创建代理 agent（保留 proxyId/contextKey 供被动健康检查上报）
     proxyResolution = proxyResolver.resolveAgent(account, 'codex')
     const proxyAgent = proxyResolution.agent
@@ -1223,6 +1232,7 @@ export const handleResponses = async (req, res) => {
     }
     const hadTerminal = Boolean(responsesStreamState.terminalType)
     const streamResult = responsesStreamState.finish(streamError)
+    req._crsProtocolTerminal = responsesStreamState.terminalType
     try {
       if (req._crsBridgeFailure) {
         Object.assign(streamResult, req._crsBridgeFailure, { statusCode: 502 })
@@ -1348,6 +1358,11 @@ export const handleResponses = async (req, res) => {
       }
       return
     }
+    if (error.code === 'model_pricing_unavailable' || error.param === 'background') {
+      return res.status(400).json({
+        error: { type: 'invalid_request_error', code: error.code, param: error.param, message: error.message },
+      })
+    }
     logger.error('Proxy to ChatGPT codex/responses failed:', summarizeErrorForLog(error))
     // 被动健康检查：上报连接级故障（classifyBusinessTraffic 区分传输错误 vs 上游响应，不误熔断）
     proxyResolver.report(proxyResolution?.proxyId, proxyResolution?.contextKey, error)
@@ -1424,6 +1439,7 @@ const handleImages = async (req, res) => {
       return res.status(400).json({ error: { message: 'prompt is required', type: 'invalid_request_error' } })
     }
     const imageModel = (body.model || 'gpt-image-2').toString().trim()
+    admitHttpModel(req, imageModel)
     if (!/^gpt-image-/i.test(imageModel)) {
       return res.status(400).json({
         error: {

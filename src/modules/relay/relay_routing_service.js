@@ -106,7 +106,7 @@ export const getRouteTarget = async (route, readOnly = false) => {
   return target ? { kind: 'account', ...target, name: route.targetName } : null
 }
 
-const getLegacyModelTarget = async (provider, binding, cache) => {
+export const getLegacyModelTarget = async (provider, binding, cache) => {
   const cacheKey = `legacy-target:${provider}:${binding ?? 'shared'}`
   if (!cache.has(cacheKey)) {
     cache.set(
@@ -423,6 +423,19 @@ export const getPublicRoute = async (route, keyData, modelCache = new Map()) => 
   }
 }
 
+export const legacyRouteBindings = (keyData) => [
+  [
+    'claude',
+    keyData.claudeAccountId ||
+      (keyData.claudeConsoleAccountId ? `console:${keyData.claudeConsoleAccountId}` : null) ||
+      (keyData.bedrockAccountId ? `bedrock:${keyData.bedrockAccountId}` : null),
+  ],
+  ['openai', keyData.openaiAccountId],
+  ['gemini', keyData.geminiAccountId],
+  ['droid', keyData.droidAccountId],
+  ['grok', keyData.grokAccountId],
+]
+
 export const getPublicKeyRouting = async (keyData) => {
   const routing = normalizeKeyRouting(keyData.relayRouting)
   const modelCache = new Map()
@@ -440,18 +453,7 @@ export const getPublicKeyRouting = async (keyData) => {
         }
   })
   const legacyTargets = []
-  const bindings = [
-    [
-      'claude',
-      keyData.claudeAccountId ||
-        (keyData.claudeConsoleAccountId ? `console:${keyData.claudeConsoleAccountId}` : null) ||
-        (keyData.bedrockAccountId ? `bedrock:${keyData.bedrockAccountId}` : null),
-    ],
-    ['openai', keyData.openaiAccountId],
-    ['gemini', keyData.geminiAccountId],
-    ['droid', keyData.droidAccountId],
-    ['grok', keyData.grokAccountId],
-  ]
+  const bindings = legacyRouteBindings(keyData)
   for (const [provider, binding] of bindings) {
     if (!hasPermission(keyData.permissions, ROUTE_PROVIDERS[provider].permission)) {
       continue
@@ -536,17 +538,7 @@ export const getPublicKeyRouting = async (keyData) => {
   }
 }
 
-export const getRouteModelDetails = async (
-  route,
-  keyData,
-  knownTarget = null,
-  modelCache = new Map(),
-  format = null,
-) => {
-  if (format && !route.formats.includes(format)) {
-    return []
-  }
-  const target = knownTarget ?? (await getRouteTarget(route, true))
+export const readRouteCandidates = async (route, target, modelCache, readOnly = false) => {
   const accounts = target?.kind === 'account' ? [target] : []
   if (target?.kind === 'group' || target?.kind === 'shared') {
     const cacheKey = `${route.provider}:${target.group?.id ?? 'shared'}`
@@ -557,7 +549,7 @@ export const getRouteModelDetails = async (
           if (target.kind === 'shared') {
             const exclusive = await collectExclusiveMemberIds(accountGroupService, route.provider)
             const lists = await mapRouteBatches(accountSources[route.provider], async ([prefix, , , accountType]) => {
-              const raw = await redis.getAccountModelStates(accountType)
+              const raw = await redis.getAccountModelStates(accountType, { readOnly })
               return raw
                 .map((value) => ({
                   account: parseModelAccount(value, accountType),
@@ -592,7 +584,10 @@ export const getRouteModelDetails = async (
     }
     accounts.push(...(await modelCache.get(cacheKey)).filter(Boolean))
   }
-  let modelAllowed = () => true
+  return accounts
+}
+
+export const routeModelSupport = async (route, target, keyData, format) => {
   let supportsModel = () => true
   if (['claude', 'openai', 'gemini', 'antigravity'].includes(route.provider)) {
     if (route.provider === 'claude') {
@@ -625,12 +620,28 @@ export const getRouteModelDetails = async (
     ['claude-console', 'ccr', 'openai-responses'].includes(accountType) && !Array.isArray(account.supportedModels)
       ? getMappedModelName(account.supportedModels, model)
       : model
-  supportsModel = (entry, model) =>
+  const allowed = (entry, model) =>
     providerSupportsModel(entry, model) &&
     modelInterfaceSupport(accountMappedModel(entry, model), format) !== 'unsupported' &&
     isModelAllowed(keyData, accountMappedModel(entry, model)) &&
     (!target?.group || isModelAllowedByGroup(target.group, accountMappedModel(entry, model)))
-  modelAllowed = (model) => accounts.some((entry) => supportsModel(entry, model))
+  return { supportsModel: allowed, accountMappedModel, providerSupportsModel }
+}
+
+export const getRouteModelDetails = async (
+  route,
+  keyData,
+  knownTarget = null,
+  modelCache = new Map(),
+  format = null,
+) => {
+  if (format && !route.formats.includes(format)) {
+    return []
+  }
+  const target = knownTarget ?? (await getRouteTarget(route, true))
+  const accounts = await readRouteCandidates(route, target, modelCache)
+  const { supportsModel, accountMappedModel } = await routeModelSupport(route, target, keyData, format)
+  const modelAllowed = (model) => accounts.some((entry) => supportsModel(entry, model))
   const providerPrefix = {
     claude: ['claude-'],
     openai: ['gpt-', 'o1', 'o3', 'o4', 'codex-', 'chatgpt-'],

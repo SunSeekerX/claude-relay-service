@@ -11,6 +11,7 @@ import { grokAccountService } from '../account/account_grok_service.js'
 import { openaiResponsesAccountService } from '../account/account_openai_responses_service.js'
 import * as azureOpenaiAccountService from '../account/account_azure_openai_service.js'
 import { redis } from '../../infra/redis.js'
+import { TTL } from '../../infra/redis_key.js'
 import { authenticateAdmin } from '../../infra/middleware_auth.js'
 import { logger } from '../../common/logger.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
@@ -19,6 +20,8 @@ import { config } from '../../../config/config.js'
 import { asyncRoute } from '../../common/route_handler.js'
 import { ok, badRequest } from '../../common/http_result.js'
 import { normalizeModelName } from '../../common/common_helper.js'
+import { resolveUsageDayRange, resolveUsageHourRange } from './admin_usage_range.js'
+import { getGlobalModelUsageByBuckets, getKeyUsageByBuckets } from './admin_usage_index_service.js'
 export const router = express.Router()
 
 // 系统统计
@@ -442,52 +445,118 @@ router.get(
 router.get(
   '/model-stats',
   authenticateAdmin,
-  asyncRoute('Failed to get model stats', async (req) => {
-    const { period = 'daily', startDate, endDate } = req.query // daily, monthly, 支持自定义时间范围
+  asyncRoute('Failed to get model stats', async (req, res) => {
+    const { period = 'daily', granularity = 'day', startDate, endDate, includeMeta, refreshId } = req.query
+    const resolvedGranularity = String(granularity || 'day').trim()
+    if (resolvedGranularity !== 'day' && resolvedGranularity !== 'hour') {
+      throw badRequest('granularity 参数仅支持 day 或 hour')
+    }
+    const scopeKey = typeof refreshId === 'string' ? refreshId.trim() : ''
     const today = redis.getDateStringInTimezone()
     const tzDate = redis.getDateInTimezone()
     const currentMonth = `${tzDate.getUTCFullYear()}-${String(tzDate.getUTCMonth() + 1).padStart(2, '0')}`
 
     logger.info(
-      `Getting global model stats, period: ${period}, startDate: ${startDate}, endDate: ${endDate}, today: ${today}, currentMonth: ${currentMonth}`,
+      `Getting global model stats, period: ${period}, granularity: ${resolvedGranularity}, startDate: ${startDate}, endDate: ${endDate}, today: ${today}, currentMonth: ${currentMonth}`,
     )
 
-    const dates = []
-
-    if (startDate && endDate) {
-      // 自定义日期范围
-      const start = new Date(startDate)
-      const end = new Date(endDate)
-
-      if (start > end) {
-        throw badRequest('开始日期不能晚于结束日期')
-      }
-
-      const daysDiff = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1
-      if (daysDiff > 365) {
-        throw badRequest('日期范围不能超过 365 天')
-      }
-
-      const currentDate = new Date(start)
-      while (currentDate <= end) {
-        const dateStr = redis.getDateStringInTimezone(currentDate)
-        dates.push({ dateStr, period: 'daily' })
-        currentDate.setDate(currentDate.getDate() + 1)
-      }
-
-      logger.debug(`Getting model usage indexes for ${dates.length} dates`)
-    } else {
-      // 使用默认的period
-      dates.push({
-        dateStr: period === 'daily' ? today : currentMonth,
-        period: period === 'daily' ? 'daily' : 'monthly',
-      })
+    const allResults = []
+    let coverage = {
+      complete: true,
+      incomplete: false,
+      reason: null,
+      message: '',
+      granularity: resolvedGranularity,
     }
 
-    const allResults = []
-    for (const { period: datePeriod, dateStr } of dates) {
-      const results = await redis.getGlobalModelUsage(datePeriod, dateStr)
-      allResults.push(...results)
+    if (resolvedGranularity === 'hour') {
+      const { hours } = resolveUsageHourRange({ startDate, endDate })
+      const hourKeys = hours.map((item) => item.hourKey)
+      const byHour = await getGlobalModelUsageByBuckets('hourly', hourKeys, { scopeKey })
+      const retentionDays = Math.max(1, Math.round(TTL.usageHourly / 86400))
+      const retentionCutoffMs = Date.now() - TTL.usageHourly * 1000
+      const expiredHours = []
+      const candidateMissingHours = []
+
+      for (const hourInfo of hours) {
+        const rows = byHour.get(hourInfo.hourKey) || []
+        if (rows.length > 0) {
+          allResults.push(...rows)
+        } else if (hourInfo.endMs <= retentionCutoffMs) {
+          expiredHours.push(hourInfo.hourKey)
+        } else {
+          candidateMissingHours.push(hourInfo.hourKey)
+        }
+      }
+
+      const missingModelHours = []
+      if (candidateMissingHours.length > 0 && typeof redis.getClientSafe === 'function') {
+        const keyUsageByHour = await getKeyUsageByBuckets('hourly', candidateMissingHours, { scopeKey })
+        for (const hourKey of candidateMissingHours) {
+          const usageRows = keyUsageByHour.get(hourKey) || []
+          const hasTraffic = usageRows.some(
+            ({ data }) => (parseInt(data?.requests, 10) || 0) > 0 || (parseInt(data?.allTokens, 10) || 0) > 0,
+          )
+          if (hasTraffic) {
+            missingModelHours.push(hourKey)
+          }
+        }
+      }
+
+      const uncoveredHours = expiredHours.length + missingModelHours.length
+      const incomplete = uncoveredHours > 0
+      let reason = null
+      let message = ''
+      if (expiredHours.length > 0 && missingModelHours.length > 0) {
+        reason = 'hourly_data_incomplete'
+        message = `所选时段有 ${uncoveredHours}/${hours.length} 个小时缺少完整小时数据（${expiredHours.length} 个超出 ${retentionDays} 天保留期，${missingModelHours.length} 个缺少模型小时明细），仅展示已有小时统计，未以整日数据代替`
+      } else if (expiredHours.length > 0) {
+        reason = 'hourly_retention_exceeded'
+        message = `所选时段有 ${expiredHours.length}/${hours.length} 个小时超出小时统计保留期（${retentionDays}天），仅展示已有小时统计，未以整日数据代替`
+      } else if (missingModelHours.length > 0) {
+        reason = 'hourly_model_data_missing'
+        message = `所选时段有 ${missingModelHours.length}/${hours.length} 个小时缺少模型小时明细，仅展示已有小时统计，未以整日数据代替`
+      }
+
+      coverage = {
+        complete: !incomplete,
+        incomplete,
+        reason,
+        message,
+        granularity: 'hour',
+        retentionDays,
+        totalHours: hours.length,
+        coveredHours: hours.length - uncoveredHours,
+        expiredHours: expiredHours.length,
+        missingModelHours: missingModelHours.length,
+      }
+      logger.debug(`Getting hourly model usage indexes for ${hours.length} hours`)
+    } else if (
+      (startDate !== undefined && startDate !== null && String(startDate).trim() !== '') ||
+      (endDate !== undefined && endDate !== null && String(endDate).trim() !== '')
+    ) {
+      const { dates } = resolveUsageDayRange({ startDate, endDate, maxDays: 365 })
+      const byDate = await getGlobalModelUsageByBuckets('daily', dates, { scopeKey })
+      for (const dateStr of dates) {
+        const rows = byDate.get(dateStr) || []
+        if (rows.length > 0) {
+          allResults.push(...rows)
+        }
+      }
+      coverage = {
+        complete: true,
+        incomplete: false,
+        reason: null,
+        message: '',
+        granularity: 'day',
+        totalDays: dates.length,
+      }
+      logger.debug(`Getting model usage indexes for ${dates.length} dates`)
+    } else {
+      const targetPeriod = period === 'daily' ? 'daily' : 'monthly'
+      const targetKey = targetPeriod === 'daily' ? today : currentMonth
+      const byBucket = await getGlobalModelUsageByBuckets(targetPeriod, [targetKey], { scopeKey })
+      allResults.push(...(byBucket.get(targetKey) || []))
     }
 
     logger.info(`Found ${allResults.length} matching keys in total`)
@@ -496,9 +565,11 @@ router.get(
     const modelStatsMap = new Map()
 
     for (const { key, data } of allResults) {
-      // 支持 daily 和 monthly 两种格式
+      // 支持 hourly、daily 和 monthly 三种格式
       const match =
-        key.match(/usage:model:daily:(.+):\d{4}-\d{2}-\d{2}$/) || key.match(/usage:model:monthly:(.+):\d{4}-\d{2}$/)
+        key.match(/usage:model:hourly:(.+):\d{4}-\d{2}-\d{2}:\d{2}$/) ||
+        key.match(/usage:model:daily:(.+):\d{4}-\d{2}-\d{2}$/) ||
+        key.match(/usage:model:monthly:(.+):\d{4}-\d{2}$/)
 
       if (!match) {
         logger.warn(`Pattern mismatch for key: ${key}`)
@@ -518,34 +589,37 @@ router.get(
           allTokens: 0,
           ephemeral5mTokens: 0,
           ephemeral1hTokens: 0,
-          realCostMicro: 0,
-          ratedCostMicro: 0,
-          costedRequests: 0,
-          costedInputTokens: 0,
-          costedOutputTokens: 0,
-          costedCacheCreateTokens: 0,
-          costedCacheReadTokens: 0,
-          costedEphemeral5mTokens: 0,
-          costedEphemeral1hTokens: 0,
+          costs: {},
+          source: null,
+          pricing: null,
         }
 
-        stats.requests += parseInt(data.requests) || 0
-        stats.inputTokens += parseInt(data.inputTokens) || 0
-        stats.outputTokens += parseInt(data.outputTokens) || 0
-        stats.cacheCreateTokens += parseInt(data.cacheCreateTokens) || 0
-        stats.cacheReadTokens += parseInt(data.cacheReadTokens) || 0
-        stats.allTokens += parseInt(data.allTokens) || 0
-        stats.ephemeral5mTokens += parseInt(data.ephemeral5mTokens) || 0
-        stats.ephemeral1hTokens += parseInt(data.ephemeral1hTokens) || 0
-        stats.realCostMicro += parseInt(data.realCostMicro) || 0
-        stats.ratedCostMicro += parseInt(data.ratedCostMicro) || 0
-        stats.costedRequests += parseInt(data.costedRequests) || 0
-        stats.costedInputTokens += parseInt(data.costedInputTokens) || 0
-        stats.costedOutputTokens += parseInt(data.costedOutputTokens) || 0
-        stats.costedCacheCreateTokens += parseInt(data.costedCacheCreateTokens) || 0
-        stats.costedCacheReadTokens += parseInt(data.costedCacheReadTokens) || 0
-        stats.costedEphemeral5mTokens += parseInt(data.costedEphemeral5mTokens) || 0
-        stats.costedEphemeral1hTokens += parseInt(data.costedEphemeral1hTokens) || 0
+        const inputTokens = parseInt(data.inputTokens, 10) || 0
+        const outputTokens = parseInt(data.outputTokens, 10) || 0
+        const cacheCreateTokens = parseInt(data.cacheCreateTokens, 10) || 0
+        const cacheReadTokens = parseInt(data.cacheReadTokens, 10) || 0
+        const parsedAllTokens = parseInt(data.allTokens, 10)
+        const allTokens =
+          data.allTokens !== undefined && data.allTokens !== '' && Number.isFinite(parsedAllTokens)
+            ? parsedAllTokens
+            : inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens
+
+        stats.requests += parseInt(data.requests, 10) || 0
+        stats.inputTokens += inputTokens
+        stats.outputTokens += outputTokens
+        stats.cacheCreateTokens += cacheCreateTokens
+        stats.cacheReadTokens += cacheReadTokens
+        stats.allTokens += allTokens
+        stats.ephemeral5mTokens += parseInt(data.ephemeral5mTokens, 10) || 0
+        stats.ephemeral1hTokens += parseInt(data.ephemeral1hTokens, 10) || 0
+
+        // 先按趋势图的原始桶计价，避免跨桶混用历史费用、结算标记和缓存时长。
+        const resolved = CostCalculator.resolveModelStatsCost(data, rawModel)
+        for (const [field, value] of Object.entries(resolved.costs)) {
+          stats.costs[field] = (stats.costs[field] ?? 0) + value
+        }
+        stats.source = stats.source && stats.source !== resolved.source ? 'hybrid' : resolved.source
+        stats.pricing = stats.source === 'hybrid' ? null : resolved.pricing
 
         modelStatsMap.set(normalizedModel, stats)
       }
@@ -570,18 +644,9 @@ router.get(
         }
       }
 
-      // 混合桶：已结算 micro + 未结算 token 重算
-      const resolved = CostCalculator.resolveModelStatsCost(stats, model)
-      const costData = {
-        costs: resolved.costs,
-        formatted: resolved.formatted,
-        pricing: resolved.pricing,
-      }
-      const costSource = resolved.source
-
       modelStats.push({
         model,
-        period: startDate && endDate ? 'custom' : period,
+        period: startDate && endDate ? 'custom' : resolvedGranularity === 'hour' ? 'hourly' : period,
         requests: stats.requests,
         inputTokens: usage.input_tokens,
         outputTokens: usage.output_tokens,
@@ -600,17 +665,30 @@ router.get(
             usage.cache_creation_input_tokens +
             usage.cache_read_input_tokens,
         },
-        costs: costData.costs,
-        formatted: costData.formatted,
-        pricing: costData.pricing,
-        costSource,
+        costs: stats.costs,
+        formatted: { total: CostCalculator.formatCost(stats.costs.total) },
+        pricing: stats.pricing,
+        costSource: stats.source,
       })
     }
 
     // 按总费用排序
     modelStats.sort((a, b) => b.costs.total - a.costs.total)
 
-    logger.debug(`Returning ${modelStats.length} global model stats for period ${period}`)
+    logger.debug(`Returning ${modelStats.length} global model stats for granularity ${resolvedGranularity}`)
+
+    res.set('X-Stats-Granularity', resolvedGranularity)
+    if (coverage.incomplete) {
+      res.set('X-Hourly-Coverage-Incomplete', 'true')
+    }
+
+    if (includeMeta === '1' || includeMeta === 'true') {
+      return {
+        items: modelStats,
+        granularity: resolvedGranularity,
+        coverage,
+      }
+    }
 
     return modelStats
   }),

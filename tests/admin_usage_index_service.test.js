@@ -18,13 +18,14 @@ const client = {
       exec: async () => {
         indices.set(key, ids)
         return []
-      }
+      },
     }
     return tx
-  }
+  },
 }
+const getClientSafe = jest.fn(() => client)
 jest.unstable_mockModule('../src/infra/redis.js', () => ({
-  redis: { getClientSafe: () => client, scanKeys: scan, batchHgetallChunked: hget }
+  redis: { getClientSafe, scanKeys: scan, batchHgetallChunked: hget },
 }))
 const { getUsageDataByIndex } = await import('../src/modules/admin/admin_usage_index_service.js')
 beforeEach(() => {
@@ -32,16 +33,32 @@ beforeEach(() => {
   jest.clearAllMocks()
 })
 
+test('a disconnected client releases the index reservation for a retry', async () => {
+  const args = [
+    'usage:model:hourly:index:2026-12-11:15',
+    'usage:model:hourly:{id}:2026-12-11:15',
+    'usage:model:hourly:*:2026-12-11:15',
+  ]
+  indices.set(args[0], ['sample'])
+  getClientSafe.mockImplementationOnce(() => {
+    throw new Error('offline')
+  })
+  await expect(getUsageDataByIndex(...args)).rejects.toThrow('offline')
+  const pending = getUsageDataByIndex(...args)
+  expect(getClientSafe).toHaveBeenCalledTimes(2)
+  await expect(pending).resolves.toMatchObject([{ key: 'usage:model:hourly:sample:2026-12-11:15' }])
+})
+
 test('multiple cold hourly panels share one namespace scan and preserve model names containing colons', async () => {
   scan.mockResolvedValue([
     'usage:model:hourly:provider:model:2026-10-26:10',
     'usage:hourly:key1:2026-10-26:10',
-    'usage:model:hourly:other:2026-10-26:11'
+    'usage:model:hourly:other:2026-10-26:11',
   ])
   const args = [
     'usage:model:hourly:index:2026-10-26:10',
     'usage:model:hourly:{id}:2026-10-26:10',
-    'usage:model:hourly:*:2026-10-26:10'
+    'usage:model:hourly:*:2026-10-26:10',
   ]
   const [first, second, other] = await Promise.all([
     getUsageDataByIndex(...args),
@@ -49,8 +66,8 @@ test('multiple cold hourly panels share one namespace scan and preserve model na
     getUsageDataByIndex(
       'usage:hourly:index:2026-10-26:10',
       'usage:hourly:{id}:2026-10-26:10',
-      'usage:hourly:*:2026-10-26:10'
-    )
+      'usage:hourly:*:2026-10-26:10',
+    ),
   ])
   expect(scan).toHaveBeenCalledTimes(1)
   expect(scan).toHaveBeenCalledWith('usage:*')
@@ -66,7 +83,7 @@ test('reconstructs account/key model compound IDs and keeps owner and model sepa
   const args = [
     'account_usage:model:daily:index:2026-10-26',
     'account_usage:model:daily:{accountId}:{model}:2026-10-26',
-    'account_usage:model:daily:*:*:2026-10-26'
+    'account_usage:model:daily:*:*:2026-10-26',
   ]
   const first = await getUsageDataByIndex(...args)
   expect(indices.get(args[0])).toEqual(['account1:provider:model'])

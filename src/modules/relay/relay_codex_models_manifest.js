@@ -79,6 +79,43 @@ const normalizeModelIds = (modelIds, defaultIds) => {
 
 export const getDefaultCodexModelIds = () => [...templateBySlug.keys()]
 
+// Ultra 是客户端模式，实际推理档由对应模型决定。未知模型不能继承展示用的兜底能力。
+export const resolveCodexEffort = (model, effort) => {
+  if (effort === 'persistent') {
+    return 'disabled'
+  }
+  if (effort !== 'ultra') {
+    return effort
+  }
+  const entry = templateBySlug.get(model)
+  if (!entry) {
+    return effort
+  }
+  const levels = entry.supported_reasoning_levels
+    .map((level) => level.effort)
+    .filter((level) => level !== 'ultra' && level !== 'persistent')
+  if (levels.includes(entry.multi_agent_reasoning_effort)) {
+    return entry.multi_agent_reasoning_effort
+  }
+  return levels.includes('max') ? 'max' : (levels.at(-1) ?? 'medium')
+}
+
+export const normalizeCodexEfforts = (body, model = body?.model) => {
+  const normalize = (reasoning) => {
+    if (reasoning?.effort === 'persistent' || reasoning?.effort === 'ultra') {
+      reasoning.effort = resolveCodexEffort(model, reasoning.effort)
+    }
+  }
+  normalize(body?.reasoning)
+  if (Array.isArray(body?.input)) {
+    for (const item of body.input) {
+      if (item?.type === 'configuration_update') {
+        normalize(item.reasoning)
+      }
+    }
+  }
+}
+
 // 合成 Codex ModelsResponse
 // modelIds == null → 模板全量；[] → 空目录（不回退）
 export const buildCodexModelsManifest = (modelIds = null) => {

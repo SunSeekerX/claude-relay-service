@@ -111,11 +111,7 @@ const installModelEcho = (res, requestedModel) => {
   }
 }
 
-export const applyRouteModel = (req, res, route, pathModel = null, keyData = req.apiKey) => {
-  const requestedModel = pathModel ?? req.body?.model ?? req.body?.request?.model
-  if (typeof requestedModel !== 'string' || !requestedModel) {
-    return null
-  }
+export const resolveRouteModel = (keyData, route, requestedModel) => {
   assertModelAccess(keyData, requestedModel)
   const mapping = route.modelMapping ?? {}
   const hasMapping = Object.hasOwn(mapping, requestedModel)
@@ -126,6 +122,15 @@ export const applyRouteModel = (req, res, route, pathModel = null, keyData = req
   }
   const mappedModel = hasMapping ? mapping[requestedModel] : requestedModel
   assertModelAccess(keyData, mappedModel)
+  return mappedModel
+}
+
+export const applyRouteModel = (req, res, route, pathModel = null, keyData = req.apiKey) => {
+  const requestedModel = pathModel ?? req.body?.model ?? req.body?.request?.model
+  if (typeof requestedModel !== 'string' || !requestedModel) {
+    return null
+  }
+  const mappedModel = resolveRouteModel(keyData, route, requestedModel)
   req._relayRouteModel = { requestedModel, mappedModel }
   if (req.body && Object.hasOwn(req.body, 'model')) {
     req.body.model = mappedModel

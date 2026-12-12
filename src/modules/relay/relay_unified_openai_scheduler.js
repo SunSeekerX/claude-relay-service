@@ -450,6 +450,9 @@ class UnifiedOpenAIScheduler {
               `Using bound dedicated ${accountType} account: ${boundAccount.name} (${boundAccount.id}) for API key ${apiKeyData.name}`,
             )
             // 更新账户的最后使用时间
+            if (apiKeyData._ops) {
+              apiKeyData._ops.reason = 'Key 绑定专属账户'
+            }
             await this.updateAccountLastUsed(boundAccount.id, accountType)
             return {
               accountId: boundAccount.id,
@@ -495,6 +498,9 @@ class UnifiedOpenAIScheduler {
             )
             // 更新账户的最后使用时间
             await this.updateAccountLastUsed(mappedAccount.accountId, mappedAccount.accountType)
+            if (apiKeyData._ops) {
+              apiKeyData._ops.reason = '复用已验证的会话账户'
+            }
             return mappedAccount
           } else {
             logger.warn(`Mapped account ${mappedAccount.accountId} is no longer available, selecting new account`)
@@ -524,6 +530,9 @@ class UnifiedOpenAIScheduler {
 
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]
+      if (apiKeyData?._ops) {
+        apiKeyData._ops.reason = `候选 ${sortedAccounts.length} 个，按优先级与上次使用时间选择`
+      }
 
       // 如果有会话哈希，建立新的映射
       if (sessionHash) {
@@ -1151,6 +1160,9 @@ class UnifiedOpenAIScheduler {
               )
               // 更新账户的最后使用时间
               await this.updateAccountLastUsed(mappedAccount.accountId, mappedAccount.accountType)
+              if (holdTarget?._ops) {
+                holdTarget._ops.reason = '复用分组会话账户'
+              }
               return mappedAccount
             }
           }
@@ -1205,6 +1217,9 @@ class UnifiedOpenAIScheduler {
 
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]
+      if (holdTarget?._ops) {
+        holdTarget._ops.reason = `候选 ${sortedAccounts.length} 个，按优先级与上次使用时间选择`
+      }
 
       // 如果有会话哈希，建立新的映射
       if (sessionHash) {

@@ -274,6 +274,26 @@ test('Redis statistics retain independent lifetime counters at key/model/account
     commands.some((cmd) => cmd[0] === 'hincrby' && cmd[2] === 'costedCacheWrite12hTokens' && cmd[3] === 4000),
   ).toBe(true)
   expect(commands).toContainEqual(['hincrby', RedisKeys.usage.total('fixture-key'), 'totalAllTokens', 12000])
+  const modelBucket = (period) => {
+    const stats = {}
+    for (const [op, key, field, amount] of commands) {
+      if (op === 'hincrby' && key.startsWith(`usage:model:${period}:`)) {
+        stats[field] = (stats[field] ?? 0) + amount
+      }
+    }
+    return stats
+  }
+  const hourly = modelBucket('hourly')
+  expect(hourly).toEqual(modelBucket('daily'))
+  expect(hourly).toMatchObject({ requests: 1, costedRequests: 1, realCostMicro: 15150, ratedCostMicro: 15150 })
+  pricingService.pricingData[model].input_cost_per_token = 0.005
+  expect(CostCalculator.resolveModelStatsCost(hourly, model)).toMatchObject({
+    source: 'recorded',
+    real: 0.01515,
+    rated: 0.01515,
+  })
+  const mixed = { ...hourly, inputTokens: hourly.inputTokens + 100 }
+  expect(CostCalculator.resolveModelStatsCost(mixed, model).real).toBeCloseTo(0.51515, 8)
   commands.length = 0
   await store.incrementAccountUsage(
     'fixture-account',

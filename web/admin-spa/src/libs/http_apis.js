@@ -1,5 +1,23 @@
 import request from '@/libs/request'
 
+const relayOps = (path,method='GET',data) => request({
+  url: `/admin/relay-ops/${path}`, method, ...(method==='GET'?{params:data}:{data})
+})
+export const relayOpsApi = {
+  health: params => relayOps('health','GET',params),
+  records: params => relayOps('records','GET',params),
+  inventory: () => relayOps('inventory'),
+  settings: () => relayOps('settings'),
+  saveSettings: data => relayOps('settings','PUT',data),
+  checks: () => relayOps('checks'),
+  configure: data => relayOps('checks','PUT',data),
+  check: data => relayOps('checks/run','POST',data),
+  pending: params => relayOps('checks/pending','GET',params),
+  decide: data => relayOps('checks/decide','POST',data),
+  prices: () => relayOps('prices','POST',{}),
+  simulate: params => relayOps('simulate','GET',params)
+}
+
 // 模型
 export const getModelsApi = () => request({ url: '/apiStats/models', method: 'GET' })
 export const getTestModelDefaultsApi = () =>

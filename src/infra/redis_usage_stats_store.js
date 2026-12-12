@@ -11,15 +11,25 @@ import { normalizeModelName } from '../common/common_helper.js'
 // ===
 export const attach = (redisClient) => {
   redisClient.getGlobalModelUsage = async function (period, date) {
-    const daily = period === 'daily'
-    const indexKey = daily ? RedisKeys.usage.modelDailyIndex(date) : RedisKeys.usage.modelMonthlyIndex(date)
-    const modelKey = daily ? RedisKeys.usage.modelDaily : RedisKeys.usage.modelMonthly
-    const models = await this.getAllIdsByIndex(
-      indexKey,
-      modelKey('*', date),
-      daily ? /^usage:model:daily:(.+):\d{4}-\d{2}-\d{2}$/ : /^usage:model:monthly:(.+):\d{4}-\d{2}$/,
-      daily ? TTL.usageDaily : TTL.usageMonthly,
-    )
+    const isHourly = period === 'hourly'
+    const isDaily = period === 'daily'
+    const indexKey = isHourly
+      ? RedisKeys.usage.modelHourlyIndex(date)
+      : isDaily
+        ? RedisKeys.usage.modelDailyIndex(date)
+        : RedisKeys.usage.modelMonthlyIndex(date)
+    const modelKey = isHourly
+      ? RedisKeys.usage.modelHourly
+      : isDaily
+        ? RedisKeys.usage.modelDaily
+        : RedisKeys.usage.modelMonthly
+    const extractRegex = isHourly
+      ? /^usage:model:hourly:(.+):\d{4}-\d{2}-\d{2}:\d{2}$/
+      : isDaily
+        ? /^usage:model:daily:(.+):\d{4}-\d{2}-\d{2}$/
+        : /^usage:model:monthly:(.+):\d{4}-\d{2}$/
+    const indexTtl = isHourly ? TTL.usageHourly : isDaily ? TTL.usageDaily : TTL.usageMonthly
+    const models = await this.getAllIdsByIndex(indexKey, modelKey('*', date), extractRegex, indexTtl)
     const keys = models.map((model) => modelKey(model, date))
     const data = await this.batchHgetallChunked(keys)
     return keys.map((key, i) => ({ key, data: data[i] })).filter((item) => item.data !== null)
@@ -152,32 +162,32 @@ export const attach = (redisClient) => {
     pipeline.hincrby(monthly, 'ephemeral5mTokens', ephemeral5mTokens)
     pipeline.hincrby(monthly, 'ephemeral1hTokens', ephemeral1hTokens)
 
-    // 按模型统计 - 每日
-    pipeline.hincrby(modelDaily, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(modelDaily, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(modelDaily, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(modelDaily, 'cacheReadTokens', finalCacheReadTokens)
-    if (finalThinkingTokens > 0) {
-      pipeline.hincrby(modelDaily, 'thinkingTokens', finalThinkingTokens)
-    }
-    pipeline.hincrby(modelDaily, 'allTokens', totalTokens)
-    pipeline.hincrby(modelDaily, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(modelDaily, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(modelDaily, 'ephemeral1hTokens', ephemeral1hTokens)
-    // 全局模型费用 + costed*（混合桶：已结算 micro + 未结算 token 差分重算）
-    pipeline.hincrby(modelDaily, 'costedRequests', 1)
-    pipeline.hincrby(modelDaily, 'costedInputTokens', finalInputTokens)
-    pipeline.hincrby(modelDaily, 'costedOutputTokens', finalOutputTokens)
-    pipeline.hincrby(modelDaily, 'costedCacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(modelDaily, 'costedCacheReadTokens', finalCacheReadTokens)
-    pipeline.hincrby(modelDaily, 'costedEphemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(modelDaily, 'costedEphemeral1hTokens', ephemeral1hTokens)
-    if (realCost > 0) {
-      pipeline.hincrby(modelDaily, 'realCostMicro', Math.round(realCost * 1000000))
-    }
-    if (ratedCost > 0) {
-      pipeline.hincrby(modelDaily, 'ratedCostMicro', Math.round(ratedCost * 1000000))
+    // 日、小时桶共用用量和结算台账，零费用请求也标记为已结算。
+    for (const bucket of [modelDaily, modelHourly]) {
+      pipeline.hincrby(bucket, 'inputTokens', finalInputTokens)
+      pipeline.hincrby(bucket, 'outputTokens', finalOutputTokens)
+      pipeline.hincrby(bucket, 'cacheCreateTokens', finalCacheCreateTokens)
+      pipeline.hincrby(bucket, 'cacheReadTokens', finalCacheReadTokens)
+      if (finalThinkingTokens > 0) {
+        pipeline.hincrby(bucket, 'thinkingTokens', finalThinkingTokens)
+      }
+      pipeline.hincrby(bucket, 'allTokens', totalTokens)
+      pipeline.hincrby(bucket, 'requests', 1)
+      pipeline.hincrby(bucket, 'ephemeral5mTokens', ephemeral5mTokens)
+      pipeline.hincrby(bucket, 'ephemeral1hTokens', ephemeral1hTokens)
+      pipeline.hincrby(bucket, 'costedRequests', 1)
+      pipeline.hincrby(bucket, 'costedInputTokens', finalInputTokens)
+      pipeline.hincrby(bucket, 'costedOutputTokens', finalOutputTokens)
+      pipeline.hincrby(bucket, 'costedCacheCreateTokens', finalCacheCreateTokens)
+      pipeline.hincrby(bucket, 'costedCacheReadTokens', finalCacheReadTokens)
+      pipeline.hincrby(bucket, 'costedEphemeral5mTokens', ephemeral5mTokens)
+      pipeline.hincrby(bucket, 'costedEphemeral1hTokens', ephemeral1hTokens)
+      if (realCost > 0) {
+        pipeline.hincrby(bucket, 'realCostMicro', Math.round(realCost * 1000000))
+      }
+      if (ratedCost > 0) {
+        pipeline.hincrby(bucket, 'ratedCostMicro', Math.round(ratedCost * 1000000))
+      }
     }
 
     // 按模型统计 - 每月
@@ -311,20 +321,6 @@ export const attach = (redisClient) => {
     // 详细缓存类型统计
     pipeline.hincrby(hourly, 'ephemeral5mTokens', ephemeral5mTokens)
     pipeline.hincrby(hourly, 'ephemeral1hTokens', ephemeral1hTokens)
-
-    // 按模型统计 - 每小时
-    pipeline.hincrby(modelHourly, 'inputTokens', finalInputTokens)
-    pipeline.hincrby(modelHourly, 'outputTokens', finalOutputTokens)
-    pipeline.hincrby(modelHourly, 'cacheCreateTokens', finalCacheCreateTokens)
-    pipeline.hincrby(modelHourly, 'cacheReadTokens', finalCacheReadTokens)
-    if (finalThinkingTokens > 0) {
-      pipeline.hincrby(modelHourly, 'thinkingTokens', finalThinkingTokens)
-    }
-    pipeline.hincrby(modelHourly, 'allTokens', totalTokens)
-    pipeline.hincrby(modelHourly, 'requests', 1)
-    // 详细缓存类型统计
-    pipeline.hincrby(modelHourly, 'ephemeral5mTokens', ephemeral5mTokens)
-    pipeline.hincrby(modelHourly, 'ephemeral1hTokens', ephemeral1hTokens)
 
     // API Key级别的模型统计 - 每小时
     pipeline.hincrby(keyModelHourly, 'inputTokens', finalInputTokens)

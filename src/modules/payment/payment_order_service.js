@@ -44,12 +44,6 @@ class PaymentOrderService {
     return parseFloat((await redis.client.get(this._dailyRechargeKey(apiKeyId))) || 0)
   }
 
-  async _addDailyRecharged(apiKeyId, amount) {
-    const key = this._dailyRechargeKey(apiKeyId)
-    await redis.client.incrbyfloat(key, amount)
-    await redis.client.expire(key, TTL.dailyRecharge)
-  }
-
   async createOrder({ apiKeyId, planId = '', customQuota = 0, paymentType }) {
     const config = await paymentConfig.getConfig()
     if (!config.enabled) {
@@ -283,7 +277,6 @@ class PaymentOrderService {
         paidAmount: paidFields.paidAmount,
         from: recoveredFrom,
       })
-      await this._addDailyRecharged(order.apiKeyId, order.payAmount)
       // expired/cancelled 复活：过期/取消时已 release，best-effort 补回日预留（失败不阻断履约，见 fulfill 再 ensure）
       if (recoveredFrom === ORDER_STATUS.EXPIRED || recoveredFrom === ORDER_STATUS.CANCELLED) {
         await this._ensureInstanceDailyReservation(order)

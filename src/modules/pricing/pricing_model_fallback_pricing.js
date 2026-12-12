@@ -54,7 +54,32 @@ const GPT6_SHARED_META = {
   supports_xhigh_reasoning_effort: true,
 }
 
+// OpenAI 标准价按百万 Token 配置。长上下文按整单计价，缓存写入区分两种有效期。
+const gpt6Pricing = (input, output, cacheRead, flex = false) => {
+  const prices = { ...GPT6_SHARED_META }
+  const tiers = { '': 1, _priority: 2, _batches: 0.5 }
+  if (flex) {
+    tiers._flex = 0.5
+  }
+  for (const [tier, multiplier] of Object.entries(tiers)) {
+    for (const long of [false, true]) {
+      const suffix = (long ? '_above_272k_tokens' : '') + tier
+      const scale = multiplier * (long ? 2 : 1)
+      prices[`input_cost_per_token${suffix}`] = (input * scale) / 1e6
+      prices[`output_cost_per_token${suffix}`] = (output * multiplier * (long ? 1.5 : 1)) / 1e6
+      prices[`cache_read_input_token_cost${suffix}`] = (cacheRead * scale) / 1e6
+      prices[`cache_creation_input_token_cost${suffix}`] = (input * 1.25 * scale) / 1e6
+      prices[`cache_creation_input_token_cost_above_12hr${suffix}`] = (input * 2.5 * scale) / 1e6
+    }
+  }
+  return prices
+}
+
 export const MODEL_FALLBACK_PRICING = {
+  'gpt-6.3-astra': { ...gpt6Pricing(8, 40, 0.4), supported_modalities: ['text', 'image', 'audio'] },
+  'gpt-6.2-astra': gpt6Pricing(8, 40, 0.4),
+  'gpt-6.2-sol': gpt6Pricing(2, 10, 0.1),
+  'gpt-6.1-terra': gpt6Pricing(1, 5, 0.05, true),
   // https://docs.x.ai/developers/pricing (2026-11-14)
   'grok-4.7': {
     litellm_provider: 'xai',
@@ -229,5 +254,5 @@ export const resolveModelFallbackPricing = (modelName) => {
     .replace(/\[1m\]$/, '')
     .replace(/^(us|eu|apac|global)\./, '')
     .replace(/^anthropic\./, '')
-  return MODEL_FALLBACK_PRICING[normalized] || null
+  return Object.hasOwn(MODEL_FALLBACK_PRICING, normalized) ? MODEL_FALLBACK_PRICING[normalized] : null
 }

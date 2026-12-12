@@ -129,7 +129,9 @@ const modules = {
     buildCliIdentityHeaders: () => ({ 'x-grok-version': 'fixture-oauth' }),
   },
   '../src/common/common_helper.js': { getMappedModelName: jest.fn() },
-  '../src/modules/pricing/pricing_cost_calculator.js': { CostCalculator: {} },
+  '../src/modules/pricing/pricing_cost_calculator.js': {
+    CostCalculator: { hasBillablePrice: (name) => Boolean(name) },
+  },
   '../src/modules/pricing/pricing_service.js': {
     pricingService: { calculateCost: () => ({ totalCost: 3.25 }) },
   },
@@ -769,6 +771,17 @@ describe('Grok forwarding contracts', () => {
 })
 
 describe('OpenAI Responses stream completion', () => {
+  it('rejects background requests before an upstream can create an unsettled job', async () => {
+    openaiResponsesAccountService.getAccount.mockResolvedValueOnce({ ...account, baseApi: 'https://example.invalid' })
+    const res = makeResponse()
+    const req = makeRequest(res, { model: 'gpt-6.3-astra', input: 'hello', background: true, stream: false })
+    await openaiResponsesRelayService.handleRequest(req, res, account, req.apiKey)
+    expect(res.statusCode).toBe(400)
+    expect(res.body.error).toMatchObject({ code: 'unsupported_parameter', param: 'background' })
+    expect(axios).not.toHaveBeenCalled()
+    expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+  })
+
   it('returns 429 when account admission is full, without dispatch or account cooldown', async () => {
     openaiResponsesAccountService.getAccount.mockResolvedValueOnce({ ...account, maxConcurrentTasks: '1' })
     const res = makeResponse()

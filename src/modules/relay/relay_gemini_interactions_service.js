@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { admitHttpModel } from './relay_pricing_admission.js'
 import { createHash } from 'node:crypto'
 import { config } from '../../../config/config.js'
 import { logger } from '../../common/logger.js'
@@ -306,6 +307,7 @@ export class GeminiInteractionsService {
       const parent = previous ? await this._owned(req, previous) : null
       const model = req.body.model ?? parent?.model ?? req.body.agent ?? null
       assertModelAccess(req.apiKey, model)
+      admitHttpModel(req, model)
       const selection = await trackRequestTiming(req, 'scheduling', () =>
         unifiedGeminiScheduler.selectAccountForApiKey(req.apiKey, null, model, {
           allowApiAccounts: true,

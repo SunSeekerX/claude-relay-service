@@ -19,7 +19,7 @@ const publish = jest.fn().mockResolvedValue('1-0')
 const captureRequestDetail = jest.fn().mockResolvedValue()
 const mocks = {
   '../src/modules/relay/relay_routing_service.js': { validateKeyRouting: jest.fn() },
-  '../config/config.js': { config: { security: { apiKeyPrefix: 'cr_' } } },
+  '../config/config.js': { config: { system: { timezone: 'UTC' }, security: { apiKeyPrefix: 'cr_' } } },
   '../config/env.js': { env: { BILLING_EVENTS_ENABLED: 'true' } },
   '../src/infra/redis.js': { redis },
   '../src/common/logger.js': { logger: new Proxy({}, { get: () => jest.fn() }) },

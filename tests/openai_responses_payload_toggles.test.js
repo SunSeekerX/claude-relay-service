@@ -1,108 +1,51 @@
 import crypto from 'node:crypto'
-import { unifiedOpenAIScheduler } from '../src/modules/relay/relay_unified_openai_scheduler.js'
-import axios from 'axios'
-import { apiKeyService } from '../src/modules/apikey/apikey_service.js'
-import * as openaiAccountService from '../src/modules/account/account_openai_service.js'
-import { openaiResponsesAccountService } from '../src/modules/account/account_openai_responses_service.js'
-import { openaiResponsesRelayService } from '../src/modules/relay/relay_openai_responses_relay_service.js'
-import openaiRoutes from '../src/modules/relay/relay_openai_routes.js'
+import { EventEmitter } from 'node:events'
+import { jest } from '@jest/globals'
 
-const mockRouter = {
-  get: jest.fn(),
-  post: jest.fn()
-}
-
-jest.mock(
-  'express',
-  () => ({
-    Router: () => mockRouter
-  }),
-  { virtual: true }
-)
-
-jest.mock(
-  '../config/config',
-  () => ({
-    requestTimeout: 1000
-  }),
-  { virtual: true }
-)
-
-jest.mock('../src/infra/middleware_auth.js', () => ({
-  authenticateApiKey: jest.fn((_req, _res, next) => next())
-}))
-
-jest.mock('axios', () => ({
-  post: jest.fn()
-}))
-
-jest.mock('../src/modules/relay/relay_unified_openai_scheduler.js', () => ({
+const unifiedOpenAIScheduler = {
   selectAccountForApiKey: jest.fn(),
   markAccountRateLimited: jest.fn(),
   isAccountRateLimited: jest.fn().mockResolvedValue(false),
   removeAccountRateLimit: jest.fn(),
-  markAccountUnauthorized: jest.fn()
-}))
-
-jest.mock('../src/modules/account/account_openai_service.js', () => ({
+  markAccountUnauthorized: jest.fn(),
+}
+const axios = { post: jest.fn() }
+const openaiAccountService = {
   getAccount: jest.fn(),
   decrypt: jest.fn(),
   isTokenExpired: jest.fn(() => false),
   refreshAccountToken: jest.fn(),
-  updateCodexUsageSnapshot: jest.fn()
-}))
-
-jest.mock('../src/modules/account/account_openai_responses_service.js', () => ({
-  getAccount: jest.fn()
-}))
-
-jest.mock('../src/modules/relay/relay_openai_responses_relay_service.js', () => ({
-  handleRequest: jest.fn()
-}))
-
-jest.mock('../src/modules/apikey/apikey_service.js', () => ({
-  hasPermission: jest.fn(() => true),
-  recordUsage: jest.fn()
-}))
-
-jest.mock('../src/infra/redis.js', () => ({
-  getUsageStats: jest.fn()
-}))
-
-jest.mock('../src/common/logger.js', () => ({
-  info: jest.fn(),
-  warn: jest.fn(),
-  error: jest.fn(),
-  debug: jest.fn(),
-  api: jest.fn(),
-  security: jest.fn()
-}))
-
-jest.mock('../src/modules/proxy/proxy_helper.js', () => ({
-  createProxyAgent: jest.fn(() => null),
-  getProxyDescription: jest.fn(() => 'none')
-}))
-
-jest.mock('../src/modules/relay/relay_rate_limit_helper.js', () => ({
-  updateRateLimitCounters: jest.fn()
-}))
-
-jest.mock('../src/modules/relay/relay_sse_parser.js', () => ({
-  IncrementalSSEParser: jest.fn().mockImplementation(() => ({
-    feed: jest.fn(() => []),
-    hasPending: jest.fn(() => false)
-  }))
-}))
-
-jest.mock('../src/common/error_sanitizer.js', () => ({
-  getSafeMessage: jest.fn((error) => error?.message || 'error')
-}))
-
-jest.mock('../src/modules/relay/relay_request_detail_helper.js', () => ({
-  createRequestDetailMeta: jest.fn(() => null),
-  extractOpenAICacheReadTokens: jest.fn(() => 0)
-}))
-
+  updateCodexUsageSnapshot: jest.fn(),
+}
+const openaiResponsesAccountService = { getAccount: jest.fn() }
+const openaiResponsesRelayService = { handleRequest: jest.fn() }
+const apiKeyService = { hasPermission: jest.fn(() => true), recordUsage: jest.fn() }
+const mocks = {
+  axios: { default: axios },
+  '../src/infra/middleware_auth.js': { authenticateApiKey: jest.fn() },
+  '../src/modules/relay/relay_unified_openai_scheduler.js': { unifiedOpenAIScheduler },
+  '../src/modules/account/account_openai_service.js': openaiAccountService,
+  '../src/modules/account/account_openai_responses_service.js': { openaiResponsesAccountService },
+  '../src/modules/relay/relay_openai_responses_relay_service.js': { openaiResponsesRelayService },
+  '../src/modules/apikey/apikey_service.js': { apiKeyService },
+  '../src/infra/redis.js': { redis: {} },
+  '../src/common/logger.js': { logger: new Proxy({}, { get: () => jest.fn() }) },
+  '../src/modules/proxy/proxy_resolver.js': {
+    proxyResolver: { resolveAgent: () => ({ agent: null }), report: jest.fn() },
+  },
+  '../src/modules/relay/relay_rate_limit_helper.js': { updateRateLimitCounters: jest.fn() },
+}
+for (const [name, exports] of Object.entries(mocks)) {
+  jest.unstable_mockModule(name, () => exports)
+}
+const openaiRoutes = await import('../src/modules/relay/relay_openai_routes.js')
+const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
+pricingService.pricingData = Object.fromEntries(
+  ['gpt-5', 'gpt-4.1', 'o1-mini', 'gpt-5-2025-08-07'].map((id) => [
+    id,
+    { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 },
+  ]),
+)
 
 function createHash(value) {
   return crypto.createHash('sha256').update(value).digest('hex')
@@ -136,7 +79,7 @@ function createReq({
 }
 
 function createRes() {
-  const res = {
+  const res = Object.assign(new EventEmitter(), {
     statusCode: 200,
     headers: {},
     destroyed: false,
@@ -157,7 +100,7 @@ function createRes() {
       res.headers[key] = value
       return res
     })
-  }
+  })
   return res
 }
 

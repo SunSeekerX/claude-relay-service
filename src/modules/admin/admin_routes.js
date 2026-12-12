@@ -29,6 +29,7 @@ import { router as grokMediaPricingRoutes } from '../pricing/pricing_grok_media_
 import { router as quotaCardsRoutes } from '../payment/payment_quota_cards_routes.js'
 import { router as errorHistoryRoutes } from '../relay/relay_error_history_routes.js'
 import { router as requestDetailsRoutes } from '../relay/relay_request_details_routes.js'
+import { router as relayOpsRoutes } from '../relay/relay_ops_routes.js'
 import { router as proxiesRoutes } from '../proxy/proxy_routes.js'
 import { router as paymentAdminRoutes } from '../payment/payment_admin_routes.js'
 import { router as grokVideoRoutes } from './admin_grok_video_routes.js'
@@ -54,6 +55,7 @@ router.use(createAdminAuditMiddleware())
 // 使用完整路径的模块（直接挂载到根路径）
 router.use('/', apiKeysRoutes)
 router.use('/', relayRoutingRoutes)
+router.use('/relay-ops', relayOpsRoutes)
 router.use('/', tokenizerRoutes)
 router.use('/', claudeAccountsRoutes)
 router.use('/', claudeConsoleAccountsRoutes)

@@ -1,5 +1,5 @@
 import { redis } from '../../infra/redis.js'
-import { RedisKeys } from '../../infra/redis_key.js'
+import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
 // 订单仓储：订单读写 + 索引 + 状态机原子转移（Lua CAS）。
 // 列表：按 created 索引分页；status 过滤走 orderIdxStatus（save/casStatus 同步维护，启动可 rebuild）。
@@ -10,11 +10,18 @@ const IDX_PENDING = RedisKeys.payment.orderIdxPending // 仅 pending（score=exp
 const IDX_STATUS = (status) => RedisKeys.payment.orderIdxStatus(status)
 const APIKEY_IDX = (apiKeyId) => RedisKeys.payment.orderApikey(apiKeyId)
 const OUTTRADE_KEY = (outTradeNo) => RedisKeys.payment.orderOuttrade(outTradeNo)
+const SUMMARY_VERSION_KEY = RedisKeys.payment.orderSummaryVersion
+const SUMMARY_CACHE_KEY = RedisKeys.payment.orderSummaryCache
 
 // 状态索引全集合（list/rebuild 用）
 const ALL_STATUSES = ['pending', 'paid', 'completed', 'expired', 'cancelled', 'failed', 'refunding', 'refunded']
 // 仅真正完成付款的订单状态才计入实付金额与净实付（排除 pending / expired / cancelled / failed）
 const PAID_ORDER_STATUSES = new Set(['paid', 'completed', 'refunding', 'refunded'])
+// 会影响无筛选订单列表汇总结果的字段集合
+const SUMMARY_AFFECTING_FIELDS = new Set(['status', 'payAmount', 'paidAmount', 'refundedAmount', 'quotaAmount'])
+
+const MINUTE_ONLY_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?:[zZ]|[+-]\d{2}:\d{2})?$/
+const WHOLE_END_SECOND_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:59(?:[zZ]|[+-]\d{2}:\d{2})?$/
 
 const NUMERIC_FIELDS = ['quotaAmount', 'price', 'payAmount', 'feeRate', 'paidAmount', 'refundedAmount']
 
@@ -69,18 +76,45 @@ const finalizeSummary = (acc) => {
   }
 }
 
-const parseTimeRange = (startTime, endTime) => {
+const isValidSummaryObject = (value) =>
+  Boolean(
+    value &&
+    typeof value === 'object' &&
+    Number.isFinite(value.totalCount) &&
+    Number.isFinite(value.totalPayAmount) &&
+    Number.isFinite(value.totalPaidAmount) &&
+    Number.isFinite(value.totalRefundedAmount) &&
+    Number.isFinite(value.netPayAmount) &&
+    Number.isFinite(value.totalQuotaAmount),
+  )
+
+const parseOrderEndTimestampMs = (raw) => {
+  const parsed = Date.parse(raw)
+  if (!Number.isFinite(parsed)) {
+    return Number.NaN
+  }
+  // 仅分钟精度或整秒 :59（不含小数毫秒）的上界自动补齐至该分钟/秒最后一毫秒，完整包含包含式结束分钟
+  if (MINUTE_ONLY_RE.test(raw)) {
+    return parsed + 59999
+  }
+  if (WHOLE_END_SECOND_RE.test(raw)) {
+    return parsed + 999
+  }
+  return parsed
+}
+
+export const parseOrderTimeRange = (startTime, endTime) => {
   let startMs = null
   let endMs = null
   if (startTime) {
-    const parsed = Date.parse(startTime)
+    const parsed = Date.parse(String(startTime).trim())
     if (!Number.isFinite(parsed)) {
       throw new Error('开始时间格式无效')
     }
     startMs = parsed
   }
   if (endTime) {
-    const parsed = Date.parse(endTime)
+    const parsed = parseOrderEndTimestampMs(String(endTime).trim())
     if (!Number.isFinite(parsed)) {
       throw new Error('结束时间格式无效')
     }
@@ -96,6 +130,8 @@ const parseTimeRange = (startTime, endTime) => {
     endMs,
   }
 }
+
+const parseTimeRange = parseOrderTimeRange
 
 const matchesOrderFilters = (order, { status, paymentType, searchLower, startMs, endMs }) => {
   if (!order) {
@@ -132,6 +168,176 @@ const matchesOrderFilters = (order, { status, paymentType, searchLower, startMs,
 }
 
 class OrderRepository {
+  constructor() {
+    this._inFlightSummaryMutations = 0
+    // 按 redis.client 实例隔离在途全量汇总合并，避免测试切换 fake client 时相互干扰
+    this._inFlightSummaryReads = new WeakMap()
+  }
+
+  _touchesSummaryFields(fields) {
+    if (!fields || typeof fields !== 'object') {
+      return false
+    }
+    return Object.keys(fields).some((field) => SUMMARY_AFFECTING_FIELDS.has(field))
+  }
+
+  async _bumpSummaryVersion() {
+    if (typeof redis.client?.incr === 'function') {
+      await redis.client.incr(SUMMARY_VERSION_KEY)
+    }
+  }
+
+  async invalidateSummaryCache() {
+    await this._bumpSummaryVersion()
+    if (typeof redis.client?.del === 'function') {
+      await redis.client.del(SUMMARY_CACHE_KEY)
+    }
+  }
+
+  async _readSummaryVersionAndCache() {
+    if (typeof redis.client?.get !== 'function') {
+      return { version: null, cachedRaw: null }
+    }
+    if (typeof redis.client?.mget === 'function') {
+      const [rawVersion, cachedRaw] = await redis.client.mget(SUMMARY_VERSION_KEY, SUMMARY_CACHE_KEY)
+      return {
+        version: rawVersion === null || rawVersion === undefined ? '0' : String(rawVersion),
+        cachedRaw: cachedRaw ?? null,
+      }
+    }
+    const [rawVersion, cachedRaw] = await Promise.all([
+      redis.client.get(SUMMARY_VERSION_KEY),
+      redis.client.get(SUMMARY_CACHE_KEY),
+    ])
+    return {
+      version: rawVersion === null || rawVersion === undefined ? '0' : String(rawVersion),
+      cachedRaw: cachedRaw ?? null,
+    }
+  }
+
+  async _readSummaryVersion() {
+    if (typeof redis.client?.get !== 'function') {
+      return null
+    }
+    const rawVersion = await redis.client.get(SUMMARY_VERSION_KEY)
+    return rawVersion === null || rawVersion === undefined ? '0' : String(rawVersion)
+  }
+
+  _parseCachedSummary(cachedRaw, version, total) {
+    if (!cachedRaw || version === null) {
+      return null
+    }
+    try {
+      const parsed = JSON.parse(cachedRaw)
+      if (parsed && parsed.version === version && parsed.total === total && isValidSummaryObject(parsed.summary)) {
+        return { ...parsed.summary }
+      }
+    } catch {
+      return null
+    }
+    return null
+  }
+
+  async _writeCachedSummary(version, total, summary) {
+    if (version === null || typeof redis.client?.set !== 'function') {
+      return
+    }
+    const payload = JSON.stringify({ version, total, summary })
+    await redis.client.set(SUMMARY_CACHE_KEY, payload, 'EX', TTL.paymentOrderSummaryCache)
+  }
+
+  _getClientInFlightReads() {
+    const { client } = redis
+    if (!client || typeof client !== 'object') {
+      return null
+    }
+    let map = this._inFlightSummaryReads.get(client)
+    if (!map) {
+      map = new Map()
+      this._inFlightSummaryReads.set(client, map)
+    }
+    return map
+  }
+
+  async _computeAndCacheAllOrdersSummary(versionBefore, totalBefore) {
+    const summary = await this._summarizeAllOrders()
+    if (this._inFlightSummaryMutations === 0) {
+      const [versionAfter, totalAfter] = await Promise.all([
+        this._readSummaryVersion(),
+        redis.client.zcard(IDX_CREATED),
+      ])
+      if (versionAfter === versionBefore && totalAfter === totalBefore) {
+        await this._writeCachedSummary(versionAfter, totalAfter, summary)
+        return { ...summary }
+      }
+      // 扫描期间发生数据变更：不写入旧版本缓存，重算一次最新全量汇总返回，避免旧数字混入新结果
+      const retryVersion = versionAfter
+      const retryTotal = totalAfter
+      const latestSummary = retryTotal > 0 ? await this._summarizeAllOrders() : createEmptySummary()
+      if (this._inFlightSummaryMutations === 0 && retryTotal > 0) {
+        const [finalVersion, finalTotal] = await Promise.all([
+          this._readSummaryVersion(),
+          redis.client.zcard(IDX_CREATED),
+        ])
+        if (finalVersion === retryVersion && finalTotal === retryTotal) {
+          await this._writeCachedSummary(finalVersion, finalTotal, latestSummary)
+        }
+      }
+      return { ...latestSummary }
+    }
+    return { ...summary }
+  }
+
+  async _getAllOrdersSummary(total, { bypassSummaryCache = false } = {}) {
+    if (total <= 0) {
+      return createEmptySummary()
+    }
+    if (bypassSummaryCache || this._inFlightSummaryMutations > 0) {
+      return this._summarizeAllOrders()
+    }
+    const { version: versionBefore, cachedRaw } = await this._readSummaryVersionAndCache()
+    if (versionBefore === null) {
+      return this._summarizeAllOrders()
+    }
+    const cached = this._parseCachedSummary(cachedRaw, versionBefore, total)
+    if (cached) {
+      return cached
+    }
+
+    const inFlightMap = this._getClientInFlightReads()
+    const inFlightKey = `${versionBefore}:${total}`
+    if (inFlightMap?.has(inFlightKey)) {
+      const shared = await inFlightMap.get(inFlightKey)
+      return { ...shared }
+    }
+
+    const computePromise = this._computeAndCacheAllOrdersSummary(versionBefore, total).finally(() => {
+      inFlightMap?.delete(inFlightKey)
+    })
+    inFlightMap?.set(inFlightKey, computePromise)
+    return computePromise
+  }
+
+  // 全量校验路径：直接按当前全量订单重算汇总，版本稳定时同步刷新版本缓存
+  async verifyAllOrdersSummary() {
+    const total = await redis.client.zcard(IDX_CREATED)
+    if (total <= 0) {
+      return createEmptySummary()
+    }
+    const versionBefore = await this._readSummaryVersion()
+    const summary = await this._summarizeAllOrders()
+    if (versionBefore !== null && this._inFlightSummaryMutations === 0) {
+      const [versionAfter, totalAfter] = await Promise.all([
+        this._readSummaryVersion(),
+        redis.client.zcard(IDX_CREATED),
+      ])
+      if (versionAfter === versionBefore && totalAfter === total) {
+        await this._writeCachedSummary(versionAfter, totalAfter, summary)
+      }
+    }
+    return summary
+  }
+
   // withConfigSnapshot=false（默认）：剥离 providerConfigSnapshot（含渠道密钥），公开读接口绝不返回。
   // 仅退款/查单链路显式传 true 取原始快照调渠道。
   _deserialize(data, { withConfigSnapshot = false } = {}) {
@@ -203,22 +409,30 @@ class OrderRepository {
   }
 
   async save(order) {
-    const createdScore = new Date(order.createdAt).getTime()
-    const pipeline = redis.client.pipeline()
-    pipeline.hset(ORDER_KEY(order.id), this._toHash(order))
-    pipeline.zadd(IDX_CREATED, createdScore, order.id)
-    pipeline.zadd(APIKEY_IDX(order.apiKeyId), createdScore, order.id)
-    if (order.status) {
-      pipeline.zadd(IDX_STATUS(order.status), createdScore, order.id)
+    this._inFlightSummaryMutations += 1
+    try {
+      const createdScore = new Date(order.createdAt).getTime()
+      const pipeline = redis.client.pipeline()
+      pipeline.hset(ORDER_KEY(order.id), this._toHash(order))
+      pipeline.zadd(IDX_CREATED, createdScore, order.id)
+      pipeline.zadd(APIKEY_IDX(order.apiKeyId), createdScore, order.id)
+      if (order.status) {
+        pipeline.zadd(IDX_STATUS(order.status), createdScore, order.id)
+      }
+      if (order.outTradeNo) {
+        pipeline.set(OUTTRADE_KEY(order.outTradeNo), order.id)
+      }
+      if (order.status === 'pending' && order.expiresAt) {
+        pipeline.zadd(IDX_PENDING, new Date(order.expiresAt).getTime(), order.id)
+      }
+      if (typeof pipeline.incr === 'function') {
+        pipeline.incr(SUMMARY_VERSION_KEY)
+      }
+      await pipeline.exec()
+      return order
+    } finally {
+      this._inFlightSummaryMutations -= 1
     }
-    if (order.outTradeNo) {
-      pipeline.set(OUTTRADE_KEY(order.outTradeNo), order.id)
-    }
-    if (order.status === 'pending' && order.expiresAt) {
-      pipeline.zadd(IDX_PENDING, new Date(order.expiresAt).getTime(), order.id)
-    }
-    await pipeline.exec()
-    return order
   }
 
   async getById(orderId, { withConfigSnapshot = false } = {}) {
@@ -236,33 +450,61 @@ class OrderRepository {
   // 原子状态转移（含 status/pending 索引）。extraFields 在转移成功时一并落库。
   // 返回 1=成功 / 0=当前状态不匹配 / -1=订单不存在
   async casStatus(orderId, expected, next, extraFields = {}) {
-    // createdAt 不变，转移前读 score 即可（与 status 无关）
-    const createdAt = await redis.client.hget(ORDER_KEY(orderId), 'createdAt')
-    const createdScore = createdAt ? new Date(createdAt).getTime() : Date.now()
-    const flat = []
-    for (const [k, v] of Object.entries(extraFields)) {
-      flat.push(k, v === null || v === undefined ? '' : String(v))
+    this._inFlightSummaryMutations += 1
+    try {
+      const [createdAt, apiKeyId] = await redis.client.hmget(ORDER_KEY(orderId), 'createdAt', 'apiKeyId')
+      const createdScore = createdAt ? new Date(createdAt).getTime() : Date.now()
+      const updatedAt = new Date().toISOString()
+      const keys = [ORDER_KEY(orderId), IDX_STATUS(expected), IDX_STATUS(next), IDX_PENDING, SUMMARY_VERSION_KEY]
+      if (next === 'paid' && apiKeyId) {
+        const paidDate = redis.getDateStringInTimezone(new Date(extraFields.paidAt ?? updatedAt))
+        keys.push(RedisKeys.payment.dailyRecharge(apiKeyId, paidDate))
+      }
+      const flat = []
+      for (const [k, v] of Object.entries(extraFields)) {
+        flat.push(k, v === null || v === undefined ? '' : String(v))
+      }
+      return await redis.client.eval(
+        RedisLua.payment.casStatus,
+        keys.length,
+        ...keys,
+        expected,
+        next,
+        updatedAt,
+        String(createdScore),
+        orderId,
+        apiKeyId ?? '',
+        String(TTL.dailyRecharge),
+        ...flat,
+      )
+    } finally {
+      this._inFlightSummaryMutations -= 1
     }
-    return redis.client.eval(
-      RedisLua.payment.casStatus,
-      4,
-      ORDER_KEY(orderId),
-      IDX_STATUS(expected),
-      IDX_STATUS(next),
-      IDX_PENDING,
-      expected,
-      next,
-      new Date().toISOString(),
-      String(createdScore),
-      orderId,
-      ...flat,
-    )
   }
 
   async setFields(orderId, fields) {
     const hash = this._toHash(fields)
     hash.updatedAt = new Date().toISOString()
-    await redis.client.hset(ORDER_KEY(orderId), hash)
+    if (!this._touchesSummaryFields(fields)) {
+      await redis.client.hset(ORDER_KEY(orderId), hash)
+      return
+    }
+    this._inFlightSummaryMutations += 1
+    try {
+      if (typeof redis.client?.pipeline === 'function') {
+        const pipeline = redis.client.pipeline()
+        pipeline.hset(ORDER_KEY(orderId), hash)
+        if (typeof pipeline.incr === 'function') {
+          pipeline.incr(SUMMARY_VERSION_KEY)
+        }
+        await pipeline.exec()
+      } else {
+        await redis.client.hset(ORDER_KEY(orderId), hash)
+        await this._bumpSummaryVersion()
+      }
+    } finally {
+      this._inFlightSummaryMutations -= 1
+    }
   }
 
   async _findExactOrder(keyword) {
@@ -305,6 +547,7 @@ class OrderRepository {
     search = '',
     startTime = '',
     endTime = '',
+    bypassSummaryCache = false,
   } = {}) {
     const safeOffset = Math.max(0, Number(offset) || 0)
     const safeLimit = Math.min(Math.max(1, Number(limit) || 20), 200)
@@ -373,7 +616,7 @@ class OrderRepository {
       const total = await redis.client.zcard(IDX_CREATED)
       const ids = await redis.client.zrevrange(IDX_CREATED, safeOffset, safeOffset + safeLimit - 1)
       const orders = await this._loadOrdersByIds(ids)
-      const summary = total > 0 ? await this._summarizeAllOrders() : createEmptySummary()
+      const summary = total > 0 ? await this._getAllOrdersSummary(total, { bypassSummaryCache }) : createEmptySummary()
       return { orders, total, offset: safeOffset, limit: safeLimit, summary }
     }
 

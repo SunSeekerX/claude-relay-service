@@ -202,11 +202,14 @@ const fetchHttpModels = async (account, type, options) => {
   return [...models]
 }
 
-const loadUpstreamModels = async (type, id) => {
+const loadUpstreamModels = async (type, id, readOnly = false) => {
   if (type === 'openai') {
     const service = await import('./account_openai_service.js')
     let account = await service.getAccount(id)
     if (service.isTokenExpired(account)) {
+      if (readOnly) {
+        throw badRequest('授权已过期，请先手动同步')
+      }
       if (!account.refreshToken) {
         throw badRequest('账号授权已过期且没有刷新凭据，请重新授权')
       }
@@ -358,6 +361,9 @@ const loadUpstreamModels = async (type, id) => {
     const service = await import('./account_gemini_service.js')
     let account = await service.getAccount(id)
     if (service.isTokenExpired(account)) {
+      if (readOnly) {
+        throw badRequest('授权已过期，请先手动同步')
+      }
       if (!account.refreshToken) {
         throw badRequest('账号授权已过期且没有刷新凭据，请重新授权')
       }
@@ -448,6 +454,9 @@ const loadUpstreamModels = async (type, id) => {
   let account = await service.getAccount(id)
   const expiresAt = Number(account.expiresAt) || Date.parse(account.expiresAt)
   if (type === 'claude-official' && (!Number.isFinite(expiresAt) || expiresAt <= Date.now() + 60000)) {
+    if (readOnly) {
+      throw badRequest('授权已过期，请先手动同步')
+    }
     if (!account.refreshToken) {
       throw badRequest('账号授权已过期且没有刷新凭据，请重新授权')
     }
@@ -492,7 +501,7 @@ const loadUpstreamModels = async (type, id) => {
   return fetchHttpModels(account, type, { url, headers, anthropic })
 }
 
-export const syncAccountModelCatalog = async (type, id) => {
+export const inspectModelCatalog = async (type, id, readOnly = true) => {
   const normalized = normalizeModelAccountType(type)
   const account = await getAccountModelSnapshot(normalized, id)
   if (!account) {
@@ -504,7 +513,7 @@ export const syncAccountModelCatalog = async (type, id) => {
   const attemptedAt = new Date().toISOString()
   const signature = modelCatalogSignature(account)
   try {
-    const discovery = await loadUpstreamModels(normalized, id)
+    const discovery = await loadUpstreamModels(normalized, id, readOnly)
     const models = [...new Set(Array.isArray(discovery) ? discovery : discovery.models)]
     const complete = Array.isArray(discovery) ? true : discovery.complete
     if (models.some((model) => typeof model !== 'string' || !model.trim() || model.length > 200)) {
@@ -517,13 +526,43 @@ export const syncAccountModelCatalog = async (type, id) => {
     if (!current || signature !== modelCatalogSignature(current)) {
       throw new HttpError(409, '同步期间账号连接配置发生变化，请重新同步')
     }
-    if (
-      !(await redis.recordAccountModelCatalog(normalized, id, { models, signature, attemptedAt, error: '', complete }))
-    ) {
+    return { normalized, account: current, models, signature, attemptedAt, complete }
+  } catch (error) {
+    throw Object.assign(error, { catalogAttemptedAt: attemptedAt })
+  }
+}
+
+export const syncAccountModelCatalog = async (type, id) => {
+  const normalized = normalizeModelAccountType(type)
+  let attemptedAt
+  try {
+    const discovery = await inspectModelCatalog(type, id, false)
+    const { models, signature, complete, account } = discovery
+    ;({ attemptedAt } = discovery)
+    const saved = await redis.recordAccountModelCatalog(normalized, id, {
+      models,
+      signature,
+      attemptedAt,
+      error: '',
+      complete,
+    })
+    if (!saved) {
       throw notFound('账号已删除')
+    }
+    if (saved.attemptedAt === attemptedAt) {
+      try {
+        const { reportCatalogSync } = await import('../relay/relay_ops_catalog.js')
+        await reportCatalogSync(normalized, account, discovery)
+      } catch (error) {
+        logger.warn('Failed to record manual catalog change', { error, accountType: normalized, accountId: id })
+      }
     }
     return getAccountModelCatalog(normalized, id)
   } catch (error) {
+    attemptedAt ??= error.catalogAttemptedAt
+    if (!attemptedAt) {
+      throw error
+    }
     logger.error('Account model catalog sync failed', {
       accountType: normalized,
       accountId: id,
@@ -545,7 +584,7 @@ export const syncAccountModelCatalog = async (type, id) => {
   }
 }
 
-export const accountModelReadiness = async (type, account) => {
+export const accountModelReadiness = async (type, account, observed = null) => {
   if (!isActive(account.isActive)) {
     return { state: 'blocked', reason: '账号已停用' }
   }
@@ -562,7 +601,7 @@ export const accountModelReadiness = async (type, account) => {
   ) {
     return { state: 'blocked', reason: '账号额度不足' }
   }
-  const observation = await redis.getAccountModelObservation(type, account)
+  const observation = observed ?? (await redis.getAccountModelObservation(type, account))
   if (type === 'droid' && account.authenticationMethod === 'api_key') {
     const keys = typeof account.apiKeys === 'string' ? safeParseJson(account.apiKeys, []) : (account.apiKeys ?? [])
     if (!keys.some((entry) => typeof entry === 'string' || entry.status === undefined || entry.status === 'active')) {

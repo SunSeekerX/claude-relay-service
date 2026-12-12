@@ -8,7 +8,7 @@ import { mergeClaudeMessageTurns } from './relay_claude_message_turns.js'
 import { resolveResponsesConfiguration } from './relay_responses_configuration.js'
 import { responsesTextToClaudeOutputConfig } from './translator/relay_translator_response_format.js'
 import {
-  effortToClaudeThinking,
+  responsesEffortToClaudeThinking,
   normalizeClaudeRequestForModel,
   convertLevelToBudget,
 } from './translator/relay_translator_thinking.js'
@@ -199,21 +199,30 @@ export const buildResponsesProviderRequest = (source, provider) => {
     const native = buildOpenAIChatGeminiRequest(chat)
     if (body.reasoning?.effort) {
       native.generationConfig ??= {}
-      native.generationConfig.thinkingConfig = /^gemini-3/i.test(body.model)
+      const model = body.model.replace(/^models\//, '').toLowerCase()
+      const persistent = ['disabled', 'persistent'].includes(body.reasoning.effort)
+      // Flash-Lite 从 minimal 升至 low，3.5 Flash 从 medium 升至 high，已达上限的型号保持最高档。
+      const effort = persistent ? (/^gemini-3\.(?:1|5)-flash-lite/.test(model) ? 'low' : 'high') : body.reasoning.effort
+      native.generationConfig.thinkingConfig = /^gemini-[34]/.test(model)
         ? {
             thinkingLevel:
-              {
-                none: 'MINIMAL',
-                minimal: 'MINIMAL',
-                low: 'LOW',
-                medium: 'MEDIUM',
-                high: 'HIGH',
-                xhigh: 'HIGH',
-                max: 'HIGH',
-              }[body.reasoning.effort] ?? 'HIGH',
+              persistent && model.startsWith('gemini-4')
+                ? 'XHIGH'
+                : ({
+                    none: 'MINIMAL',
+                    minimal: 'MINIMAL',
+                    low: 'LOW',
+                    medium: 'MEDIUM',
+                    high: 'HIGH',
+                    xhigh: 'HIGH',
+                    max: 'HIGH',
+                  }[effort] ?? 'HIGH'),
           }
         : {
-            thinkingBudget: body.reasoning.effort === 'none' ? 0 : convertLevelToBudget(body.reasoning.effort).budget,
+            thinkingBudget:
+              persistent && model.startsWith('gemini-2.5-flash-lite')
+                ? 1024
+                : convertLevelToBudget(effort === 'ultra' ? 'high' : effort).budget,
           }
     }
     return { request: { ...native, model: body.model, stream: body.stream === true }, adapter }
@@ -345,7 +354,7 @@ export const buildResponsesProviderRequest = (source, provider) => {
   if (outputConfig) {
     native.output_config = outputConfig
   }
-  const thinking = effortToClaudeThinking(body.reasoning?.effort, { modelId: body.model })
+  const thinking = responsesEffortToClaudeThinking(body.reasoning?.effort, body.model)
   if (thinking) {
     Object.assign(native, thinking, {
       output_config: { ...native.output_config, ...thinking.output_config },

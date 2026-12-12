@@ -7,13 +7,15 @@
 // - 改脚本只动此处;改 KEYS/ARGV 顺序必须同步改所有 eval 调用点
 // ===
 
-const changeHistoryLua = `
+const assertTypeLua = `
 local function assertType(key, expected)
   local actual = redis.call('TYPE', key).ok
   if actual ~= 'none' and actual ~= expected then
     error('Unexpected Redis type for ' .. key .. ': ' .. actual)
   end
 end
+`
+const changeHistoryLua = `${assertTypeLua}
 local function assertHistoryTypes(listKey, indexKey, itemsKey)
   assertType(listKey, 'list')
   assertType(indexKey, 'zset')
@@ -128,6 +130,48 @@ return encoded
 `
 
 export const RedisLua = {
+  relayOps: {
+    // 同一批请求在分钟和小时两个窗口中分别累加，超出基数后仅保留合计。
+    merge: `
+      local rows = cjson.decode(ARGV[1])
+      for k,key in ipairs(KEYS) do
+        local cap = tonumber(ARGV[2*k])
+        local count = redis.call('HLEN', key)
+        for _,r in ipairs(rows) do
+          local field = r[1]
+          local old = redis.call('HGET',key,field)
+          if not old and count >= cap then
+            field = 'other'
+            old = redis.call('HGET',key,field)
+          end
+          local data = old and cjson.decode(old) or {}
+          if not old then count = count + 1 end
+          for counter,value in pairs(r[2]) do
+            data[counter] = (data[counter] or 0) + value
+          end
+          redis.call('HSET',key,field,cjson.encode(data))
+        end
+        redis.call('EXPIREAT',key,ARGV[2*k+1])
+      end
+      return #rows`,
+    append: `
+      local key=KEYS[1]
+      for i=4,#ARGV,2 do redis.call('ZADD',key,ARGV[i],ARGV[i+1]) end
+      redis.call('ZREMRANGEBYSCORE',key,'-inf',ARGV[1])
+      redis.call('ZREMRANGEBYRANK',key,0,-tonumber(ARGV[2])-1)
+      redis.call('EXPIRE',key,ARGV[3])
+      return 1`,
+    putCheck: `
+      if ARGV[4] and redis.call('HGET',KEYS[1],ARGV[1]) ~= ARGV[4] then return -2 end
+      if ARGV[2]=='' then return redis.call('HDEL',KEYS[1],ARGV[1]) end
+      if redis.call('HEXISTS',KEYS[1],ARGV[1])==0 and redis.call('HLEN',KEYS[1])>=tonumber(ARGV[3]) then return -1 end
+      return redis.call('HSET',KEYS[1],ARGV[1],ARGV[2])`,
+    decide: `
+      local raw = redis.call('GET', KEYS[1])
+      if not raw or cjson.decode(raw).id ~= ARGV[1] then return 0 end
+      redis.call('DEL', KEYS[1])
+      return 1`,
+  },
   index: {
     // KEYS[1]=正式索引, KEYS[2]=临时集合; ARGV[1]=完整成员数, ARGV[2]=正式索引 TTL(空字符串表示永久)
     publishRebuild: `
@@ -620,16 +664,36 @@ return 0
   payment: {
     // 原子状态转移 + 状态二级索引 + pending 索引
     // KEYS[1]=order hash KEYS[2]=statusIdx(expected) KEYS[3]=statusIdx(next) KEYS[4]=pendingIdx
-    // ARGV[1]=expected ARGV[2]=next ARGV[3]=updatedAt ARGV[4]=createdScore ARGV[5]=orderId ARGV[6...]=extra pairs
-    casStatus: `
+    // KEYS[5]=orderSummaryVersion KEYS[6]=dailyRecharge (paid only)
+    // ARGV[1..5]=expected,next,updatedAt,createdScore,orderId ARGV[6..7]=apiKeyId,ttl ARGV[8...]=extra pairs
+    casStatus: `${assertTypeLua}
 if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
 if redis.call('HGET', KEYS[1], 'status') ~= ARGV[1] then return 0 end
+local score = tonumber(ARGV[4])
+if not score or score ~= score or math.abs(score) == math.huge then error('Invalid order score') end
+assertType(KEYS[2], 'zset')
+assertType(KEYS[3], 'zset')
+if ARGV[1] == 'pending' then assertType(KEYS[4], 'zset') end
+local charge
+if ARGV[2] == 'paid' then
+  if not KEYS[6] or ARGV[6] == '' or redis.call('HGET', KEYS[1], 'apiKeyId') ~= ARGV[6] then
+    error('Invalid payment order owner')
+  end
+  charge = redis.call('HGET', KEYS[1], 'payAmount')
+  if not tonumber(charge) or tonumber(charge) < 0 then error('Invalid payment amount') end
+  assertType(KEYS[6], 'string')
+end
+redis.call('INCR', KEYS[5])
+if charge then
+  redis.call('INCRBYFLOAT', KEYS[6], charge)
+  redis.call('EXPIRE', KEYS[6], ARGV[7])
+end
 redis.call('HSET', KEYS[1], 'status', ARGV[2], 'updatedAt', ARGV[3])
-for i = 6, #ARGV, 2 do
+for i = 8, #ARGV, 2 do
   redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
 end
 redis.call('ZREM', KEYS[2], ARGV[5])
-redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[5])
+redis.call('ZADD', KEYS[3], score, ARGV[5])
 if ARGV[1] == 'pending' then
   redis.call('ZREM', KEYS[4], ARGV[5])
 end

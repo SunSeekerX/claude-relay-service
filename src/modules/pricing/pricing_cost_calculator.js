@@ -3,6 +3,21 @@ import { logger } from '../../common/logger.js'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
 const warnedDetailedPricingFallbackModels = new Set()
 
+const billingPriceFields = [
+  'input_cost_per_token',
+  'output_cost_per_token',
+  'input_cost_per_image_token',
+  'output_cost_per_image_token',
+  'input_cost_per_image',
+  'output_cost_per_image',
+  'input_cost_per_audio_per_second',
+  'output_cost_per_audio_per_second',
+  'input_cost_per_video_per_second',
+  'output_cost_per_video_per_second',
+  'input_cost_per_request',
+  'input_cost_per_query',
+]
+
 // Claude模型价格配置 (USD per 1M tokens) - 备用定价
 const MODEL_PRICING = {
   // Claude 3.5 Sonnet
@@ -75,6 +90,25 @@ const MODEL_PRICING = {
 }
 
 export class CostCalculator {
+  // DEC_20261212_170445 计费请求仅允许明确的模型价格或已核实的内置价，缺价时转发前拒绝。
+  static hasBillablePrice(model) {
+    if (typeof model !== 'string' || !model || model === 'unknown') {
+      return false
+    }
+    const pricing = pricingService.getModelPricing(model, { allowEstimate: false })
+    if (!pricing) {
+      return Object.hasOwn(MODEL_PRICING, model)
+    }
+    return billingPriceFields.some((field) => Number.isFinite(pricing[field]) && pricing[field] >= 0)
+  }
+
+  static resolveBillingModel(reported, admitted) {
+    if (!admitted || reported === admitted || this.hasBillablePrice(reported)) {
+      return reported
+    }
+    return admitted
+  }
+
   static isFiniteNumber(value) {
     return typeof value === 'number' && Number.isFinite(value)
   }

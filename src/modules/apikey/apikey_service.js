@@ -1,3 +1,4 @@
+import { reportBilling } from '../relay/relay_ops_billing.js'
 import crypto from 'node:crypto'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
 import { config } from '../../../config/config.js'
@@ -2123,6 +2124,9 @@ class ApiKeyService {
     let costRecorded = false
     try {
       const finalizedRequestMeta = finalizeRequestDetailMeta(requestMeta)
+      if (finalizedRequestMeta?.billingModel) {
+        model = CostCalculator.resolveBillingModel(model, finalizedRequestMeta.billingModel)
+      }
       // 思考 tokens：展示单独计；计费/allTokens 按「是否已含在 output」处理（见 isThinkingAlreadyInOutput）
       const thinkingTokens =
         (usageExtras && usageExtras._thinkingTokens) || extractThinkingTokens(usageExtras || {}) || 0
@@ -2237,6 +2241,7 @@ class ApiKeyService {
           dedupTtl: finalizedRequestMeta?.billingDedupTtl ?? null,
         })
         if (applied === false) {
+          reportBilling(keyId, requestMeta, { model, accountId, accountType }, '重复结算已拦截，未重复扣费')
           return { realCost, ratedCost, duplicate: true }
         }
         costRecorded = true
@@ -2365,6 +2370,7 @@ class ApiKeyService {
       })
       // DEC_20261026_201526 小体积账务证据随用量记录保留，不受请求明细采集开关影响。
       usageRecord.billingAudit = billingAudit
+      reportBilling(keyId, finalizedRequestMeta, usageRecord)
       await redis.addUsageRecord(keyId, usageRecord)
       recordRequestUsageSummary(requestMeta, usageRecord)
       this._captureRequestDetail(keyId, { ...usageRecord, billingAudit }, finalizedRequestMeta).catch(
@@ -2403,6 +2409,12 @@ class ApiKeyService {
       return { realCost, ratedCost }
     } catch (error) {
       // 计费关键写已在 incrementDailyCost 内幂等化+重试；至此失败二分：
+      reportBilling(
+        keyId,
+        requestMeta,
+        { model, accountId, accountType },
+        costRecorded ? '计费已记录，后续统计失败' : '计费写入失败，需核账',
+      )
       // costRecorded=false → 重试耗尽，该笔未计入 usage:cost:total，需按本日志金额补账
       // costRecorded=true → 计费已落、仅后续统计/记录失败，勿重复补账
       logger.error(
@@ -2464,6 +2476,9 @@ class ApiKeyService {
     let costRecordedWithDetails = false
     try {
       const finalizedRequestMeta = finalizeRequestDetailMeta(requestMeta)
+      if (finalizedRequestMeta?.billingModel) {
+        model = CostCalculator.resolveBillingModel(model, finalizedRequestMeta.billingModel)
+      }
       // OpenAI 档位：本路径调用方目前多为 Claude/Droid，一般不传；若 requestMeta 带了则参与计费与落盘
       const serviceTier =
         typeof finalizedRequestMeta?.serviceTier === 'string' && finalizedRequestMeta.serviceTier.trim()
@@ -2737,6 +2752,7 @@ class ApiKeyService {
         protocolTerminal: finalizedRequestMeta?.protocolTerminal,
       })
       usageRecord.billingAudit = billingAudit
+      reportBilling(keyId, finalizedRequestMeta, usageRecord)
       await redis.addUsageRecord(keyId, usageRecord)
       recordRequestUsageSummary(requestMeta, usageRecord)
       this._captureRequestDetail(keyId, { ...usageRecord, billingAudit }, finalizedRequestMeta).catch(
@@ -2781,6 +2797,12 @@ class ApiKeyService {
 
       return { realCost: realCostWithDetails, ratedCost: ratedCostWithDetails }
     } catch (error) {
+      reportBilling(
+        keyId,
+        requestMeta,
+        { model, accountId, accountType },
+        costRecordedWithDetails ? '计费已记录，后续统计失败' : '计费写入失败，需核账',
+      )
       // 同 recordUsage：costRecorded=false 需按本日志金额补账；=true 计费已落勿重复补账
       logger.error(
         `Failed to record usage (billing-critical): key=${keyId} model=${model} realCost=${realCostWithDetails} ratedCost=${ratedCostWithDetails} costRecorded=${costRecordedWithDetails}`,

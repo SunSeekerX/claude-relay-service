@@ -102,6 +102,21 @@ const handleGeminiUpstreamError = async (
  * @param {object} options - 额外选项 { stream: boolean, listModels: boolean }
  * @returns {string} 完整的 API URL
  */
+const observeGeminiFrame = (req, frame) => {
+  const data = frame?.response ?? frame
+  if (data?.error) {
+    req._crsProtocolTerminal = 'error'
+  } else if (req._crsProtocolTerminal !== 'error' && Array.isArray(data?.candidates)) {
+    const end = data.candidates.find((item) => item?.finishReason && item.finishReason !== 'FINISH_REASON_UNSPECIFIED')
+    if (end) {
+      req._crsProtocolTerminal = end.finishReason
+    }
+  }
+  if (data?.usageMetadata) {
+    req._opsReportedUsage = data.usageMetadata
+  }
+}
+
 export const buildGeminiApiUrl = (baseUrl, model, action, apiKey, options = {}) => {
   const { stream = false, listModels = false } = options
 
@@ -598,6 +613,7 @@ export const handleMessages = async (req, res) => {
       const captureUsage = (events) => {
         for (const event of events) {
           if (event.type === 'data' && event.data && typeof event.data === 'object') {
+            observeGeminiFrame(req, event.data)
             totalUsage = mergeGeminiUsage(totalUsage, event.data.usageMetadata ?? event.data.response?.usageMetadata)
           }
         }
@@ -1930,6 +1946,7 @@ export const handleStreamGenerateContent = async (req, res) => {
               let extractedUsage = null
 
               if (parsed.type === 'data') {
+                observeGeminiFrame(req, parsed.data)
                 if (parsed.data.response?.usageMetadata) {
                   extractedUsage = parsed.data.response.usageMetadata
                 } else if (parsed.data.usageMetadata) {
@@ -2592,6 +2609,7 @@ export const handleStandardStreamGenerateContent = async (req, res) => {
       } else {
         try {
           parsed = JSON.parse(dataPayload)
+          observeGeminiFrame(req, parsed)
 
           if (parsed.usageMetadata) {
             totalUsage = mergeGeminiUsage(totalUsage, parsed.usageMetadata)

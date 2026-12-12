@@ -26,6 +26,14 @@ jest.unstable_mockModule('../src/modules/relay/relay_request_detail_service.js',
 const { createResponsesWsBilling } =
   await import('../src/modules/relay/relay_responses_ws_billing.js')
 
+const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
+pricingService.pricingData = Object.fromEntries(
+  ['gpt-test', 'gpt-a', 'gpt-b', 'gpt-original', 'gpt-other', 'grok-test'].map((id) => [
+    id,
+    { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 },
+  ]),
+)
+
 const makeBilling = () => {
   const billing = createResponsesWsBilling({
     req: { url: '/v1/responses', headers: {}, requestStartedAt: Date.now() },
@@ -64,6 +72,42 @@ beforeEach(() => {
 })
 
 describe('Responses WebSocket admission and settlement', () => {
+  it('rejects deferred generation and releases an unpriced turn before dispatch', async () => {
+    const billing = makeBilling()
+    for (const event of [{ background: true }, { response: { background: true } }]) {
+      await expect(admit(billing, event)).rejects.toMatchObject({ statusCode: 400, param: 'background' })
+    }
+    expect(acquireWsTurnConcurrency).not.toHaveBeenCalled()
+    await expect(admit(billing, { model: 'unpriced-test' })).rejects.toMatchObject({
+      code: 'model_pricing_unavailable',
+    })
+    expect(billing.hasActiveTurns()).toBe(false)
+    expect(releases[0]).toHaveBeenCalledTimes(1)
+    expect(recordUsage).not.toHaveBeenCalled()
+    await billing.close()
+  })
+
+  it('keeps the last configuration effort within the matching continuation and model', async () => {
+    const billing = makeBilling()
+    const input = [{ type: 'configuration_update', reasoning: { effort: 'disabled' } }]
+    for (const [id, extra] of [
+      ['a', { input }],
+      ['b', { previous_response_id: 'a' }],
+      ['c', {}],
+    ]) {
+      await admit(billing, { reasoning: { effort: 'low' }, ...extra })
+      emit(billing, 'response.created', id)
+      emit(billing, 'response.completed', id, null, { usage: { input_tokens: 1, output_tokens: 1 } })
+      await billing.flush()
+    }
+    const bodies = recordUsage.mock.calls.map((c) => c[6].requestBody)
+    expect(bodies.map((b) => b.input?.[0].reasoning.effort ?? b.reasoning?.effort)).toEqual([
+      'disabled',
+      'disabled',
+      'low',
+    ])
+    await billing.close()
+  })
   it('limits Azure to one active turn and rejects lane multiplexing', async () => {
     const billing = createResponsesWsBilling({
       req: { url: '/azure/responses', headers: {} },

@@ -93,7 +93,16 @@ const convertMessages = (messages) => {
         })
       }
       if (parts.length) {
-        contents.push({ role: 'model', parts })
+        const previous = contents.at(-1)
+        if (
+          previous?.role === 'model' &&
+          previous.parts.at(-1)?.functionCall &&
+          parts.every((part) => part.functionCall)
+        ) {
+          previous.parts.push(...parts)
+        } else {
+          contents.push({ role: 'model', parts })
+        }
       }
     } else if (message.role === 'tool') {
       const part = toolResponse(message, names)
@@ -108,6 +117,27 @@ const convertMessages = (messages) => {
     } else {
       throw invalidRequest(`Unsupported message role: ${message.role}`)
     }
+  }
+  // 并行函数可能乱序完成。保留原始签名和调用顺序，仅按 ID 重排完整的结果轮次。
+  for (let index = 1; index < contents.length; index++) {
+    const results = contents[index]
+    if (!results.parts[0]?.functionResponse) {
+      continue
+    }
+    const calls = contents[index - 1].parts.filter((part) => part.functionCall)
+    if (calls.length <= 1 && results.parts.length === 1) {
+      continue
+    }
+    const byId = new Map(results.parts.map((part) => [part.functionResponse.id, part]))
+    const ids = calls.map((part) => part.functionCall.id)
+    if (
+      ids.length !== results.parts.length ||
+      new Set(ids).size !== ids.length ||
+      !ids.every((id) => id && byId.has(id))
+    ) {
+      throw invalidRequest('Parallel Gemini tool results must match each call ID exactly once')
+    }
+    results.parts = ids.map((id) => byId.get(id))
   }
   return {
     contents: ensureThoughtSignaturesOnContents(contents),

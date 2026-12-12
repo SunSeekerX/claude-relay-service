@@ -22,6 +22,9 @@ import { buildClientError, extractSafeMessage, summarizeErrorForLog } from '../.
 import { sanitizeOpenAICapacityShedForClient, rewriteCapacityShedSseFrame } from './relay_openai_capacity_shed.js'
 import { applyOpenAIServiceTierAlias } from './relay_openai_compact_v2.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
+import { normalizeCodexEfforts } from './relay_codex_models_manifest.js'
+import { rejectResponsesBackground } from './relay_responses_configuration.js'
+import { admitHttpModel } from './relay_pricing_admission.js'
 import { extractMultipartFormField, rewriteMultipartFormField } from './relay_multipart_form_field.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
 import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
@@ -228,7 +231,12 @@ class OpenAIResponsesRelayService {
           mapped,
         })
       }
+      if (/\/responses\/?$/.test(targetPath)) {
+        rejectResponsesBackground(outboundBody)
+        normalizeCodexEfforts(outboundBody, requestedModelName)
+      }
       await assertOutboundModelAccess(apiKeyData, outboundBody?.model, 'openai-responses')
+      admitHttpModel(req, outboundBody?.model, requestedModelName)
 
       // 配置请求选项
       const requestOptions = {
@@ -455,6 +463,11 @@ class OpenAIResponsesRelayService {
           console.error(releaseError)
         }
         concurrencyAcquired = false
+      }
+      if (error.code === 'model_pricing_unavailable' || error.param === 'background') {
+        return res.status(400).json({
+          error: { type: 'invalid_request_error', code: error.code, param: error.param, message: error.message },
+        })
       }
       // 客户端断开导致的主动 abort 不是代理/上游故障，先拦截再 report，否则会污染代理健康与错误日志
       if (error.name === 'AbortError' || error.name === 'CanceledError' || error.code === 'ERR_CANCELED') {
@@ -1123,6 +1136,7 @@ class OpenAIResponsesRelayService {
           mapped,
         })
         await assertOutboundModelAccess(apiKeyData, outboundBody?.model, 'openai-responses')
+        admitHttpModel(req, outboundBody.model ?? 'text-embedding-3-small', requestedModelName)
       }
 
       const proxyResolution = proxyResolver.resolveAgent(fullAccount, 'openai-responses')
@@ -1300,6 +1314,7 @@ class OpenAIResponsesRelayService {
           mapped: outboundModel !== requestedModelName,
         })
         await assertOutboundModelAccess(apiKeyData, aliasBody.model, 'openai-responses')
+        admitHttpModel(req, aliasBody.model ? aliasBody.model : 'whisper-1', requestedModelName)
         if (aliasBody.model && aliasBody.model !== requestedModelName) {
           requestData = rewriteMultipartFormField(req.rawBody, 'model', aliasBody.model, {
             contentType: multipartContentType,
@@ -1325,6 +1340,9 @@ class OpenAIResponsesRelayService {
           mapped,
         })
         await assertOutboundModelAccess(apiKeyData, requestData.model, 'openai-responses')
+        if (!req.path.endsWith('/moderations')) {
+          admitHttpModel(req, requestData.model ?? 'whisper-1', requestedModelName)
+        }
         // 显式保留 reasoning 字段（即使别名/映射路径以后再加字段剥离也不会默丢）
         if (req.body && typeof req.body === 'object') {
           if (Object.prototype.hasOwnProperty.call(req.body, 'reasoning')) {

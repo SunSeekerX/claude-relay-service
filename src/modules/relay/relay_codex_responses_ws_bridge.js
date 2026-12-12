@@ -38,6 +38,10 @@ import { repairResponsesToolCallsInBody } from './relay_codex_responses_ws_tool_
 import { sanitizeOpenAICapacityShedForClient } from './relay_openai_capacity_shed.js'
 import { applyOpenAIServiceTierAlias } from './relay_openai_compact_v2.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
+import { normalizeCodexEfforts } from './relay_codex_models_manifest.js'
+import { lastResponsesEffortUpdate, rejectResponsesBackground } from './relay_responses_configuration.js'
+import { admitHttpModel } from './relay_pricing_admission.js'
+import { opsBuffer } from './relay_ops_metrics.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
 import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
 import {
@@ -145,7 +149,7 @@ export const sanitizeUpstreamBodyForDetail = (body) => {
   }
 }
 
-export const rewriteClientWsTextForUpstream = (text) => {
+export const rewriteClientWsTextForUpstream = (text, inheritedModel) => {
   if (typeof text !== 'string' || !text.trim()) {
     return text
   }
@@ -162,6 +166,12 @@ export const rewriteClientWsTextForUpstream = (text) => {
   if (type !== 'response.create' && type !== 'response.append') {
     return text
   }
+  const effortModel =
+    message.response?.model ??
+    message.model ??
+    inheritedModel?.(message.stream_id ?? message.response?.stream_id ?? null)
+  normalizeCodexEfforts(message, effortModel)
+  normalizeCodexEfforts(message.response, effortModel)
   // 顶层 model 或 response.model
   if (typeof message.model === 'string') {
     const body = { model: message.model }
@@ -283,6 +293,7 @@ export const buildHttpResponsesBodyFromWsMessage = (message, state) => {
   const source =
     message.response && typeof message.response === 'object' ? { ...message, ...message.response } : message
   const model = source.model ?? state.model
+  rejectResponsesBackground(source)
   if (!model) {
     throw Object.assign(new Error('Missing model in response.create'), { statusCode: 400 })
   }
@@ -340,6 +351,7 @@ export const buildHttpResponsesBodyFromWsMessage = (message, state) => {
   }
   applyOpenAIServiceTierAlias(body)
   applyOpenAIPublicModelAlias(body)
+  normalizeCodexEfforts(body)
   // DEC_20260904_174000 bootstrap 必须先于 repair，否则 delegation/automation 被丢弃
   return repairResponsesToolCallsInBody(normalizeCodexBootstrapBody(body).body)
 }
@@ -606,6 +618,9 @@ const relayOneHttpTurn = async ({
       }
       const { data } = event
       upstreamState.observe(data)
+      if (data?.delta && reqMeta && !Number.isFinite(reqMeta.firstTokenMs)) {
+        reqMeta.firstTokenMs = Date.now() - reqMeta.requestStartedAt
+      }
       actualModel = upstreamState.model
       if (data.response?.usage) {
         usagePayload = extractUsageFromCompleted(data)
@@ -638,6 +653,17 @@ const relayOneHttpTurn = async ({
   }
   const hadTerminal = Boolean(upstreamState.terminalType)
   const result = upstreamState.finish(streamError)
+  if (reqMeta) {
+    reqMeta._opsResult = {
+      status: result.statusCode,
+      code: result.errorCode,
+      terminal: upstreamState.terminalType,
+      model: actualModel,
+      hasUsage: Boolean(usagePayload),
+      inputTokens: usagePayload?.input_tokens,
+      outputTokens: usagePayload?.output_tokens,
+    }
+  }
   const terminalFailed = !['response.completed', 'response.done'].includes(upstreamState.terminalType)
   if (!hadTerminal && result.clientError) {
     sendText(JSON.stringify(result.clientError))
@@ -671,7 +697,12 @@ const relayOneHttpTurn = async ({
             .update([apiKeyData.id, accountId, completedId ?? reqMeta.requestId].join(':'))
             .digest('hex'),
           billingUsage: usagePayload,
-          requestBody: { wsBridge: true, model: actualModel, serviceTier: effectiveTier },
+          requestBody: {
+            wsBridge: true,
+            model: actualModel,
+            serviceTier: effectiveTier,
+            reasoning: { effort: lastResponsesEffortUpdate(body.input) ?? body.reasoning?.effort },
+          },
         }),
       )
       usageRecorded = true
@@ -776,6 +807,7 @@ const runOneTurn = async (args) => {
   if (args.body.generate === false) {
     return relayOneHttpTurn({ ...args, reqMeta })
   }
+  admitHttpModel(reqMeta, args.body.model)
   const lease = await acquireWsTurnConcurrency(auth.keyData)
   if (!lease.ok) {
     throw Object.assign(new Error(lease.message), { statusCode: lease.status, code: lease.code })
@@ -788,9 +820,28 @@ const runOneTurn = async (args) => {
       args.apiKeyData.openaiAccountId,
     )
     reqMeta.apiKey = auth.keyData
-    return await relayOneHttpTurn({ ...args, reqMeta })
+    const outcome = await relayOneHttpTurn({ ...args, reqMeta })
+    if (!reqMeta._opsResult) {
+      reqMeta._opsResult = { status: outcome?.status ?? 502, code: 'upstream_error' }
+    }
+    return outcome
   } finally {
     await lease.release()
+    if (reqMeta._opsResult) {
+      opsBuffer.observe({
+        transport: 'ws',
+        stream: true,
+        keyId: auth.keyData.id,
+        requestId: reqMeta.requestId,
+        model: args.body.model,
+        platform: args.accountType ?? 'openai',
+        account: args.accountId,
+        route: auth.keyData._relayRoute?.code ?? '默认',
+        durationMs: Date.now() - reqMeta.requestStartedAt,
+        firstTokenMs: reqMeta.firstTokenMs,
+        ...reqMeta._opsResult,
+      })
+    }
   }
 }
 
@@ -886,7 +937,9 @@ export const createHttpBridgeLanes = ({
               statusCode: 400,
             })
           }
-          if (parent) lane.state = { ...parent.state, inputItems: [...parent.state.inputItems] }
+          if (parent) {
+            lane.state = { ...parent.state, inputItems: [...parent.state.inputItems] }
+          }
         }
         const oldId = lane.state.lastResponseId
         const body = buildBody(message, lane.state)
@@ -1145,12 +1198,12 @@ export const handleResponsesWebSocketLazyPassthrough = async (
         if (closed) {
           return
         }
-        await beforeClientText?.(text)
+        const admission = await beforeClientText?.(text)
         if (closed) {
           return
         }
         onClientTextMessage?.(text)
-        upstreamSocket.write(encodeWsClientText(rewriteClientWsTextForUpstream(text)))
+        upstreamSocket.write(encodeWsClientText(rewriteClientWsTextForUpstream(text, () => admission?.model)))
       })
       .catch((error) => {
         logger.error('WebSocket request rejected', error)

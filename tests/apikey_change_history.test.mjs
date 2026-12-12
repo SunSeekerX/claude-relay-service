@@ -392,19 +392,8 @@ const createFakeRedisClient = () => {
         return ['OK', String(currentLimit), String(newLimit), String(actualDeducted)]
       }
       if (script === RedisLua.payment.casStatus) {
-        assert.equal(numKeys, 4)
-        const [
-          orderKey,
-          expectedIdxKey,
-          nextIdxKey,
-          pendingIdxKey,
-          expected,
-          next,
-          updatedAt,
-          createdScore,
-          orderId,
-          ...extra
-        ] = args
+        const [orderKey, expectedIdxKey, nextIdxKey, pendingIdxKey, versionKey, dailyKey] = args.slice(0, numKeys)
+        const [expected, next, updatedAt, createdScore, orderId, apiKeyId, ttl, ...extra] = args.slice(numKeys)
         const hash = hashes.get(orderKey)
         if (!hash || hash.size === 0) {
           return -1
@@ -412,6 +401,13 @@ const createFakeRedisClient = () => {
         if (hash.get('status') !== expected) {
           return 0
         }
+        assert.equal(versionKey, RedisKeys.payment.orderSummaryVersion)
+        if (next === 'paid') {
+          assert.equal(apiKeyId, hash.get('apiKeyId'))
+          assert.equal(Number(ttl), TTL.dailyRecharge)
+          strings.set(dailyKey, String(Number(strings.get(dailyKey) ?? 0) + Number(hash.get('payAmount'))))
+        }
+        strings.set(versionKey, String(Number(strings.get(versionKey) ?? 0) + 1))
         hash.set('status', String(next))
         hash.set('updatedAt', String(updatedAt))
         for (let i = 0; i < extra.length; i += 2) {

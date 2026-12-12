@@ -1,3 +1,24 @@
+export const lastResponsesEffortUpdate = (input) =>
+  Array.isArray(input)
+    ? input.findLast(
+        (item) =>
+          item?.type === 'configuration_update' &&
+          typeof item.reasoning?.effort === 'string' &&
+          item.reasoning.effort.trim(),
+      )?.reasoning.effort
+    : undefined
+
+export const rejectResponsesBackground = (body) => {
+  // DEC_20261212_170501 Responses 后台生成在可持续跟踪和结算之前明确拒绝。
+  if (body?.background === true) {
+    throw Object.assign(new Error('Background Responses are unavailable. Omit background or set it to false.'), {
+      statusCode: 400,
+      code: 'unsupported_parameter',
+      param: 'background',
+    })
+  }
+}
+
 // Targets without durable configuration items receive the final effective settings.
 export const resolveResponsesConfiguration = (source) => {
   if (!Array.isArray(source.input)) {
@@ -12,7 +33,11 @@ export const resolveResponsesConfiguration = (source) => {
     }
     if (item.reasoning !== undefined) {
       const effort = item.reasoning?.effort
-      if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
+      if (
+        !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'disabled'].includes(
+          effort,
+        )
+      ) {
         throw Object.assign(new Error('Unsupported configuration_update reasoning effort'), {
           statusCode: 400,
           code: 'unsupported_parameter',

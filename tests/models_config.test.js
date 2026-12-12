@@ -1,4 +1,4 @@
-import { CLAUDE_MODELS } from '../config/models.js'
+import { CLAUDE_MODELS, OPENAI_MODELS } from '../config/models.js'
 
 describe('models config', () => {
   it('每个 Claude 模型项都是非空的 {value, label} 结构', () => {
@@ -12,9 +12,14 @@ describe('models config', () => {
     }
   })
 
-  it('下拉以最新旗舰 Claude Opus 4.8 打头', () => {
-    // 仅断言"领头旗舰"这个有意义的排序意图，不锁具体第几位——
-    // 旧断言"Sonnet 4.6 排第二"在头部加入 Opus 4.8/4.6 后失效，属脆弱断言，已改稳健。
-    expect(CLAUDE_MODELS[0]).toEqual({ value: 'claude-opus-4-8', label: 'Claude Opus 4.8' })
+  it('Claude 列表保留当前首项和已有 Opus 选项', () => {
+    expect(CLAUDE_MODELS[0]).toEqual({ value: 'claude-fable-5-2', label: 'Claude Fable 5.2' })
+    expect(CLAUDE_MODELS).toContainEqual({ value: 'claude-opus-4-8', label: 'Claude Opus 4.8' })
+  })
+
+  it('OpenAI 预置选择包含新一批 Codex 型号', () => {
+    expect(OPENAI_MODELS.map((model) => model.value)).toEqual(
+      expect.arrayContaining(['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra']),
+    )
   })
 })

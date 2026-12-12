@@ -1,6 +1,7 @@
 import { getRequestTimings, normalizeRequestTimings } from '../../common/request_timing.js'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
 import { projectUpstreamUsage } from '../pricing/pricing_billing_audit.js'
+import { lastResponsesEffortUpdate } from './relay_responses_configuration.js'
 
 const SENSITIVE_KEY_PATTERN =
   /(authorization|proxy-authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|cookie|set-cookie|client_secret|private[_-]?key|proxy)/i
@@ -126,6 +127,10 @@ const summarizeToolEntry = (value) => {
 }
 
 const extractOpenAIReasoningInfo = (payload) => {
+  const updated = normalizeNonEmptyString(lastResponsesEffortUpdate(payload?.input))
+  if (updated) {
+    return createReasoningInfo(updated, 'configuration_update.reasoning.effort')
+  }
   const effort = normalizeNonEmptyString(payload?.reasoning?.effort)
   if (effort) {
     return createReasoningInfo(effort, 'reasoning.effort')
@@ -539,6 +544,7 @@ export const createRequestDetailMeta = (req, overrides = {}) => {
 
   const firstTokenMsOverride = toFiniteNumber(overrides.firstTokenMs)
   const meta = {
+    billingModel: overrides.billingModel ?? req?._crsBillingModel ?? null,
     routeBilling: req?.apiKey?._relayRoute
       ? {
           groupId: req.apiKey._relayRoute.binding.startsWith('group:') ? req.apiKey._relayRoute.binding.slice(6) : null,

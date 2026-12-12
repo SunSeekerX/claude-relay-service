@@ -1,84 +1,31 @@
-import fs from 'node:fs'
-import path from 'node:path'
-import { createRequire } from 'node:module'
-const require = createRequire(import.meta.url)
-
-/**
- * PricingService 长上下文计费测试
- *
- * 根据 Anthropic 官方定价页面（https://platform.claude.com/docs/en/about-claude/pricing）：
- * - 所有 Claude 模型均为统一价格，无论上下文长度如何（1M token 内无额外加价）
- * - Fast Mode 倍率仍适用（Opus 4.6）
- * - 非 Claude 模型的 200K+ 分层计费逻辑仍保留
- */
-
-// Mock logger to avoid console output during tests
-jest.mock('../src/common/logger.js', () => ({
-  api: jest.fn(),
-  warn: jest.fn(),
-  error: jest.fn(),
-  info: jest.fn(),
-  debug: jest.fn(),
-  success: jest.fn(),
-  database: jest.fn(),
-  security: jest.fn()
+import { jest } from '@jest/globals'
+jest.unstable_mockModule('../src/common/logger.js', () => ({ logger: new Proxy({}, { get: () => jest.fn() }) }))
+jest.unstable_mockModule('../src/modules/pricing/pricing_model_service.js', () => ({
+  modelService: { getInternalBillingModel: () => null },
 }))
-
-// Mock fs to control pricing data
-jest.mock('fs', () => {
-  const actual = jest.requireActual('fs')
-  return {
-    ...actual,
-    existsSync: jest.fn(),
-    readFileSync: jest.fn(),
-    writeFileSync: jest.fn(),
-    mkdirSync: jest.fn(),
-    statSync: jest.fn(),
-    watchFile: jest.fn(),
-    unwatchFile: jest.fn()
-  }
-})
-
+const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
 describe('PricingService - Long Context Pricing', () => {
-  let pricingService
-
-  // 使用真实的 model_pricing.json 数据（优先 data/，fallback 到 resources/）
-  const realFs = jest.requireActual('fs')
-  const primaryPath = path.join(process.cwd(), 'data', 'model_pricing.json')
-  const fallbackPath = path.join(
-    process.cwd(),
-    'resources',
-    'model-pricing',
-    'model_prices_and_context_window.json'
-  )
-  const pricingFilePath = realFs.existsSync(primaryPath) ? primaryPath : fallbackPath
-  const pricingData = JSON.parse(realFs.readFileSync(pricingFilePath, 'utf8'))
-
+  // 固定费率和 Fast 倍率，避免已下线模型从动态价格文件消失后改变测试条件。
+  const sonnet = {
+    litellm_provider: 'anthropic',
+    input_cost_per_token: 3e-6,
+    output_cost_per_token: 15e-6,
+    cache_creation_input_token_cost: 3.75e-6,
+    cache_read_input_token_cost: 3e-7,
+  }
+  const pricingData = {
+    'claude-sonnet-4-20250514': sonnet,
+    'claude-sonnet-4-5': sonnet,
+    'claude-sonnet-4-6': sonnet,
+    'claude-opus-4-6': {
+      litellm_provider: 'anthropic',
+      input_cost_per_token: 5e-6,
+      output_cost_per_token: 25e-6,
+      provider_specific_entry: { fast: 6 },
+    },
+  }
   beforeEach(() => {
-    // 清除缓存的模块
-    jest.resetModules()
-
-    // 配置 fs mock（防止 pricingService 初始化时的文件副作用）
-    fs.existsSync.mockReturnValue(true)
-    fs.readFileSync.mockReturnValue(JSON.stringify(pricingData))
-    fs.statSync.mockReturnValue({ mtime: new Date(), mtimeMs: Date.now() })
-    fs.watchFile.mockImplementation(() => {})
-    fs.unwatchFile.mockImplementation(() => {})
-
-    // 重新加载 pricingService
-    pricingService = require('../src/modules/pricing/pricing_service.js')
-
-    // 直接设置真实价格数据（绕过网络初始化）
     pricingService.pricingData = pricingData
-    pricingService.lastUpdated = new Date()
-  })
-
-  afterEach(() => {
-    // 清理定时器
-    if (pricingService.cleanup) {
-      pricingService.cleanup()
-    }
-    jest.clearAllMocks()
   })
 
   describe('Claude 模型平坦计费（无 200K+ 加价）', () => {

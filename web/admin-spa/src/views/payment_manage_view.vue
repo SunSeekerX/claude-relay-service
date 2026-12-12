@@ -359,6 +359,7 @@
               v-model="orderDateRange"
               class="w-full"
               clearable
+              inclusive-end-minute
               presets="filter"
               size="sm"
               @update:model-value="reloadOrders"
@@ -946,7 +947,7 @@ import AppDialog from '@/components/common/app_dialog.vue'
 import AppPagination from '@/components/common/app_pagination.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { localDateTimeInputToISOString } from '@/libs/time'
+import { buildPaymentOrderQueryParams } from '@/libs/payment_order_query'
 import { copyText, showToast, formatDateTime } from '@/libs/tools'
 import {
   getPaymentConfigApi,
@@ -1366,20 +1367,14 @@ const formatMoney = (value) => {
   return Number.isFinite(num) ? num.toFixed(2) : '0.00'
 }
 
-const buildOrderQueryParams = (extra = {}) => {
-  const params = { ...extra }
-  if (orderStatus.value) params.status = orderStatus.value
-  if (orderPaymentType.value) params.paymentType = orderPaymentType.value
-  const keyword = orderSearch.value.trim()
-  if (keyword) params.search = keyword
-  if (Array.isArray(orderDateRange.value) && orderDateRange.value.length === 2) {
-    const startIso = localDateTimeInputToISOString(orderDateRange.value[0])
-    const endIso = localDateTimeInputToISOString(orderDateRange.value[1])
-    if (startIso) params.startTime = startIso
-    if (endIso) params.endTime = endIso
-  }
-  return params
-}
+const buildOrderQueryParams = (extra = {}) =>
+  buildPaymentOrderQueryParams({
+    status: orderStatus.value,
+    paymentType: orderPaymentType.value,
+    search: orderSearch.value,
+    dateRange: orderDateRange.value,
+    extra
+  })
 
 const loadOrders = async () => {
   const seq = ++orderReqSeq

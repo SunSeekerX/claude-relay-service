@@ -41,6 +41,14 @@ const getConfig = () => {
 export const TestPromptLimits = { templates: 100, promptCharacters: 32000, configBytes: 512 * 1024 }
 
 export const RedisKeys = {
+  relayOps: {
+    bucket: (grain, slot) => `relay:ops:${grain}:${slot}`,
+    feed: (kind) => `relay:ops:feed:${kind}`,
+    checks: 'relay:ops:checks',
+    settings: 'relay:ops:settings',
+    priceBaseline: 'relay:ops:prices',
+    pending: (account) => `relay:ops:pending:${account}`,
+  },
   responsesContext: {
     item: (scope, id) => `responses:context:${scope}:${id}`,
     index: (scope) => `responses:context_index:${scope}`,
@@ -467,6 +475,9 @@ export const RedisKeys = {
     orderIdxPending: 'payment:order:idx:pending',
     // 按状态倒序列表（score=createdAt），与 casStatus/save 同步维护；管理端 status 过滤走此索引
     orderIdxStatus: (status) => `payment:order:idx:status:${status}`,
+    // 无筛选订单列表汇总版本号与精确汇总缓存
+    orderSummaryVersion: 'payment:order:summary:version',
+    orderSummaryCache: 'payment:order:summary:cache',
     // 状态索引轮询游标（paid 卡单履约等公平扫描，防只扫最新 N 条饿死旧单）
     scanCursor: (name) => `payment:scan:cursor:${name}`,
     plan: (id) => `payment:plan:${id}`,
@@ -559,6 +570,10 @@ export const RedisKeys = {
 const DAY = 86400
 
 export const TTL = {
+  // DEC_20261212_182301 分钟统计一天、小时统计七天，异常和目录变更保留三十天。
+  relayOpsMinute: DAY,
+  relayOpsHour: DAY * 7,
+  relayOpsFeed: DAY * 30,
   apiKeyRotationRequest: 600,
   apiKeyRotationRate: 60,
   apiKeyHistoryReadRate: 60,
@@ -612,6 +627,7 @@ export const TTL = {
   waitTime: DAY,
   // —— 支付 ——
   paymentSession: 1800, // 30 分钟(滑动续期)
+  paymentOrderSummaryCache: 300, // 无筛选订单列表精确汇总缓存 5 分钟（数据版本变化时即时失效）
   // paymentAudit 历史曾 180 天 TTL；现审计与订单同属支付证据、不再 expire（见 paymentAudit.js）
   // 常量保留供兼容读，新写入不调用 expire
   paymentAudit: DAY * 180,
@@ -686,6 +702,11 @@ export const TTL = {
 // LIMITS — 集合容量上限(仅"真有裁剪动作"的)
 // ===
 export const LIMITS = {
+  relayOps: {
+    minute: 48, hour: 192, pending: 512, readBatch: 24, bufferMinutes: 5,
+    samples: 2000, incidents: 2500, changes: 500, checks: 150, priceModels: 3000,
+    eventsPerPage: 50, alertGroups: 200, details: 300, checksPerRun: 3,
+  },
   apiKeyQuickAdjustPresets: 20,
   apiKeyRotationAttempts: 3,
   apiKeyHistoryPage: 100,

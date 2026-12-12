@@ -192,6 +192,27 @@ export const effortToClaudeThinking = (effort, { supportsAdaptive = true, modelI
   }
 }
 
+// Responses 的 disabled 表示 Persistent，与 Claude thinking.disabled 含义不同。
+export const responsesEffortToClaudeThinking = (effort, modelId) => {
+  let level = effort
+  const model = normalizeClaudeModelId(modelId)
+  if (level === 'disabled' || level === 'persistent') {
+    // DEC_20261212_170655 Persistent 跨协议转换取目标默认档的上一档，最高档封顶。
+    if (/claude-(opus-5-5|haiku-5-5)(?![-.]?\d)/.test(model)) {
+      level = 'high'
+    } else if (getClaudeThinkingCapabilities(model).xhighEffort) {
+      level = 'xhigh'
+    } else if (/claude-opus-4-6/.test(model)) {
+      level = 'max'
+    } else {
+      level = 'high'
+    }
+  } else if (level === 'ultra') {
+    level = 'xhigh'
+  }
+  return effortToClaudeThinking(level, { modelId })
+}
+
 // Claude thinking → OpenAI reasoning_effort
 export const claudeThinkingToEffort = (thinking, outputConfig = null) => {
   if (!thinking || typeof thinking !== 'object') {

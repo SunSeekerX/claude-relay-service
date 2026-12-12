@@ -13,6 +13,9 @@ import { claudeRelayConfigService } from '../modules/relay/relay_claude_relay_co
 import { calculateWaitTimeStats } from '../common/stats_helper.js'
 import { isClaudeFamilyModel } from '../modules/relay/relay_model_helper.js'
 import { assertModelAccess, getRequestModels, modelAccessErrorBody } from '../modules/relay/relay_model_access.js'
+import { rejectResponsesBackground } from '../modules/relay/relay_responses_configuration.js'
+import { checkRelayPricing } from '../modules/relay/relay_pricing_admission.js'
+import { opsBuffer } from '../modules/relay/relay_ops_metrics.js'
 import { RedisKeys, TTL } from './redis_key.js'
 import { RedisLua } from './redis_lua.js'
 import { balanceLedger } from '../modules/payment/payment_balance_ledger.js'
@@ -550,6 +553,15 @@ export const authenticateApiKey = async (req, res, next) => {
     }
 
     const routeFormat = getRequestRouteFormat(req)
+    if (
+      req.method === 'POST' &&
+      (routeFormat || /\/(?:embeddings|images\/generations|audio\/speech)$/.test(req.path)) &&
+      !/count_tokens|countTokens|input_tokens/.test(req.path)
+    ) {
+      req._relayOpsKey = validation.keyData.id
+      req._relayOpsFormat = routeFormat
+      req._relayOpsRequested = req.body?.model ?? req.params?.modelName
+    }
     let relayRoute
     let discoveryRoutes = []
     try {
@@ -576,6 +588,16 @@ export const authenticateApiKey = async (req, res, next) => {
     }
 
     const tokenCountRequest = isTokenCountRequest(req)
+    if (req.method === 'POST' && routeFormat === 'openai-responses' && !tokenCountRequest) {
+      try {
+        rejectResponsesBackground(req.body)
+      } catch (error) {
+        req._relayOpsCode = 'background'
+        return res.status(400).json({
+          error: { type: 'invalid_request_error', code: error.code, param: error.param, message: error.message },
+        })
+      }
+    }
     const responsesTokenCount = /\/responses\/input_tokens\/?(?:\?.*)?$/.test(req.originalUrl ?? req.path ?? '')
     const skipKeyRestrictions = tokenCountRequest && !responsesTokenCount
     if (!skipKeyRestrictions) {
@@ -664,6 +686,22 @@ export const authenticateApiKey = async (req, res, next) => {
           logger.error('Error checking Claude Code restriction:', error)
           // 配置服务出错时不阻断请求
         }
+      }
+    }
+
+    if (!tokenCountRequest) {
+      try {
+        checkRelayPricing(req, routeFormat)
+      } catch (error) {
+        if (error.code !== 'model_pricing_unavailable') {
+          throw error
+        }
+        req._relayOpsCode = error.code
+        const payload = routeErrorBody(req, error.statusCode, error.message)
+        if (payload.error?.code === 'relay_route_error') {
+          payload.error.code = error.code
+        }
+        return res.status(error.statusCode).json(payload)
       }
     }
 
@@ -1430,7 +1468,9 @@ export const authenticateApiKey = async (req, res, next) => {
 
     // 将验证信息添加到请求对象（只包含必要信息）
     req.apiKey = {
+      _ops: {},
       id: validation.keyData.id,
+      billingMode: validation.keyData.billingMode,
       name: validation.keyData.name,
       tokenLimit: validation.keyData.tokenLimit,
       claudeAccountId: validation.keyData.claudeAccountId,
@@ -1462,6 +1502,7 @@ export const authenticateApiKey = async (req, res, next) => {
     }
     if (relayRoute) {
       req.apiKey = applyRouteBinding(req.apiKey, relayRoute)
+      req._relayOpsSelection = relayRoute.binding.startsWith('group:') ? '命名入口分组' : '命名入口指定账户'
     }
 
     // 分组额度 hold 请求结束兜底：选号成功但未计费/中途失败时 DEL hold，防单在途卡死
@@ -1559,10 +1600,13 @@ export const authenticateAdmin = async (req, res, next) => {
     }
 
     // 获取管理员会话（带超时处理）
+    let lookupTimer
     const adminSession = await Promise.race([
       redis.getSession(token),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Session lookup timeout')), 5000)),
-    ])
+      new Promise((_, reject) => {
+        lookupTimer = setTimeout(() => reject(new Error('Session lookup timeout')), 5000)
+      }),
+    ]).finally(() => clearTimeout(lookupTimer))
 
     await assertAdminSessionActive(token, adminSession, true)
     const now = new Date()
@@ -2072,6 +2116,33 @@ export const requestLogger = (req, res, next) => {
     }
 
     const streaming = req.body?.stream === true || String(res.get('Content-Type') ?? '').includes('text/event-stream')
+    if (req._relayOpsKey && (relayMeta.model || req._crsBillingModel || req._relayOpsCode || result || usage)) {
+      opsBuffer.observe({
+        requestId,
+        keyId: req._relayOpsKey,
+        model: relayMeta.model ?? req._crsBillingModel,
+        platform: relayMeta.accountType ?? req.apiKey?._relayRoute?.provider,
+        account: relayMeta.accountId,
+        route: req.apiKey?._relayRoute?.code ?? req.params?.routeCode ?? '默认',
+        requested: req._relayRouteModel?.requestedModel ?? req._relayOpsRequested ?? req.body?.model,
+        mapped: req._relayRouteModel?.mappedModel ?? req._crsRequestedModel,
+        selection: req.apiKey?._ops?.reason ?? req._relayOpsSelection,
+        format: req._relayOpsFormat,
+        status,
+        relayStatus: result?.statusCode,
+        terminal: relayMeta.protocolTerminal,
+        code: req._relayOpsCode ?? result?.errorCode,
+        disconnected: clientDisconnected,
+        stream: streaming,
+        hasUsage: Boolean(usage || result?.hasUsage || req._opsReportedUsage),
+        durationMs: duration,
+        firstTokenMs: req.firstTokenMs,
+        timings: meta.timings,
+        inputTokens: usage?.inputTokens ?? req._opsReportedUsage?.promptTokenCount,
+        outputTokens: usage?.outputTokens ?? req._opsReportedUsage?.candidatesTokenCount,
+        cost: usage?.cost,
+      })
+    }
     const waitMs = streaming ? req.firstTokenMs : duration
     if (waitMs > 5000) {
       const kind = streaming ? 'Slow first token' : 'Slow request'

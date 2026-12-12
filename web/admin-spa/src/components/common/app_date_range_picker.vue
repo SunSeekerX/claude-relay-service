@@ -3,8 +3,8 @@
     <!-- 触发条：不使用原生 datetime-local -->
     <button
       class="adr-trigger"
-      type="button"
       :disabled="disabled"
+      type="button"
       @click="toggleOpen"
     >
       <i class="adr-icon i-lucide-calendar-heart" />
@@ -82,8 +82,8 @@
                 'is-in': cell.isIn,
                 'is-disabled': cell.disabled
               }"
-              type="button"
               :disabled="cell.disabled"
+              type="button"
               @click="pickDay(cell)"
             >
               {{ cell.day }}
@@ -143,7 +143,7 @@
 
       <div class="adr-foot">
         <button class="adr-btn ghost" type="button" @click="open = false">取消</button>
-        <button class="adr-btn primary" type="button" :disabled="!canApply" @click="applyDraft">
+        <button class="adr-btn primary" :disabled="!canApply" type="button" @click="applyDraft">
           确定
         </button>
       </div>
@@ -159,6 +159,7 @@ import CustomDropdown from '@/components/common/custom_dropdown.vue'
 import dayjs from 'dayjs'
 import {
   buildDateRangePreset,
+  buildInclusiveMinuteDateRangePreset,
   DEFAULT_DATE_RANGE_PRESETS,
   SIMPLE_DATE_RANGE_PRESETS,
   toStoreDateTime
@@ -196,6 +197,11 @@ const props = defineProps({
   min: {
     type: [String, Date, null],
     default: null
+  },
+  // 范围模式下将结束时间按完整结束分钟（:59）输出，统一预设与重开确认/手选语义（仅按需开启，不全局改变其他场景精度）
+  inclusiveEndMinute: {
+    type: Boolean,
+    default: false
   }
 })
 
@@ -435,7 +441,8 @@ const applyDraft = () => {
   if (minDayjs.value && start.isBefore(minDayjs.value)) {
     return
   }
-  emitRange(toStoreDateTime(start), toStoreDateTime(end))
+  const finalEnd = props.inclusiveEndMinute ? end.second(59).millisecond(999) : end
+  emitRange(toStoreDateTime(start), toStoreDateTime(finalEnd))
   open.value = false
 }
 
@@ -452,7 +459,9 @@ const applyPreset = (key) => {
     open.value = false
     return
   }
-  const built = buildDateRangePreset(key)
+  const built = props.inclusiveEndMinute
+    ? buildInclusiveMinuteDateRangePreset(key)
+    : buildDateRangePreset(key)
   if (!built) return
   emitRange(built[0], built[1])
   // 同步草稿，便于再微调

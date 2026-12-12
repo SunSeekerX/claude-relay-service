@@ -47,8 +47,20 @@ test.each([
     const req = { body: { model: 'public-fast' }, apiKey: key }
     applyRouteModel(req, { setHeader: () => {} }, route)
     expect(req.body.model).toBe('account-fast')
-    await expect(service.relayRequest(req.body, key, null, null, {}, account.id)).rejects.toMatchObject({ statusCode: 403, code: 'model_not_allowed' })
-    await expect(service.relayStreamRequestWithUsageCapture(req.body, key, null, {}, null, account.id)).rejects.toMatchObject({ statusCode: 403, code: 'model_not_allowed' })
+    await expect(service.relayRequest(req.body, key, null, null, {}, account.id)).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'model_not_allowed',
+    })
+    await expect(
+      service.relayStreamRequestWithUsageCapture(
+        req.body,
+        key,
+        Object.assign(new EventEmitter(), { req }),
+        {},
+        null,
+        account.id,
+      ),
+    ).rejects.toMatchObject({ statusCode: 403, code: 'model_not_allowed' })
   }
   expect(network).not.toHaveBeenCalled()
   expect(markUnavailable).not.toHaveBeenCalled()

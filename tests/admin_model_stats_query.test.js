@@ -8,7 +8,7 @@ const resolveModelStatsCost = jest.fn((stats) => ({
   costs: { total: stats.ratedCostMicro / 1e6 },
   formatted: { total: String(stats.ratedCostMicro / 1e6) },
   pricing: {},
-  source: 'fixture'
+  source: 'fixture',
 }))
 const redis = { getGlobalModelUsage, getDateStringInTimezone, getDateInTimezone }
 const mocks = {
@@ -17,7 +17,7 @@ const mocks = {
   '../src/common/logger.js': { logger: new Proxy({}, { get: () => jest.fn() }) },
   '../src/modules/apikey/apikey_service.js': { apiKeyService: {} },
   '../src/modules/pricing/pricing_cost_calculator.js': {
-    CostCalculator: { resolveModelStatsCost }
+    CostCalculator: { resolveModelStatsCost, formatCost: String },
   },
   '../src/modules/account/account_claude_service.js': { claudeAccountService: {} },
   '../src/modules/account/account_claude_console_service.js': { claudeConsoleAccountService: {} },
@@ -27,10 +27,10 @@ const mocks = {
   '../src/modules/account/account_droid_service.js': { droidAccountService: {} },
   '../src/modules/account/account_grok_service.js': { grokAccountService: {} },
   '../src/modules/account/account_openai_responses_service.js': {
-    openaiResponsesAccountService: {}
+    openaiResponsesAccountService: {},
   },
   '../src/modules/account/account_azure_openai_service.js': {},
-  '../src/modules/relay/relay_upstream_error_helper.js': {}
+  '../src/modules/relay/relay_upstream_error_helper.js': {},
 }
 for (const [name, exports] of Object.entries(mocks)) {
   jest.unstable_mockModule(name, () => exports)
@@ -61,10 +61,7 @@ it.each(['daily', 'monthly'])('selects the %s index for the default period', asy
   expect(response.body).toMatchObject({ code: 200, data: [] })
   const date = getDateInTimezone()
   const month = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`
-  expect(getGlobalModelUsage).toHaveBeenCalledWith(
-    period,
-    period === 'daily' ? getDateStringInTimezone() : month
-  )
+  expect(getGlobalModelUsage).toHaveBeenCalledWith(period, period === 'daily' ? getDateStringInTimezone() : month)
 })
 
 it('aggregates custom days including empty days with the existing usage and cost contracts', async () => {
@@ -85,20 +82,20 @@ it('aggregates custom days including empty days with the existing usage and cost
               ephemeral1hTokens: '2',
               ratedCostMicro: '5',
               realCostMicro: '7',
-              costedRequests: '2'
-            }
-          }
-        ]
+              costedRequests: '2',
+            },
+          },
+        ],
   )
   const response = await requestStats({
     period: 'monthly',
     startDate: '2026-10-11',
-    endDate: '2026-10-13'
+    endDate: '2026-10-13',
   })
   expect(getGlobalModelUsage.mock.calls).toEqual([
     ['daily', '2026-10-11'],
     ['daily', '2026-10-12'],
-    ['daily', '2026-10-13']
+    ['daily', '2026-10-13'],
   ])
   expect(response.body.data).toHaveLength(1)
   expect(response.body.data[0]).toMatchObject({
@@ -112,22 +109,23 @@ it('aggregates custom days including empty days with the existing usage and cost
     allTokens: 52,
     usage: { totalTokens: 52 },
     costs: { total: 0.00001 },
-    costSource: 'fixture'
+    costSource: 'fixture',
   })
+  expect(resolveModelStatsCost).toHaveBeenCalledTimes(2)
   expect(resolveModelStatsCost).toHaveBeenCalledWith(
     expect.objectContaining({
-      realCostMicro: 14,
-      ratedCostMicro: 10,
-      ephemeral5mTokens: 2,
-      ephemeral1hTokens: 4
+      realCostMicro: '7',
+      ratedCostMicro: '5',
+      ephemeral5mTokens: '1',
+      ephemeral1hTokens: '2',
     }),
-    'claude-test'
+    'claude-test',
   )
 })
 
 it.each([
   { startDate: '2026-10-13', endDate: '2026-10-12' },
-  { startDate: '2025-01-01', endDate: '2026-10-13' }
+  { startDate: '2025-01-01', endDate: '2026-10-13' },
 ])('keeps invalid date-range errors within the existing admin envelope', async (query) => {
   const response = await requestStats(query)
   expect(response.body.code).toBe(400)

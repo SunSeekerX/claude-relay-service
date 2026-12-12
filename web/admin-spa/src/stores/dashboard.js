@@ -4,10 +4,26 @@ import { ref, computed } from 'vue'
 import { getDashboardApi, getUsageCostsApi, getUsageStatsApi } from '@/libs/http_apis'
 import { isOk } from '@/libs/http_envelope'
 import { showToast } from '@/libs/tools'
+import {
+  buildQueryUrl,
+  calculateInclusiveDaysBetween,
+  countDashboardHourBuckets,
+  formatSystemTimezoneDateTime,
+  getEffectiveDashboardGranularity,
+  getPresetDateRange,
+  parseSystemWallTimeUtcMs,
+  resolveDashboardQueryContext
+} from '@/libs/dashboard_date_range'
 
 export const useDashboardStore = defineStore('dashboard', () => {
   // 状态
   const loading = ref(false)
+  // 面板也可单独刷新，按面板跟踪最后一次请求，互不取消。
+  let overviewRequest = 0
+  let trendRequest = 0
+  let modelRequest = 0
+  let apiKeysRequest = 0
+  let accountRequest = 0
   const dashboardData = ref({
     totalApiKeys: 0,
     activeApiKeys: 0,
@@ -54,7 +70,12 @@ export const useDashboardStore = defineStore('dashboard', () => {
   })
 
   const trendData = ref([])
+  let chartRange = ''
   const dashboardModelStats = ref([])
+  const modelStatsMeta = ref({
+    granularity: 'day',
+    coverage: null
+  })
   const apiKeysTrendData = ref({
     data: [],
     topApiKeys: [],
@@ -153,71 +174,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   })
 
-  // 辅助函数：获取系统时区某一天的起止UTC时间
-  // 输入：一个时间点（Date 对象，通常由当前时刻推算而来）
-  // 输出：该时间点在系统配置时区所属日期的0点/23:59对应的UTC时间
-  function getSystemTimezoneDay(localDate, startOfDay = true) {
-    // 使用后端下发的系统配置时区偏移（TIMEZONE_OFFSET，小时），默认 +8
-    // 通过时间戳偏移取系统时区的日历日期，不能用 getFullYear/getDate（那是浏览器本地时区的日期，
-    // 浏览器时区 ≠ 系统时区时会在系统时区已跨日、本地未跨日的窗口内漏掉整天数据）
-    const tz = dashboardData.value.systemTimezone ?? 8
-    const offsetMs = tz * 60 * 60 * 1000
-    const shifted = new Date(localDate.getTime() + offsetMs)
-    const year = shifted.getUTCFullYear()
-    const month = shifted.getUTCMonth()
-    const day = shifted.getUTCDate()
-
-    if (startOfDay) {
-      // 系统时区的 YYYY-MM-DD 00:00:00 对应的 UTC 时间 = 该墙钟时刻减去时区偏移
-      return new Date(Date.UTC(year, month, day, 0, 0, 0, 0) - offsetMs)
-    } else {
-      // 系统时区的 YYYY-MM-DD 23:59:59.999 对应的 UTC 时间
-      return new Date(Date.UTC(year, month, day, 23, 59, 59, 999) - offsetMs)
-    }
-  }
-
-  // 辅助函数：把日期选择器的系统配置时区墙钟字符串转换为 ISO 字符串
-  // 不能把无时区字符串原样发给后端——后端会按服务器本地时区解析，产生偏移
-  function systemTimeStringToISO(timeStr) {
-    const tz = dashboardData.value.systemTimezone ?? 8
-    const [datePart, timePart = '00:00:00'] = timeStr.split(' ')
-    const [year, month, day] = datePart.split('-').map(Number)
-    const [hours, minutes, seconds] = timePart.split(':').map(Number)
-    return new Date(Date.UTC(year, month - 1, day, hours - tz, minutes, seconds)).toISOString()
-  }
-
-  // 公共函数：根据预设计算时间范围
-  function getPresetTimeRange(preset) {
-    const now = new Date()
-    switch (preset) {
-      case 'today': {
-        return { start: getSystemTimezoneDay(now, true), end: getSystemTimezoneDay(now, false) }
-      }
-      case 'last24h': {
-        return { start: new Date(now.getTime() - 24 * 60 * 60 * 1000), end: new Date(now) }
-      }
-      case 'yesterday': {
-        const yesterday = new Date()
-        yesterday.setDate(yesterday.getDate() - 1)
-        return {
-          start: getSystemTimezoneDay(yesterday, true),
-          end: getSystemTimezoneDay(yesterday, false)
-        }
-      }
-      case 'dayBefore': {
-        const dayBefore = new Date()
-        dayBefore.setDate(dayBefore.getDate() - 2)
-        return {
-          start: getSystemTimezoneDay(dayBefore, true),
-          end: getSystemTimezoneDay(dayBefore, false)
-        }
-      }
-      default: {
-        return { start: new Date(now.getTime() - 24 * 60 * 60 * 1000), end: new Date(now) }
-      }
-    }
-  }
-
   const persistDatePreferences = (
     preset = dateFilter.value.preset,
     granularity = trendGranularity.value
@@ -227,14 +183,35 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   const getEffectiveGranularity = () =>
-    dateFilter.value.type === 'preset' &&
-    dateFilter.value.preset === 'today' &&
-    trendGranularity.value === 'day'
-      ? 'hour'
-      : trendGranularity.value
+    getEffectiveDashboardGranularity(dateFilter.value, trendGranularity.value)
+
+  const effectiveGranularity = computed(() => getEffectiveGranularity())
+  const isAutoHourlyForToday = computed(
+    () =>
+      dateFilter.value.type === 'preset' &&
+      dateFilter.value.preset === 'today' &&
+      trendGranularity.value === 'day'
+  )
+
+  const createRefreshId = () =>
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+
+  const getCurrentQueryContext = (options = {}) => {
+    if (options?.queryContext) {
+      return options.queryContext
+    }
+    return resolveDashboardQueryContext({
+      dateFilter: dateFilter.value,
+      trendGranularity: options?.granularity || trendGranularity.value,
+      systemTimezone: dashboardData.value.systemTimezone ?? 8,
+      now: options?.now || new Date(),
+      refreshId: options?.refreshId || ''
+    })
+  }
 
   // 方法
   async function loadDashboardData(timeRange = null) {
+    const request = ++overviewRequest
     loading.value = true
     try {
       // 根据timeRange动态设置costs查询参数
@@ -256,6 +233,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
         getUsageCostsApi(costsParams.all)
       ])
 
+      if (request !== overviewRequest) return
       if (isOk(dashboardResponse)) {
         const overview = dashboardResponse.data.overview || {}
         const recentActivity = dashboardResponse.data.recentActivity || {}
@@ -335,37 +313,22 @@ export const useDashboardStore = defineStore('dashboard', () => {
     } catch (error) {
       console.error('加载仪表板数据失败:', error)
     } finally {
-      loading.value = false
+      if (request === overviewRequest) loading.value = false
     }
   }
 
-  async function loadUsageTrend(days = 7, granularity = getEffectiveGranularity()) {
+  async function loadUsageTrend(days = 7, granularity = getEffectiveGranularity(), options = {}) {
+    const request = ++trendRequest
     try {
-      let url = '/admin/usage-trend?'
-
-      if (granularity === 'hour') {
-        url += `granularity=hour`
-
-        // 预设模式优先于 customRange：customRange 里存的是用于展示的系统时区字符串，
-        // 预设范围必须由 getPresetTimeRange 重新计算并以 ISO 发送
-        if (dateFilter.value.type === 'preset') {
-          const { start, end } = getPresetTimeRange(dateFilter.value.preset)
-          url += `&startDate=${encodeURIComponent(start.toISOString())}`
-          url += `&endDate=${encodeURIComponent(end.toISOString())}`
-        } else if (dateFilter.value.customRange && dateFilter.value.customRange.length === 2) {
-          url += `&startDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[0]))}`
-          url += `&endDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[1]))}`
-        } else {
-          const now = new Date()
-          url += `&startDate=${encodeURIComponent(new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString())}`
-          url += `&endDate=${encodeURIComponent(now.toISOString())}`
-        }
-      } else {
-        url += `granularity=day&days=${days}`
-      }
+      const context = getCurrentQueryContext({ ...options, granularity })
+      const params =
+        context.granularity === 'day' && !context.trendParams.startDate && days
+          ? { ...context.trendParams, days }
+          : context.trendParams
+      const url = buildQueryUrl('/admin/usage-trend', params)
 
       const response = await getUsageStatsApi(url)
-      if (isOk(response)) {
+      if (request === trendRequest && isOk(response)) {
         trendData.value = response.data
       }
     } catch (error) {
@@ -373,94 +336,55 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  async function loadModelStats(period = 'daily', granularity = null) {
+  async function loadModelStats(period = 'daily', granularity = null, options = {}) {
+    const request = ++modelRequest
     const currentGranularity = granularity || getEffectiveGranularity()
     try {
-      let url = `/admin/model-stats?period=${period}`
-
-      if (currentGranularity === 'hour' && dateFilter.value.type === 'preset') {
-        // 预设模式优先于 customRange：customRange 里存的是用于展示的系统时区字符串
-        const { start, end } = getPresetTimeRange(dateFilter.value.preset)
-        url += `&startDate=${encodeURIComponent(start.toISOString())}`
-        url += `&endDate=${encodeURIComponent(end.toISOString())}`
-      } else if (
-        dateFilter.value.type === 'custom' &&
-        dateFilter.value.customRange &&
-        dateFilter.value.customRange.length === 2
-      ) {
-        url += `&startDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[0]))}`
-        url += `&endDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[1]))}`
-      } else if (dateFilter.value.type === 'preset' && currentGranularity === 'day') {
-        const now = new Date()
-        const option = dateFilter.value.presetOptions.find(
-          (opt) => opt.value === dateFilter.value.preset
-        )
-        if (option) {
-          let startDate, endDate
-          if (dateFilter.value.preset === 'today') {
-            startDate = getSystemTimezoneDay(now, true)
-            endDate = getSystemTimezoneDay(now, false)
-          } else {
-            const daysAgo = new Date()
-            daysAgo.setDate(daysAgo.getDate() - (option.days - 1))
-            startDate = getSystemTimezoneDay(daysAgo, true)
-            endDate = getSystemTimezoneDay(now, false)
-          }
-          url += `&startDate=${encodeURIComponent(startDate.toISOString())}`
-          url += `&endDate=${encodeURIComponent(endDate.toISOString())}`
-        }
+      const context = getCurrentQueryContext({ ...options, granularity: currentGranularity })
+      const params = {
+        ...context.modelStatsParams,
+        period: period || context.modelStatsParams.period,
+        granularity: context.granularity
       }
+      const url = buildQueryUrl('/admin/model-stats', params)
 
       const response = await getUsageStatsApi(url)
-      if (isOk(response)) {
-        dashboardModelStats.value = response.data
+      if (request === modelRequest && isOk(response)) {
+        const payload = response.data
+        if (Array.isArray(payload)) {
+          dashboardModelStats.value = payload
+          modelStatsMeta.value = {
+            granularity: context.granularity,
+            coverage: null
+          }
+        } else if (payload && typeof payload === 'object') {
+          dashboardModelStats.value = Array.isArray(payload.items) ? payload.items : []
+          modelStatsMeta.value = {
+            granularity: payload.granularity || context.granularity,
+            coverage: payload.coverage || null
+          }
+        }
       }
     } catch (error) {
       console.error('加载模型统计失败:', error)
     }
   }
 
-  async function loadApiKeysTrend(metric = 'requests', granularity = null) {
+  async function loadApiKeysTrend(metric = 'requests', granularity = null, options = {}) {
+    const request = ++apiKeysRequest
     const currentGranularity = granularity || getEffectiveGranularity()
     if (metric && metric !== apiKeysTrendMetric.value) {
       apiKeysTrendMetric.value = metric
     }
     try {
-      let url = '/admin/api-keys-usage-trend?'
-      let days = 7
-
-      if (currentGranularity === 'hour') {
-        url += `granularity=hour`
-
-        // 预设模式优先于 customRange：customRange 里存的是用于展示的系统时区字符串
-        if (dateFilter.value.type === 'preset') {
-          const { start, end } = getPresetTimeRange(dateFilter.value.preset)
-          url += `&startDate=${encodeURIComponent(start.toISOString())}`
-          url += `&endDate=${encodeURIComponent(end.toISOString())}`
-        } else if (dateFilter.value.customRange && dateFilter.value.customRange.length === 2) {
-          url += `&startDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[0]))}`
-          url += `&endDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[1]))}`
-        } else {
-          const now = new Date()
-          url += `&startDate=${encodeURIComponent(new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString())}`
-          url += `&endDate=${encodeURIComponent(now.toISOString())}`
-        }
-      } else {
-        days =
-          dateFilter.value.type === 'preset'
-            ? dateFilter.value.preset === 'today'
-              ? 1
-              : dateFilter.value.preset === '7days'
-                ? 7
-                : 30
-            : calculateDaysBetween(dateFilter.value.customStart, dateFilter.value.customEnd)
-        url += `granularity=day&days=${days}`
-      }
-
-      url += `&metric=${metric}`
+      const context = getCurrentQueryContext({ ...options, granularity: currentGranularity })
+      const url = buildQueryUrl('/admin/api-keys-usage-trend', {
+        ...context.trendParams,
+        metric
+      })
 
       const response = await getUsageStatsApi(url)
-      if (isOk(response)) {
+      if (request === apiKeysRequest && isOk(response)) {
         // 信封 data 承载原顶层 sibling：{ data, topApiKeys, totalApiKeys, granularity }
         const payload = response.data && !Array.isArray(response.data) ? response.data : response
         apiKeysTrendData.value = {
@@ -474,44 +398,18 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  async function loadAccountUsageTrend(group = accountUsageGroup.value, granularity = null) {
+  async function loadAccountUsageTrend(group = accountUsageGroup.value, granularity = null, options = {}) {
+    const request = ++accountRequest
     const currentGranularity = granularity || getEffectiveGranularity()
     try {
-      let url = '/admin/account-usage-trend?'
-      let days = 7
-
-      if (currentGranularity === 'hour') {
-        url += `granularity=hour`
-
-        // 预设模式优先于 customRange：customRange 里存的是用于展示的系统时区字符串
-        if (dateFilter.value.type === 'preset') {
-          const { start, end } = getPresetTimeRange(dateFilter.value.preset)
-          url += `&startDate=${encodeURIComponent(start.toISOString())}`
-          url += `&endDate=${encodeURIComponent(end.toISOString())}`
-        } else if (dateFilter.value.customRange && dateFilter.value.customRange.length === 2) {
-          url += `&startDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[0]))}`
-          url += `&endDate=${encodeURIComponent(systemTimeStringToISO(dateFilter.value.customRange[1]))}`
-        } else {
-          const now = new Date()
-          url += `&startDate=${encodeURIComponent(new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString())}`
-          url += `&endDate=${encodeURIComponent(now.toISOString())}`
-        }
-      } else {
-        days =
-          dateFilter.value.type === 'preset'
-            ? dateFilter.value.preset === 'today'
-              ? 1
-              : dateFilter.value.preset === '7days'
-                ? 7
-                : 30
-            : calculateDaysBetween(dateFilter.value.customStart, dateFilter.value.customEnd)
-        url += `granularity=day&days=${days}`
-      }
-
-      url += `&group=${group}`
+      const context = getCurrentQueryContext({ ...options, granularity: currentGranularity })
+      const url = buildQueryUrl('/admin/account-usage-trend', {
+        ...context.trendParams,
+        group
+      })
 
       const response = await getUsageStatsApi(url)
-      if (isOk(response)) {
+      if (request === accountRequest && isOk(response)) {
         // 信封 data 承载原顶层 sibling：{ data, topAccounts, totalAccounts, group, groupLabel, granularity }
         const payload = response.data && !Array.isArray(response.data) ? response.data : response
         accountUsageTrendData.value = {
@@ -529,54 +427,28 @@ export const useDashboardStore = defineStore('dashboard', () => {
 
   // 日期筛选相关方法
   function setDateFilterPreset(preset, options = {}) {
-    const { silent = false, skipSave = false } = options
+    const { silent = false, skipSave = false, now = new Date() } = options
     const normalizedPreset = normalizePresetForGranularity(preset, trendGranularity.value)
 
     dateFilter.value.type = 'preset'
     dateFilter.value.preset = normalizedPreset
 
-    const option = dateFilter.value.presetOptions.find((opt) => opt.value === normalizedPreset)
-    const now = new Date()
-    let startDate, endDate
+    const tz = dashboardData.value.systemTimezone ?? 8
+    const range = getPresetDateRange({
+      preset: normalizedPreset,
+      granularity: trendGranularity.value,
+      presetOptions: dateFilter.value.presetOptions,
+      systemTimezone: tz,
+      now
+    })
+    const startDate = range?.start || null
+    const endDate = range?.end || null
 
-    if (trendGranularity.value === 'hour') {
-      const range = getPresetTimeRange(normalizedPreset)
-      startDate = range.start
-      endDate = range.end
-    } else {
-      // 日界线按系统时区（UTC+8）计算，不能用浏览器本地的 setHours
-      if (normalizedPreset === 'today') {
-        startDate = getSystemTimezoneDay(now, true)
-        endDate = getSystemTimezoneDay(now, false)
-      } else if (option?.days) {
-        const daysAgo = new Date(now)
-        daysAgo.setDate(daysAgo.getDate() - (option.days - 1))
-        startDate = getSystemTimezoneDay(daysAgo, true)
-        endDate = getSystemTimezoneDay(now, false)
-      } else {
-        startDate = new Date(now)
-        endDate = new Date(now)
-      }
-    }
-
-    const formatDateForDisplay = (date) => {
-      // 按系统配置时区格式化显示，与查询范围的日期归属保持一致，
-      // 也保证 customRange 里的字符串能按系统时区语义回转（systemTimeStringToISO）
-      const tz = dashboardData.value.systemTimezone ?? 8
-      const systemTime = new Date(date.getTime() + tz * 60 * 60 * 1000)
-      const year = systemTime.getUTCFullYear()
-      const month = String(systemTime.getUTCMonth() + 1).padStart(2, '0')
-      const day = String(systemTime.getUTCDate()).padStart(2, '0')
-      const hours = String(systemTime.getUTCHours()).padStart(2, '0')
-      const minutes = String(systemTime.getUTCMinutes()).padStart(2, '0')
-      const seconds = String(systemTime.getUTCSeconds()).padStart(2, '0')
-      return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`
-    }
-
-    dateFilter.value.customStart = startDate ? formatDateForDisplay(startDate).split(' ')[0] : ''
-    dateFilter.value.customEnd = endDate ? formatDateForDisplay(endDate).split(' ')[0] : ''
-    dateFilter.value.customRange =
-      startDate && endDate ? [formatDateForDisplay(startDate), formatDateForDisplay(endDate)] : null
+    const formattedStart = startDate ? formatSystemTimezoneDateTime(startDate, tz) : ''
+    const formattedEnd = endDate ? formatSystemTimezoneDateTime(endDate, tz) : ''
+    dateFilter.value.customStart = formattedStart ? formattedStart.split(' ')[0] : ''
+    dateFilter.value.customEnd = formattedEnd ? formattedEnd.split(' ')[0] : ''
+    dateFilter.value.customRange = formattedStart && formattedEnd ? [formattedStart, formattedEnd] : null
 
     if (!skipSave) {
       persistDatePreferences(dateFilter.value.preset, trendGranularity.value)
@@ -589,41 +461,37 @@ export const useDashboardStore = defineStore('dashboard', () => {
 
   function onCustomDateRangeChange(value) {
     if (value && value.length === 2) {
-      dateFilter.value.type = 'custom'
-      dateFilter.value.preset = '' // 清除预设选择
-      dateFilter.value.customRange = value
-      dateFilter.value.customStart = value[0].split(' ')[0]
-      dateFilter.value.customEnd = value[1].split(' ')[0]
+      const startMs = parseSystemWallTimeUtcMs(value[0])
+      const endMs = parseSystemWallTimeUtcMs(value[1])
 
-      // 检查日期范围限制 - value中的时间已经是系统时区时间
-      // const systemTz = dashboardData.value.systemTimezone || 8
-
-      // 解析系统时区时间
-      const parseSystemTime = (timeStr) => {
-        const [datePart, timePart] = timeStr.split(' ')
-        const [year, month, day] = datePart.split('-').map(Number)
-        const [hours, minutes, seconds] = timePart.split(':').map(Number)
-        return new Date(year, month - 1, day, hours, minutes, seconds)
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+        showToast('日期格式无效', 'warning')
+        return
+      }
+      if (startMs > endMs) {
+        showToast('开始日期不能晚于结束日期', 'warning')
+        return
       }
 
-      const start = parseSystemTime(value[0])
-      const end = parseSystemTime(value[1])
-
       if (trendGranularity.value === 'hour') {
-        // 小时粒度：限制 24 小时
-        const hoursDiff = (end - start) / (1000 * 60 * 60)
-        if (hoursDiff > 24) {
-          showToast('小时粒度下日期范围不能超过24小时', 'warning')
+        if (countDashboardHourBuckets(startMs, endMs) > 24) {
+          showToast('最多选择24个小时桶', 'warning')
           return
         }
       } else {
-        // 天粒度：限制 31 天
-        const daysDiff = Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1
+        // 天粒度：包含式自然日限制 31 天
+        const daysDiff = calculateInclusiveDaysBetween(value[0], value[1])
         if (daysDiff > 31) {
           showToast('日期范围不能超过 31 天', 'warning')
           return
         }
       }
+
+      dateFilter.value.type = 'custom'
+      dateFilter.value.preset = '' // 清除预设选择
+      dateFilter.value.customRange = value
+      dateFilter.value.customStart = value[0].split(' ')[0]
+      dateFilter.value.customEnd = value[1].split(' ')[0]
 
       // 触发数据刷新
       refreshChartsData()
@@ -647,11 +515,10 @@ export const useDashboardStore = defineStore('dashboard', () => {
         dateFilter.value.customRange &&
         dateFilter.value.customRange.length === 2
       ) {
-        const start = new Date(dateFilter.value.customRange[0])
-        const end = new Date(dateFilter.value.customRange[1])
-        const hoursDiff = (end - start) / (1000 * 60 * 60)
-        if (hoursDiff > 24) {
-          showToast('小时粒度下日期范围不能超过24小时，已切换到近24小时', 'warning')
+        const startMs = parseSystemWallTimeUtcMs(dateFilter.value.customRange[0])
+        const endMs = parseSystemWallTimeUtcMs(dateFilter.value.customRange[1])
+        if (countDashboardHourBuckets(startMs, endMs) > 24) {
+          showToast('所选范围超过24个小时桶，已切换到近24小时', 'warning')
           setDateFilterPreset('last24h', { silent, skipSave })
           return
         }
@@ -688,64 +555,48 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   async function refreshChartsData() {
-    // 根据当前筛选条件刷新数据
-    let days
-    let modelPeriod = 'monthly'
-    const effectiveGranularity = getEffectiveGranularity()
-
+    // 同一次刷新固定时刻与 refreshId，确保模型分布与各趋势图共用一致范围并复用原始桶数据
+    const now = new Date()
     if (dateFilter.value.type === 'preset') {
-      const option = dateFilter.value.presetOptions.find(
-        (opt) => opt.value === dateFilter.value.preset
-      )
+      setDateFilterPreset(dateFilter.value.preset, { silent: true, skipSave: true, now })
+    }
+    const queryContext = resolveDashboardQueryContext({
+      dateFilter: dateFilter.value,
+      trendGranularity: trendGranularity.value,
+      systemTimezone: dashboardData.value.systemTimezone ?? 8,
+      now,
+      refreshId: createRefreshId()
+    })
 
-      if (effectiveGranularity === 'hour') {
-        // 小时粒度
-        days = 1 // 小时粒度默认查看1天的数据
-        modelPeriod = 'daily' // 小时粒度使用日统计
-      } else {
-        // 天粒度
-        days = option ? option.days : 7
-        // 设置模型统计期间
-        if (dateFilter.value.preset === 'today') {
-          modelPeriod = 'daily'
-        } else {
-          modelPeriod = 'monthly'
-        }
+    const { startDate, endDate } = queryContext.modelStatsParams
+    const endBucket = dateFilter.value.preset === 'last24h' ? endDate.slice(0, 13) : endDate
+    const range = `${queryContext.granularity}:${startDate}:${endBucket}`
+    if (range !== chartRange) {
+      chartRange = range
+      trendData.value = []
+      dashboardModelStats.value = []
+      modelStatsMeta.value = { granularity: queryContext.granularity, coverage: null }
+      apiKeysTrendData.value = { data: [], topApiKeys: [], totalApiKeys: 0 }
+      accountUsageTrendData.value = {
+        data: [],
+        topAccounts: [],
+        totalAccounts: 0,
+        group: accountUsageGroup.value,
+        groupLabel: ''
       }
-    } else {
-      // 自定义日期范围
-      if (effectiveGranularity === 'hour') {
-        // 小时粒度下的自定义范围，计算小时数
-        const start = new Date(dateFilter.value.customRange[0])
-        const end = new Date(dateFilter.value.customRange[1])
-        const hoursDiff = Math.ceil((end - start) / (1000 * 60 * 60))
-        days = Math.ceil(hoursDiff / 24) || 1
-      } else {
-        days = calculateDaysBetween(dateFilter.value.customStart, dateFilter.value.customEnd)
-      }
-      modelPeriod = 'daily' // 自定义范围使用日统计
     }
 
     await Promise.all([
-      loadUsageTrend(days, effectiveGranularity),
-      loadModelStats(modelPeriod, effectiveGranularity),
-      loadApiKeysTrend(apiKeysTrendMetric.value, effectiveGranularity),
-      loadAccountUsageTrend(accountUsageGroup.value, effectiveGranularity)
+      loadUsageTrend(queryContext.days, queryContext.granularity, { queryContext }),
+      loadModelStats(queryContext.modelPeriod, queryContext.granularity, { queryContext }),
+      loadApiKeysTrend(apiKeysTrendMetric.value, queryContext.granularity, { queryContext }),
+      loadAccountUsageTrend(accountUsageGroup.value, queryContext.granularity, { queryContext })
     ])
   }
 
   function setAccountUsageGroup(group) {
     accountUsageGroup.value = group
     return loadAccountUsageTrend(group, getEffectiveGranularity())
-  }
-
-  function calculateDaysBetween(start, end) {
-    if (!start || !end) return 7
-    const startDate = new Date(start)
-    const endDate = new Date(end)
-    const diffTime = Math.abs(endDate - startDate)
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24))
-    return diffDays || 7
   }
 
   function disabledDate(date) {
@@ -763,10 +614,13 @@ export const useDashboardStore = defineStore('dashboard', () => {
     costsData,
     trendData,
     dashboardModelStats,
+    modelStatsMeta,
     apiKeysTrendData,
     accountUsageTrendData,
     dateFilter,
     trendGranularity,
+    effectiveGranularity,
+    isAutoHourlyForToday,
     apiKeysTrendMetric,
     accountUsageGroup,
 
