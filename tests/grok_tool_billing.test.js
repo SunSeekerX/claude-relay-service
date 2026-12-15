@@ -223,6 +223,8 @@ it.each(['regular', 'details'])(
       }),
       'fixture-openai',
       mode === 'regular' ? 'default' : null,
+      expect.any(Number),
+      undefined,
     )
     expect(redis.incrementDailyCost).toHaveBeenCalledTimes(1)
     expect(redis.incrementDailyCost.mock.calls[0][2]).toBeCloseTo(0.01515, 10)

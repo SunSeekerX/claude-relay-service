@@ -2,7 +2,12 @@ import fs from 'node:fs'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
 import path from 'node:path'
 import { GPT56_SERIES_FALLBACK_PRICING } from './pricing_gpt56_series_pricing.js'
-import { isUltrafast, officialUltrafastPricing, resolveModelFallbackPricing } from './pricing_model_fallback_pricing.js'
+import {
+  MODEL_FALLBACK_PRICING,
+  isUltrafast,
+  officialUltrafastPricing,
+  resolveModelFallbackPricing,
+} from './pricing_model_fallback_pricing.js'
 import https from 'node:https'
 import http from 'node:http'
 import { createPricingDnsLookup, privateIpReason } from './pricing_source_dns.js'
@@ -12,8 +17,14 @@ import { pricingOverrides } from '../../../config/pricingOverrides.js'
 import { logger } from '../../common/logger.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { createEncryptor } from '../../common/common_helper.js'
-import { internalToLiteLLM, modelNameBasename } from './pricing_model_pricing_convert.js'
+import {
+  hasBillableUnitPrice,
+  hasBillingPricing,
+  internalToLiteLLM,
+  modelNameBasename,
+} from './pricing_model_pricing_convert.js'
 import { modelService } from './pricing_model_service.js'
+import { modelPromoService } from './pricing_model_promo_service.js'
 import { GROK_MEDIA_FALLBACK_PRICING, resolveGrokMediaUnitPrices } from './pricing_grok_media_pricing.js'
 import { grokMediaPricingOverlayService } from './pricing_grok_media_overlay_service.js'
 import { createRequire } from 'node:module'
@@ -46,6 +57,7 @@ const ultrafastFields = {
   cacheCreatePrice: 'cache_creation_input_token_cost',
   cacheWrite12hPrice: 'cache_creation_input_token_cost_above_12hr',
 }
+const ultrafastSuffix = (above) => (above ? `_above_${above / 1000}k_tokens_ultrafast` : '_ultrafast')
 const validRate = (value) => Number.isFinite(value) && value >= 0
 
 // 落库用:origin 明文(运维核对数据源),pathname + query 一起加密。
@@ -261,7 +273,7 @@ class PricingService {
 
   // DEC_20261212_210054 Ultrafast 只用配置的同档价格或同模型官方价，仍缺价时转发前拒绝。
   getUltrafastRates(modelName, at = Date.now()) {
-    const name = this.stripLongContextSuffix(modelName)
+    const name = this.resolvePricingModelName(modelName)
     const pricing = this.getModelPricing(name, { allowEstimate: false })
     const official = officialUltrafastPricing(modelNameBasename(name), at)
     if (!pricing && !official) {
@@ -273,7 +285,7 @@ class PricingService {
     }
     const tiers = []
     for (const above of [...thresholds].sort((a, b) => b - a).concat(0)) {
-      const suffix = above ? `_above_${above / 1000}k_tokens_ultrafast` : '_ultrafast'
+      const suffix = ultrafastSuffix(above)
       const rates = { above }
       let fromOfficial = 0
       for (const [field, base] of Object.entries(ultrafastFields)) {
@@ -985,6 +997,7 @@ class PricingService {
       return null
     }
 
+    modelName = this.resolvePricingModelName(modelName)
     const internalPricing = this._getInternalBillingLiteLLM(modelName)
     if (internalPricing) {
       return internalPricing
@@ -1226,12 +1239,16 @@ class PricingService {
     }
   }
 
-  // 去掉模型名中的 [1m] 后缀，便于价格查找
-  stripLongContextSuffix(modelName) {
+  hasIndependentModel(name) {
+    return hasBillingPricing(modelService.importedModels?.get(name)) || hasBillableUnitPrice(this.pricingData?.[name])
+  }
+
+  resolvePricingModelName(modelName) {
     if (typeof modelName !== 'string') {
       return modelName
     }
-    return modelName.replace(/\[1m\]/gi, '').trim()
+    const name = modelName.trim()
+    return /\[1m\]$/i.test(name) && !this.hasIndependentModel(name) ? name.slice(0, -4).trim() : name
   }
 
   // LiteLLM / Grok 分档 非 token 单价（$/张、$/次、$/秒）
@@ -1271,11 +1288,62 @@ class PricingService {
   }
 
   // 计算使用费用。serviceTier 为客户端请求/上游回包中的 OpenAI service_tier（priority/fast/flex 等）
-  calculateCost(usage, modelName, serviceTier = null, at = Date.now()) {
-    const normalizedModelName = this.stripLongContextSuffix(modelName)
+  calculateCost(usage, modelName, serviceTier = null, at = Date.now(), snapshot) {
+    const result = this._calculateBaseCost(usage, modelName, serviceTier, at)
+    if (!result || !result.hasPricing || result.pricingSource === 'ultrafast-unpriced') {
+      return result
+    }
+    const { responseSpeed, requestSpeed } = this.extractSpeedSignal(usage)
+    const effectiveTier =
+      serviceTier || ((responseSpeed || requestSpeed) === this.claudeFeatureFlags.fastModeSpeed ? 'fast' : null)
+    const { baseFactor, userFactor } = modelPromoService.resolveDiscount(modelName, effectiveTier, at, snapshot)
+    result.userPromoMultiplier = userFactor
+    return baseFactor === 1 ? result : this._scaleCostResult(result, baseFactor)
+  }
+
+  _scaleCostResult(result, factor) {
+    const scaled = { ...result }
+    for (const key of [
+      'inputCost',
+      'outputCost',
+      'cacheCreateCost',
+      'cacheReadCost',
+      'ephemeral5mCost',
+      'ephemeral1hCost',
+      'cacheWrite30mCost',
+      'cacheWrite12hCost',
+      'imageOutputCost',
+      'imageInputCost',
+      'requestCost',
+      'queryCost',
+      'audioInputCost',
+      'audioOutputCost',
+      'videoInputCost',
+      'videoOutputCost',
+      'unitCost',
+      'totalCost',
+    ]) {
+      if (typeof scaled[key] === 'number' && Number.isFinite(scaled[key])) {
+        scaled[key] *= factor
+      }
+    }
+    if (scaled.pricing && typeof scaled.pricing === 'object') {
+      const nextPricing = { ...scaled.pricing }
+      for (const [k, v] of Object.entries(nextPricing)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          nextPricing[k] = v * factor
+        }
+      }
+      scaled.pricing = nextPricing
+    }
+    return scaled
+  }
+
+  _calculateBaseCost(usage, modelName, serviceTier = null, at = Date.now()) {
+    const normalizedModelName = this.resolvePricingModelName(modelName)
 
     // 检查是否为 1M 上下文模型（用户通过 [1m] 后缀主动选择长上下文模式）
-    const isLongContextModel = typeof modelName === 'string' && modelName.includes('[1m]')
+    const isLongContextModel = typeof modelName === 'string' && modelName.trim() !== normalizedModelName
     let isLongContextRequest = false
     let useLongContextPricing = false
 
@@ -1639,6 +1707,10 @@ class PricingService {
         imageInput: prices.imageInputPrice || 0,
         request: prices.requestPrice || 0,
         query: prices.queryPrice || 0,
+        audioInput: prices.audioInputPerSecond || 0,
+        audioOutput: prices.audioOutputPerSecond || 0,
+        videoInput: prices.videoInputPerSecond || 0,
+        videoOutput: prices.videoOutputPerSecond || 0,
       },
     }
   }
@@ -1661,10 +1733,93 @@ class PricingService {
   }
 
   // 获取服务状态。source 段回显当前生效源,供管理端展示"数据从哪来"
-  // 生效价表：外部种子为底，内部完整计费模型整模覆盖（不是字段 merge）
-  getEffectivePricingData() {
+  _projectPricing(name, pricing, at) {
+    const entry = { ...pricing }
+    const hasUltrafastFields = Object.keys(entry).some((key) => key.endsWith('_ultrafast'))
+    if (hasUltrafastFields || officialUltrafastPricing(modelNameBasename(this.resolvePricingModelName(name)), at)) {
+      const rates = this.getUltrafastRates(name, at)
+      for (const key of Object.keys(entry)) {
+        if (key.endsWith('_ultrafast')) {
+          delete entry[key]
+        }
+      }
+      for (const tier of rates ?? []) {
+        const suffix = ultrafastSuffix(tier.above)
+        for (const [field, base] of Object.entries(ultrafastFields)) {
+          entry[base + suffix] = tier[field]
+        }
+      }
+    }
+    if (!this._isOpenAIPricing(name, pricing) || !validRate(pricing.input_cost_per_token)) {
+      return entry
+    }
+    const contexts = ['', ...this._extractContextThresholds(pricing).map((n) => `_above_${n / 1000}k_tokens`)]
+    const tiers = ['']
+    if (validRate(pricing.input_cost_per_token_priority) || validRate(pricing.output_cost_per_token_priority)) {
+      tiers.push('_priority')
+    }
+    if (
+      validRate(pricing.input_cost_per_token_flex) ||
+      validRate(pricing.output_cost_per_token_flex) ||
+      pricing.supports_service_tier ||
+      pricing._promo?.tiers?.includes('flex') ||
+      (pricing._promo && (validRate(pricing.input_cost_per_token_batches) || tiers.includes('_priority')))
+    ) {
+      tiers.push('_flex')
+    }
+    const hasCacheWrites =
+      pricing.supports_prompt_caching !== false &&
+      (pricing.supports_prompt_caching ||
+        validRate(pricing.cache_creation_input_token_cost) ||
+        validRate(pricing.cache_creation_input_token_cost_above_12hr) ||
+        (pricing._billingSource === 'internal' && pricing.mode === 'chat'))
+    for (const tier of tiers) {
+      const suffixes = tier ? [tier] : []
+      for (const context of contexts) {
+        const suffix = context + tier
+        const input = this._resolveTieredPrice(pricing, 'input_cost_per_token', context, suffixes)
+        if (tier === '_flex') {
+          for (const field of ['input_cost_per_token', 'output_cost_per_token', 'cache_read_input_token_cost']) {
+            const value = this._resolveTieredPrice(pricing, field, context, suffixes)
+            if (validRate(value)) {
+              entry[field + suffix] = value
+            }
+          }
+        }
+        if (!hasCacheWrites) {
+          continue
+        }
+        for (const [field, multiplier] of [
+          ['cache_creation_input_token_cost', 1.25],
+          ['cache_creation_input_token_cost_above_12hr', 2.5],
+        ]) {
+          entry[field + suffix] = this._resolveOpenAICacheWritePrice(
+            pricing,
+            field,
+            context,
+            suffixes,
+            input,
+            multiplier,
+          )
+        }
+      }
+    }
+    return entry
+  }
+
+  // 导入只取持久价卡，实时优惠、临时官方价和推导值只给展示端。
+  getEffectivePricingData({ at = Date.now(), forImport = false } = {}) {
     const seed = this.pricingData && typeof this.pricingData === 'object' ? this.pricingData : {}
-    const effective = { ...seed }
+    const effective = {}
+    for (const [name, pricing] of Object.entries(seed)) {
+      if (pricing && typeof pricing === 'object' && Object.hasOwn(pricing, '_promo')) {
+        const rest = { ...pricing }
+        delete rest._promo
+        effective[name] = rest
+      } else {
+        effective[name] = pricing
+      }
+    }
     // 种子未收录的 Grok 媒体默认模型：补进生效价表（含 Redis 覆盖层）
     for (const [name, pricing] of Object.entries(GROK_MEDIA_FALLBACK_PRICING)) {
       if (!effective[name]) {
@@ -1678,6 +1833,12 @@ class PricingService {
         effective[name] = { ...pricing }
       }
     }
+    // GPT-6 / Claude / Grok 新模型内置兜底价：种子缺失时同样补进生效表，保证可查看详情与设置/取消优惠
+    for (const [name, pricing] of Object.entries(MODEL_FALLBACK_PRICING)) {
+      if (!effective[name]) {
+        effective[name] = { ...pricing }
+      }
+    }
     try {
       for (const item of modelService.listInternalModels()) {
         if (!item.hasBilling) {
@@ -1686,12 +1847,39 @@ class PricingService {
         const record = modelService.getInternalBillingModel(item.id)
         const converted = internalToLiteLLM(record)
         if (converted) {
+          delete converted._promo
           effective[item.id] = converted
         }
       }
     } catch (error) {
       logger.warn('Failed to merge internal billing models into effective pricing')
       console.error(error)
+    }
+    if (forImport) {
+      return effective
+    }
+    try {
+      for (const [name, promo] of modelPromoService.promos.entries()) {
+        if (!effective[name]) {
+          const fallback = this.getModelPricing(name, { allowEstimate: false })
+          if (fallback && typeof fallback === 'object') {
+            const cleaned = { ...fallback }
+            delete cleaned._promo
+            effective[name] = cleaned
+          }
+        }
+        if (effective[name] && typeof effective[name] === 'object') {
+          effective[name] = { ...effective[name], _promo: promo }
+        }
+      }
+    } catch (error) {
+      logger.warn('Failed to merge model promos into effective pricing')
+      console.error(error)
+    }
+    for (const [name, entry] of Object.entries(effective)) {
+      if (entry && typeof entry === 'object') {
+        effective[name] = this._projectPricing(name, entry, at)
+      }
     }
     return effective
   }
@@ -1703,13 +1891,14 @@ class PricingService {
     } catch (_error) {
       internalBillingModels = 0
     }
-    const effective = this.getEffectivePricingData()
+    const effective = this.getEffectivePricingData({ forImport: true })
     return {
       initialized: this.pricingData !== null,
       lastUpdated: this.lastUpdated,
       modelCount: Object.keys(effective).length,
       seedModelCount: this.pricingData ? Object.keys(this.pricingData).length : 0,
       internalBillingModels,
+      promoModels: modelPromoService.promos.size,
       nextUpdate: this.lastUpdated ? new Date(this.lastUpdated.getTime() + this.updateInterval) : null,
       // 回显一律走 maskUrl:状态接口是管理端可读的,而 env 配的源(PRICE_MIRROR_JSON_URL)
       // 也可能带私有 token,不能原样返回
@@ -1861,7 +2050,10 @@ class PricingService {
       this.hashCheckTimer = null
       logger.debug('Hash check timer cleared')
     }
+    modelPromoService.cleanup()
   }
 }
 
 export const pricingService = new PricingService()
+
+modelPromoService.setIndependentModelChecker((name) => pricingService.hasIndependentModel(name))

@@ -309,6 +309,9 @@ export const handleStreamResponse = (upstreamResponse, clientResponse, options =
 
             if (eventData.response?.service_tier !== undefined || eventData.service_tier !== undefined) {
               serviceTier = eventData.response?.service_tier ?? eventData.service_tier
+              if (clientResponse.req) {
+                clientResponse.req._crsUpstreamServiceTier = serviceTier
+              }
             }
             // 获取模型信息
             if (eventData.model) {
@@ -728,6 +731,9 @@ export const handleNonStreamResponse = (upstreamResponse, clientResponse) => {
 
     // 返回响应数据
     const responseData = upstreamResponse.data
+    if (clientResponse.req) {
+      clientResponse.req._crsUpstreamServiceTier = responseData?.service_tier ?? responseData?.response?.service_tier
+    }
     clientResponse.json(responseData)
 
     // 使用强化的用量提取

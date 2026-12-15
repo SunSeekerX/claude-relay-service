@@ -1,23 +1,10 @@
 import { pricingService } from './pricing_service.js'
 import { isUltrafast } from './pricing_model_fallback_pricing.js'
+import { modelPromoService } from './pricing_model_promo_service.js'
+import { hasBillableUnitPrice } from './pricing_model_pricing_convert.js'
 import { logger } from '../../common/logger.js'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
 const warnedDetailedPricingFallbackModels = new Set()
-
-const billingPriceFields = [
-  'input_cost_per_token',
-  'output_cost_per_token',
-  'input_cost_per_image_token',
-  'output_cost_per_image_token',
-  'input_cost_per_image',
-  'output_cost_per_image',
-  'input_cost_per_audio_per_second',
-  'output_cost_per_audio_per_second',
-  'input_cost_per_video_per_second',
-  'output_cost_per_video_per_second',
-  'input_cost_per_request',
-  'input_cost_per_query',
-]
 
 // Claude模型价格配置 (USD per 1M tokens) - 备用定价
 const MODEL_PRICING = {
@@ -103,7 +90,7 @@ export class CostCalculator {
     if (!pricing) {
       return Object.hasOwn(MODEL_PRICING, model)
     }
-    return billingPriceFields.some((field) => Number.isFinite(pricing[field]) && pricing[field] >= 0)
+    return hasBillableUnitPrice(pricing)
   }
 
   static resolveBillingModel(reported, admitted) {
@@ -144,7 +131,7 @@ export class CostCalculator {
     return (
       getOpenAICacheWriteDetails(usage) !== null ||
       (usage.cache_creation && typeof usage.cache_creation === 'object') ||
-      (typeof model === 'string' && model.includes('[1m]')) ||
+      (typeof model === 'string' && /\[1m\]$/i.test(model.trim())) ||
       (typeof serviceTier === 'string' && serviceTier.trim() !== '') ||
       totalInputTokens > pricingService.minContextTierThreshold ||
       // Claude fast mode / 1M beta 信号只有详细分支认，漏判会整单丢掉倍率
@@ -223,6 +210,7 @@ export class CostCalculator {
   static buildDetailedPricingResult(usage, model, result, serviceTier = null) {
     return {
       model,
+      userPromoMultiplier: result.userPromoMultiplier ?? 1,
       pricing: {
         input: result.pricing.input * 1000000, // 转换为 per 1M tokens
         output: result.pricing.output * 1000000,
@@ -256,6 +244,12 @@ export class CostCalculator {
         cacheWrite12h: result.cacheWrite12hCost ?? 0,
         imageOutput: result.imageOutputCost || 0,
         imageInput: result.imageInputCost || 0,
+        request: result.requestCost || 0,
+        query: result.queryCost || 0,
+        audioInput: result.audioInputCost || 0,
+        audioOutput: result.audioOutputCost || 0,
+        videoInput: result.videoInputCost || 0,
+        videoOutput: result.videoOutputCost || 0,
         unit: result.unitCost || 0,
         total: result.totalCost,
       },
@@ -396,10 +390,23 @@ export class CostCalculator {
       videoOutputCost
 
     const totalCost = inputCost + outputCost + cacheWriteCost + cacheReadCost + unitCost
+    const { baseFactor: pf, userFactor } = modelPromoService.resolveDiscount(
+      safeModel,
+      serviceTier,
+      options.at,
+      options.snapshot,
+    )
+    const scaledPricing =
+      pf === 1
+        ? pricing
+        : Object.fromEntries(
+            Object.entries(pricing).map(([k, v]) => [k, typeof v === 'number' && Number.isFinite(v) ? v * pf : v]),
+          )
 
     return {
       model: safeModel,
-      pricing,
+      userPromoMultiplier: userFactor,
+      pricing: scaledPricing,
       usingDynamicPricing,
       usage: {
         inputTokens,
@@ -410,29 +417,35 @@ export class CostCalculator {
         totalTokens: inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens,
       },
       costs: {
-        input: inputCost,
-        output: outputCost,
-        cacheCreate: cacheWriteCost,
-        cacheWrite: cacheWriteCost,
-        cacheWrite30m: cacheWrite30mCost,
-        cacheWrite12h: cacheWrite12hCost,
-        cacheRead: cacheReadCost,
+        input: inputCost * pf,
+        output: outputCost * pf,
+        cacheCreate: cacheWriteCost * pf,
+        cacheWrite: cacheWriteCost * pf,
+        cacheWrite30m: cacheWrite30mCost * pf,
+        cacheWrite12h: cacheWrite12hCost * pf,
+        cacheRead: cacheReadCost * pf,
         ephemeral5m: 0,
         ephemeral1h: 0,
-        imageOutput: imageOutputCost,
-        imageInput: imageInputCost,
-        unit: unitCost,
-        total: totalCost,
+        imageOutput: imageOutputCost * pf,
+        imageInput: imageInputCost * pf,
+        request: requestCost * pf,
+        query: queryCost * pf,
+        audioInput: audioInputCost * pf,
+        audioOutput: audioOutputCost * pf,
+        videoInput: videoInputCost * pf,
+        videoOutput: videoOutputCost * pf,
+        unit: unitCost * pf,
+        total: totalCost * pf,
       },
       formatted: {
-        input: this.formatCost(inputCost),
-        output: this.formatCost(outputCost),
-        cacheCreate: this.formatCost(cacheWriteCost),
-        cacheWrite: this.formatCost(cacheWriteCost),
-        cacheRead: this.formatCost(cacheReadCost),
+        input: this.formatCost(inputCost * pf),
+        output: this.formatCost(outputCost * pf),
+        cacheCreate: this.formatCost(cacheWriteCost * pf),
+        cacheWrite: this.formatCost(cacheWriteCost * pf),
+        cacheRead: this.formatCost(cacheReadCost * pf),
         ephemeral5m: this.formatCost(0),
         ephemeral1h: this.formatCost(0),
-        total: this.formatCost(totalCost),
+        total: this.formatCost(totalCost * pf),
       },
       debug: {
         isOpenAIModel: this.isOpenAIModel(safeModel, pricingData),
@@ -458,10 +471,10 @@ export class CostCalculator {
    * @param {string} model - 模型名称
    * @returns {Object} 费用详情
    */
-  static calculateCost(usage, model = 'unknown', serviceTier = null, at = Date.now()) {
+  static calculateCost(usage, model = 'unknown', serviceTier = null, at = Date.now(), snapshot) {
     // 如果 usage 包含详细的 cache_creation 对象、是 1M 模型或带 service_tier，优先使用 pricingService
     if (this.isDetailedPricingRequest(usage, model, serviceTier)) {
-      const result = pricingService.calculateCost(usage, model, serviceTier, at)
+      const result = pricingService.calculateCost(usage, model, serviceTier, at, snapshot)
       if (result?.pricingSource === 'ultrafast-unpriced' || this.isValidPricingServiceResult(result)) {
         return this.buildDetailedPricingResult(usage, model, result, serviceTier)
       }
@@ -470,10 +483,12 @@ export class CostCalculator {
 
       return this.buildLegacyCostResult(usage, model, serviceTier, {
         usedFallbackPricing: true,
+        at,
+        snapshot,
       })
     }
 
-    return this.buildLegacyCostResult(usage, model, serviceTier)
+    return this.buildLegacyCostResult(usage, model, serviceTier, { at, snapshot })
   }
 
   /**

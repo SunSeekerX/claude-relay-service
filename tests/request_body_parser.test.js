@@ -5,6 +5,7 @@ import http from 'node:http'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 import { verifyJsonBody } from '../src/common/json_body.js'
+import { markBodyReady, getRequestTimings } from '../src/common/request_timing.js'
 
 jest.unstable_mockModule('../config/request_resources.js', () => ({ requestResourcesConfig: { maxBodyBytes: 1024 } }))
 const { createRequestBodyParser } = await import('../src/infra/middleware_request_decompress.js')
@@ -47,6 +48,27 @@ const send = (app, body, encoding, type = 'application/json') =>
     .set('content-encoding', encoding)
     .serialize((value) => value)
     .send(compress[encoding](body))
+
+test.each(Object.keys(compress))('tracks decoded body boundaries on the original request for %s', async (encoding) => {
+  const app = express()
+  app.use((req, _res, next) => {
+    req.requestStartedAt = Date.now() - 6000
+    next()
+  })
+  app.use(createRequestBodyParser(express.json, { type: 'application/json', verify: verifyJsonBody, limit: 1024 }))
+  app.use(createRequestBodyParser(express.urlencoded, { type: 'application/x-www-form-urlencoded', extended: true }))
+  app.post('/echo', (req, res) => {
+    markBodyReady(req)
+    req.firstTokenAt = Date.now() + 100
+    res.json({ timings: getRequestTimings(req), body: req.body })
+  })
+  const res = await send(app, Buffer.from('{"model":"test"}'), encoding)
+  expect(res.body.body).toEqual({ model: 'test' })
+  expect(res.body.timings.bodyReadMs).toBeGreaterThanOrEqual(6000)
+  expect(res.body.timings.bodyParseMs).toBeGreaterThanOrEqual(0)
+  expect(res.body.timings.afterBodyFirstTokenMs).toBeGreaterThanOrEqual(100)
+  expect(res.body.timings.afterBodyFirstTokenMs).toBeLessThan(6000)
+})
 
 test.each(Object.keys(compress))('preserves JSON semantics and normalizes decoded %s headers', async (encoding) => {
   const body = Buffer.from('\ufeff{"text":"中文𠀋","array":[1,2]}')

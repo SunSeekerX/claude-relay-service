@@ -38,6 +38,7 @@ suite('isolated local Redis operations', () => {
       stream: true,
       terminal: 'response.completed',
       firstTokenMs: 200,
+      timings: { afterBodyFirstTokenMs: 140, bodyReadMs: 60 },
       outputTokens: 100,
       durationMs: 2200,
     })
@@ -57,6 +58,7 @@ suite('isolated local Redis operations', () => {
         success: 100,
         upstream: 12,
         firstP95: 200,
+        afterBodyP95: 140,
         firstChecked: 12,
         output: 1200,
         tps: 50,
@@ -71,7 +73,7 @@ suite('isolated local Redis operations', () => {
     const record = { model: 'threshold', status: 200, terminal: 'response.completed', stream: true, hasUsage: true }
     const flush = async (limit, ms) => {
       buf.setFirstLimit(limit)
-      buf.observe({ ...record, firstTokenMs: ms })
+      buf.observe({ ...record, firstTokenMs: ms, timings: { afterBodyFirstTokenMs: ms } })
       const { buckets, feeds } = buf.drain()
       await store.writeRelayOps(buckets, feeds)
     }
@@ -99,6 +101,54 @@ suite('isolated local Redis operations', () => {
     await client.del(RedisKeys.requestDetail.item(id))
     expect(await store.getRelayOpsDetailIds([id])).toEqual(new Set())
   })
+  test('pre-upgrade counters contribute to end-to-end latency only in a mixed bucket', async () => {
+    const buf = createOpsBuffer()
+    buf.observe({
+      model: 'mixed',
+      status: 200,
+      terminal: 'response.completed',
+      stream: true,
+      hasUsage: true,
+      firstTokenMs: 20500,
+      timings: { afterBodyFirstTokenMs: 500, bodyReadMs: 20000 },
+    })
+    const { buckets, feeds } = buf.drain()
+    const [[minute, rows]] = buckets
+    const [field] = rows.keys()
+    const prior = {
+      total: 15,
+      ok: 15,
+      upstream: 15,
+      upstreamOk: 15,
+      firstObserved: 15,
+      firstMax: 30000,
+      firstChecked: 15,
+      firstOver: 15,
+      firstLimit: 15000,
+      F109: 15,
+    }
+    for (const [grain, slot] of [
+      ['minute', minute],
+      ['hour', Math.floor(minute / 60)],
+    ]) {
+      await client.hset(keys.bucket(grain, slot), field, JSON.stringify(prior))
+    }
+    await store.writeRelayOps(buckets, feeds)
+    for (const [grain, slot, step] of [
+      ['minute', minute, 60000],
+      ['hour', Math.floor(minute / 60), 3600000],
+    ]) {
+      const result = aggregateHealth(await store.getRelayOpsBuckets(grain, slot, slot), step, { model: 'mixed' })
+      expect(result.total).toMatchObject({
+        total: 16,
+        firstP95: 30000,
+        firstChecked: 1,
+        firstOver: 0,
+        afterBodyP95: 500,
+        health: 'ok',
+      })
+    }
+  })
   test('bounded feeds remove expired events and retain newest', async () => {
     const n = LIMITS.relayOps.changes
     const now = Date.now()
@@ -110,6 +160,67 @@ suite('isolated local Redis operations', () => {
     expect(recent).toHaveLength(n)
     expect(recent[0].i).toBe(n + 4)
     expect(await client.ttl(keys.feed('changes'))).toBeGreaterThan(TTL.relayOpsFeed - 10)
+  })
+  test('pending Ultrafast tokens never enter account cost estimates, even beside settled or historical usage', async () => {
+    const { redis } = await import('../src/infra/redis.js')
+    const { getDateStringInTimezone, getDateInTimezone, getHourInTimezone } = await import('../src/common/timezone.js')
+    const model = 'gpt-6.3-astra'
+    const id = 'pending-fixture'
+    const day = getDateStringInTimezone()
+    const tz = getDateInTimezone(new Date())
+    const month = `${tz.getUTCFullYear()}-${String(tz.getUTCMonth() + 1).padStart(2, '0')}`
+    const hour = `${day}:${String(getHourInTimezone(new Date())).padStart(2, '0')}`
+    const daily = RedisKeys.accountUsage.modelDaily(id, model, day)
+    redis.client = client
+    redis.isConnected = true
+    try {
+      await redis.incrementAccountUsage(id, 100, 40, 10, 20, 30, 0, 0, model, false, 0, 'pending', {
+        ttl_30m_tokens: 12,
+        ttl_12h_tokens: 8,
+      })
+      expect(await redis.getAccountDailyCost(id)).toBe(0)
+      // 无模型索引时滚动统计退回账户桶，缺价用量仍不参与残量反推。
+      const dailyIndex = RedisKeys.accountUsage.modelDailyIndex(day)
+      expect(await client.srem(dailyIndex, `${id}:${model}`)).toBe(1)
+      const accountHour = RedisKeys.accountUsage.hourly(id, hour)
+      expect(await client.hdel(accountHour, `model:${model}:requests`)).toBe(1)
+      const unindexed = (await redis.batchGetAccountRollingUsage([id], { fallbackModel: model })).get(id)
+      expect(unindexed.oneDay.cost).toBe(0)
+      expect(unindexed.thirtyDay.cost).toBe(0)
+      await client.hset(accountHour, `model:${model}:requests`, '1')
+      await redis.incrementAccountUsage(id, 50, 40, 10, 0, 0, 0, 0, model, false, 0.2, true)
+      await redis.incrementAccountUsage(id, 50, 40, 10, 0, 0, 0, 0, model, false, 0, true)
+      for (const key of [
+        daily,
+        RedisKeys.accountUsage.modelMonthly(id, model, month),
+        RedisKeys.accountUsage.modelHourly(id, model, hour),
+      ]) {
+        const hash = await client.hgetall(key)
+        expect(hash).toMatchObject({
+          requests: '3',
+          allTokens: '200',
+          costedInputTokens: '80',
+          pendingInputTokens: '40',
+          pendingRequests: '1',
+          pendingOutputTokens: '10',
+          pendingCacheCreateTokens: '20',
+          pendingCacheReadTokens: '30',
+          pendingCacheWrite30mTokens: '12',
+          pendingCacheWrite12hTokens: '8',
+        })
+        expect(redis._resolveAccountModelCost(hash, model)).toBeCloseTo(0.2, 10)
+      }
+      expect((await redis.batchGetAccountDailyCost([id])).get(id)).toBeCloseTo(0.2, 10)
+      expect(await redis.getAccountDailyCostFallback(id, day)).toBeCloseTo(0.2, 10)
+      const rolling = (await redis.batchGetAccountRollingUsage([id])).get(id)
+      expect(rolling.oneDay.cost).toBeCloseTo(0.2, 10)
+      expect(rolling.thirtyDay.cost).toBeCloseTo(0.2, 10)
+      await client.hincrby(daily, 'inputTokens', 1000)
+      expect(await redis.getAccountDailyCost(id)).toBeCloseTo(0.208, 9)
+    } finally {
+      redis.client = null
+      redis.isConnected = false
+    }
   })
   test('stale jobs do not recreate disabled schedules and previous versions cannot clear new changes', async () => {
     const k = 'test:fixture',

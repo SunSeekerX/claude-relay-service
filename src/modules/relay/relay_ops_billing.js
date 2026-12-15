@@ -1,4 +1,5 @@
 import { opsBuffer, safeId } from './relay_ops_metrics.js'
+import { observedTier } from './relay_request_detail_helper.js'
 import { logger } from '../../common/logger.js'
 import { pricingService } from '../pricing/pricing_service.js'
 
@@ -113,7 +114,9 @@ const collectBilling = (keyId, meta, record, reason) => {
     realCost: audit?.realCost,
     baseCost: audit?.baseCost,
     source: safeId(audit?.pricingSource),
-    serviceTier: safeId(record.serviceTier, 24),
+    requestedServiceTier: observedTier(meta?.requestedServiceTier),
+    upstreamServiceTier: observedTier(meta?.upstreamServiceTier),
+    serviceTier: observedTier(record.serviceTier),
     tokens: record.totalTokens,
     terminal: safeId(audit?.protocolTerminal),
   })

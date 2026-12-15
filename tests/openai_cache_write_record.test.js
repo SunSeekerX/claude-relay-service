@@ -59,6 +59,7 @@ test('unexpected unpriced service tier preserves upstream evidence, does not cha
     expect(rate).not.toHaveBeenCalled()
     expect(redis.incrementDailyCost).not.toHaveBeenCalled()
     expect(redis.incrementTokenUsage).toHaveBeenCalledTimes(1)
+    expect(redis.incrementAccountUsage.mock.calls[0][11]).toBe('pending')
     expect(redis.addUsageRecord.mock.calls[0][1]).toMatchObject({
       totalTokens: 170,
       cost: 0,
@@ -79,6 +80,26 @@ test('unexpected unpriced service tier preserves upstream evidence, does not cha
         tokens: 170,
         reason: expect.stringContaining('未扣款'),
       }),
+    ])
+    await apiKeyService.recordUsageWithDetails('fixture-key', usage, model, 'fixture-account', 'droid', {
+      requestId: 'unpriced-details',
+      billingModel: model,
+      serviceTier: 'ultrafast',
+      upstreamServiceTier: 'ultrafast',
+      statusCode: 200,
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(redis.incrementAccountUsage.mock.calls[1][11]).toBe('pending')
+    expect(redis.addUsageRecord.mock.calls[1][1]).toMatchObject({
+      totalTokens: 170,
+      cost: 0,
+      realCostSource: 'unpriced',
+      billingAudit: { serviceTier: 'ultrafast', pricingSnapshot: null, pricingSource: 'ultrafast-unpriced' },
+    })
+    expect(redis.incrementDailyCost).not.toHaveBeenCalled()
+    expect(rate).not.toHaveBeenCalled()
+    expect(opsBuffer.drain().feeds.incidents).toMatchObject([
+      { category: 'billing', requestId: 'unpriced-details', upstreamServiceTier: 'ultrafast', cost: 0 },
     ])
   } finally {
     group.mockRestore()

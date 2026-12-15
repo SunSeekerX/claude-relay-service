@@ -273,7 +273,7 @@ export const attach = function attach(redisClient) {
   //
   // [人工决策-2026-08-24 11:33:43] 精确成本(cost) + 未被 cost 覆盖的 token 反推，两部分相加。
   // 升级当日 hash 会混有「仅 token」与「token+cost」两段：只读 cost 漏升级前；只按总 token 反推会把已精确段再算一遍。
-  // 写入侧累加 costedXxxTokens；读取用 总 token − 已覆盖 token 得升级前残量，反推后与 cost 相加。
+  // 读取用总 token 减去已计价和待核实 token 得到历史残量，反推后与 cost 相加。
   // 反推有损（聚合 token 丢失档位/阈值），残量随日/月 key 过期消失后全部走精确值。
   redisClient._resolveAccountModelCost = function (modelUsage, model) {
     if (!modelUsage) {
@@ -295,16 +295,21 @@ export const attach = function attach(redisClient) {
       }
     }
 
-    // 未被 cost 覆盖的 token 残量（负值说明数据异常，按 0 处理，绝不倒扣）
-    const remaining = (totalField, costedField) =>
-      Math.max(0, toInt(modelUsage[totalField]) - toInt(modelUsage[costedField]))
+    // 只估算历史残量，缺价待核实与已精确计价的用量都排除。
+    const remaining = (field) => {
+      const suffix = field[0].toUpperCase() + field.slice(1)
+      return Math.max(
+        0,
+        toInt(modelUsage[field]) - toInt(modelUsage[`costed${suffix}`]) - toInt(modelUsage[`pending${suffix}`]),
+      )
+    }
 
-    const inputTokens = remaining('inputTokens', 'costedInputTokens')
-    const outputTokens = remaining('outputTokens', 'costedOutputTokens')
-    const cacheCreateTokens = remaining('cacheCreateTokens', 'costedCacheCreateTokens')
-    const cacheReadTokens = remaining('cacheReadTokens', 'costedCacheReadTokens')
-    const eph5m = remaining('ephemeral5mTokens', 'costedEphemeral5mTokens')
-    const eph1h = remaining('ephemeral1hTokens', 'costedEphemeral1hTokens')
+    const inputTokens = remaining('inputTokens')
+    const outputTokens = remaining('outputTokens')
+    const cacheCreateTokens = remaining('cacheCreateTokens')
+    const cacheReadTokens = remaining('cacheReadTokens')
+    const eph5m = remaining('ephemeral5mTokens')
+    const eph1h = remaining('ephemeral1hTokens')
 
     // 残量为 0（常态：全部请求都精确计过费）直接返回，省掉一次定价计算
     if (!inputTokens && !outputTokens && !cacheCreateTokens && !cacheReadTokens) {

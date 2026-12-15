@@ -1,5 +1,5 @@
 <template>
-  <div class="model-pricing-section" :class="{ 'model-pricing-section--table': readonly || activeTab === 'table' }" :style="{ '--model-pricing-width': readonly ? '68.5rem' : '74.25rem' }">
+  <div class="model-pricing-section" :class="{ 'model-pricing-section--table': readonly || activeTab === 'table' }" :style="{ '--model-pricing-width': readonly ? '68.5rem' : '77.25rem' }">
     <!-- 管理端：tab + 右侧计数/刷新（extra 槽，不另起一块） -->
     <div v-if="!readonly" class="mb-2">
       <SegmentedTabs
@@ -64,6 +64,20 @@
           searchable
         />
       </div>
+      <button
+        v-if="activePromoCount > 0 || promoOnly"
+        :class="[
+          'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition',
+          promoOnly
+            ? 'border-orange-400 bg-orange-50 text-orange-700 dark:border-orange-500/60 dark:bg-orange-900/30 dark:text-orange-300'
+            : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700'
+        ]"
+        type="button"
+        @click="promoOnly = !promoOnly"
+      >
+        <i class="i-lucide-percent text-orange-500" />
+        仅看优惠 ({{ activePromoCount }})
+      </button>
       <div
         v-if="readonly"
         class="inline-flex flex-wrap items-center gap-1.5 text-sm sm:ml-auto sm:shrink-0"
@@ -405,6 +419,15 @@
       @saved="handleInternalSaved"
     />
 
+    <ModelPromoModal
+      :base-prices="promoEditor.basePrices"
+      :initial-promo="promoEditor.promo"
+      :model-name="promoEditor.modelName"
+      :show="promoEditor.show"
+      @close="promoEditor.show = false"
+      @saved="handlePromoSaved"
+    />
+
     <!-- 价格表 tab -->
     <div v-show="readonly || activeTab === 'table'" class="model-pricing-list">
       <!-- 加载状态 -->
@@ -428,7 +451,7 @@
             <col style="width: 4.5rem" />
             <col style="width: 4.5rem" />
             <col style="width: 10rem" />
-            <col :style="{ width: readonly ? '5rem' : '10.75rem' }" />
+            <col :style="{ width: readonly ? '5rem' : '13.75rem' }" />
           </colgroup>
           <thead class="sticky top-0 z-10 bg-gray-50 dark:bg-gray-800">
             <tr>
@@ -505,12 +528,27 @@
               class="transition hover:bg-gray-50 dark:hover:bg-gray-800/50"
             >
               <td class="px-2 py-2 text-left align-middle">
-                <div
-                  class="model-pricing-name cursor-pointer font-semibold leading-snug text-gray-900 hover:underline dark:text-gray-100"
-                  title="点击复制模型名"
-                  @click="copyCell(model.name)"
-                >
-                  {{ model.name }}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <div
+                    class="model-pricing-name cursor-pointer font-semibold leading-snug text-gray-900 hover:underline dark:text-gray-100"
+                    title="点击复制模型名"
+                    @click="copyCell(model.name)"
+                  >
+                    {{ model.name }}
+                  </div>
+                  <span
+                    v-if="model.activePromo && model.promoDiscountText"
+                    class="inline-flex items-center rounded bg-orange-100 px-1.5 py-0.5 text-xs font-semibold text-orange-700 dark:bg-orange-900/40 dark:text-orange-300"
+                    :title="model.promoSummary"
+                  >
+                    {{ model.promoDiscountText }}
+                  </span>
+                  <span
+                    v-else-if="!readonly && model.rawPromo && model.promoMeta.status !== 'none'"
+                    :class="['inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium', model.promoMeta.tone]"
+                  >
+                    {{ model.promoMeta.label }}
+                  </span>
                 </div>
                 <div class="mt-0.5 flex flex-wrap items-center gap-1 text-sm text-gray-500 dark:text-gray-400">
                   <span
@@ -519,6 +557,21 @@
                     @click="copyCell(model.provider)"
                     >{{ model.provider || '-' }}</span
                   >
+                  <span v-if="model.activePromo?.label" class="text-xs text-orange-600 dark:text-orange-300">
+                    {{ model.activePromo.label }}
+                  </span>
+                  <span
+                    v-if="!readonly && model.rawPromo?.showToClient === false"
+                    class="rounded bg-gray-100 px-1 py-0.5 text-xs text-gray-500 dark:bg-gray-700 dark:text-gray-400"
+                  >
+                    仅内部
+                  </span>
+                  <span
+                    v-if="model.activePromo?.endAt"
+                    class="font-num text-xs text-gray-400 dark:text-gray-500"
+                  >
+                    至 {{ formatBeijingDateTime(model.activePromo.endAt) }}
+                  </span>
                   <span v-if="model.deprecationDate" class="text-amber-600 dark:text-amber-400">
                     弃用 {{ model.deprecationDate }}
                   </span>
@@ -544,46 +597,81 @@
                   >{{ modeLabel(model.mode) }}</span
                 >
               </td>
-              <!-- 价格语义色对齐 llysc：输入绿 / 输出红；点击复制 -->
+              <!-- 价格语义色对齐 llysc：输入绿 / 输出红；命中优惠时原价划线 + 折后价 -->
               <td class="px-1.5 py-2 text-center align-middle font-num text-sm font-medium text-green-600 dark:text-green-400">
-                <span
-                  class="cursor-pointer hover:underline"
-                  title="点击复制"
-                  @click="copyCell(formatPrice(model.inputCost))"
-                  >{{ formatPrice(model.inputCost) }}</span
-                >
+                <div class="flex flex-col items-center leading-tight">
+                  <span
+                    v-if="model.promoPrices.input.changed"
+                    class="text-xs font-normal text-gray-400 line-through dark:text-gray-500"
+                    >{{ formatPrice(model.promoPrices.input.base) }}</span
+                  >
+                  <span
+                    class="cursor-pointer hover:underline"
+                    title="点击复制"
+                    @click="copyCell(formatPrice(model.promoPrices.input.effective))"
+                    >{{ formatPrice(model.promoPrices.input.effective) }}</span
+                  >
+                </div>
               </td>
               <td class="px-1.5 py-2 text-center align-middle font-num text-sm font-medium text-red-500 dark:text-red-400">
-                <span
-                  class="cursor-pointer hover:underline"
-                  title="点击复制"
-                  @click="copyCell(formatPrice(model.outputCost))"
-                  >{{ formatPrice(model.outputCost) }}</span
-                >
+                <div class="flex flex-col items-center leading-tight">
+                  <span
+                    v-if="model.promoPrices.output.changed"
+                    class="text-xs font-normal text-gray-400 line-through dark:text-gray-500"
+                    >{{ formatPrice(model.promoPrices.output.base) }}</span
+                  >
+                  <span
+                    class="cursor-pointer hover:underline"
+                    title="点击复制"
+                    @click="copyCell(formatPrice(model.promoPrices.output.effective))"
+                    >{{ formatPrice(model.promoPrices.output.effective) }}</span
+                  >
+                </div>
               </td>
               <td class="px-1.5 py-2 text-center align-middle font-num text-sm text-amber-700 dark:text-amber-400">
-                <span
-                  class="cursor-pointer hover:underline"
-                  title="点击复制"
-                  @click="copyCell(formatPrice(model.cacheCreateCost))"
-                  >{{ formatPrice(model.cacheCreateCost) }}</span
-                >
+                <div class="flex flex-col items-center leading-tight">
+                  <span
+                    v-if="model.promoPrices.cacheCreate.changed"
+                    class="text-xs font-normal text-gray-400 line-through dark:text-gray-500"
+                    >{{ formatPrice(model.promoPrices.cacheCreate.base) }}</span
+                  >
+                  <span
+                    class="cursor-pointer hover:underline"
+                    title="点击复制"
+                    @click="copyCell(formatPrice(model.promoPrices.cacheCreate.effective))"
+                    >{{ formatPrice(model.promoPrices.cacheCreate.effective) }}</span
+                  >
+                </div>
               </td>
               <td class="px-1.5 py-2 text-center align-middle font-num text-sm text-amber-700 dark:text-amber-400">
-                <span
-                  class="cursor-pointer hover:underline"
-                  title="点击复制"
-                  @click="copyCell(formatPrice(model.cacheCreate1hCost))"
-                  >{{ formatPrice(model.cacheCreate1hCost) }}</span
-                >
+                <div class="flex flex-col items-center leading-tight">
+                  <span
+                    v-if="model.promoPrices.cacheCreate1h.changed"
+                    class="text-xs font-normal text-gray-400 line-through dark:text-gray-500"
+                    >{{ formatPrice(model.promoPrices.cacheCreate1h.base) }}</span
+                  >
+                  <span
+                    class="cursor-pointer hover:underline"
+                    title="点击复制"
+                    @click="copyCell(formatPrice(model.promoPrices.cacheCreate1h.effective))"
+                    >{{ formatPrice(model.promoPrices.cacheCreate1h.effective) }}</span
+                  >
+                </div>
               </td>
               <td class="px-1.5 py-2 text-center align-middle font-num text-sm text-sky-600 dark:text-sky-400">
-                <span
-                  class="cursor-pointer hover:underline"
-                  title="点击复制"
-                  @click="copyCell(formatPrice(model.cacheReadCost))"
-                  >{{ formatPrice(model.cacheReadCost) }}</span
-                >
+                <div class="flex flex-col items-center leading-tight">
+                  <span
+                    v-if="model.promoPrices.cacheRead.changed"
+                    class="text-xs font-normal text-gray-400 line-through dark:text-gray-500"
+                    >{{ formatPrice(model.promoPrices.cacheRead.base) }}</span
+                  >
+                  <span
+                    class="cursor-pointer hover:underline"
+                    title="点击复制"
+                    @click="copyCell(formatPrice(model.promoPrices.cacheRead.effective))"
+                    >{{ formatPrice(model.promoPrices.cacheRead.effective) }}</span
+                  >
+                </div>
               </td>
               <td class="px-1.5 py-2 text-center align-middle font-num text-sm text-gray-600 dark:text-gray-300">
                 <span
@@ -617,14 +705,6 @@
                 <div class="t-table-actions">
                   <template v-if="!readonly">
                     <button
-                      class="t-table-action"
-                      title="复制为新内部模型并打开编辑"
-                      type="button"
-                      @click="copyToInternalEditor(model.name)"
-                    >
-                      <i class="i-lucide-copy" />复制
-                    </button>
-                    <button
                       v-if="model.billingSource !== 'internal'"
                       class="t-table-action t-table-action--success"
                       :disabled="addingInternalName === model.name"
@@ -649,6 +729,23 @@
                       @click="openEditInternalByName(model.name)"
                     >
                       <i class="i-lucide-pen-line" />编辑
+                    </button>
+                    <button
+                      class="t-table-action"
+                      :class="model.rawPromo ? 't-table-action--primary' : ''"
+                      title="设置或取消单模型限时折扣"
+                      type="button"
+                      @click="openPromoModal(model)"
+                    >
+                      <i class="i-lucide-percent" />{{ model.rawPromo ? '改优惠' : '优惠' }}
+                    </button>
+                    <button
+                      class="t-table-action"
+                      title="复制为新内部模型并打开编辑"
+                      type="button"
+                      @click="copyToInternalEditor(model.name)"
+                    >
+                      <i class="i-lucide-copy" />复制
                     </button>
                   </template>
                   <button
@@ -763,6 +860,14 @@
                 <i class="i-lucide-pen-line" />编辑内部价
               </button>
               <button
+                v-if="!readonly && rawModal.scope === 'one' && rawModal.modelName"
+                class="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-orange-50 px-3 py-1.5 text-sm font-medium text-orange-700 transition hover:bg-orange-100 dark:bg-orange-900/30 dark:text-orange-300"
+                type="button"
+                @click="openPromoFromDetail(rawModal.modelName)"
+              >
+                <i class="i-lucide-percent" />限时优惠
+              </button>
+              <button
                 class="inline-flex items-center gap-1 rounded-lg bg-gray-100 px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
                 @click="copyRaw"
               >
@@ -782,15 +887,22 @@
             v-if="rawModal.viewMode === 'friendly'"
             class="flex-1 space-y-4 overflow-auto px-5 py-4"
           >
-            <template v-if="rawModal.scope === 'one' && rawModal.friendly">
+            <template v-if="rawModal.scope === 'one' && friendly">
               <!-- 对齐 llysc：紧凑文本块 + 价格语义色 -->
               <div class="space-y-3 text-sm">
                 <div
-                  v-if="rawModal.friendly.infoParts?.length"
+                  v-if="friendly.promoSummary"
+                  class="flex items-center gap-2 rounded-xl border border-orange-200 bg-orange-50/70 px-3.5 py-2 text-sm font-medium text-orange-800 dark:border-orange-800/60 dark:bg-orange-950/30 dark:text-orange-300"
+                >
+                  <i class="i-lucide-percent shrink-0 text-orange-500" />
+                  <span>限时优惠：{{ friendly.promoSummary }}</span>
+                </div>
+                <div
+                  v-if="friendly.infoParts?.length"
                   class="flex flex-wrap gap-x-4 gap-y-1"
                 >
                   <span
-                    v-for="(part, idx) in rawModal.friendly.infoParts"
+                    v-for="(part, idx) in friendly.infoParts"
                     :key="idx"
                     class="rounded-md bg-gray-100 px-2 py-0.5 text-gray-600 dark:bg-gray-700/70 dark:text-gray-300"
                   >
@@ -799,7 +911,7 @@
                 </div>
 
                 <div
-                  v-if="rawModal.friendly.baseParts?.length || rawModal.friendly.baseLine"
+                  v-if="friendly.baseParts?.length || friendly.baseLine"
                   class="rounded-xl border border-gray-200 p-3 dark:border-gray-700"
                 >
                   <div class="mb-1.5 text-sm font-semibold text-blue-600 dark:text-blue-400">
@@ -808,40 +920,45 @@
                   <div
                     class="cursor-pointer font-num leading-relaxed hover:underline"
                     title="点击复制"
-                    @click="copyCell(rawModal.friendly.baseLine)"
+                    @click="copyCell(friendly.baseLine)"
                   >
-                    <template v-if="rawModal.friendly.baseParts?.length">
+                    <template v-if="friendly.baseParts?.length">
                       <span
-                        v-for="(part, idx) in rawModal.friendly.baseParts"
+                        v-for="(part, idx) in friendly.baseParts"
                         :key="'bp' + idx"
                         class="mr-2 inline-block"
                       >
                         <span class="text-gray-500 dark:text-gray-400">{{ part.label }}:</span>
+                        <span
+                          v-if="part.changed && part.originalValue"
+                          class="mx-0.5 text-xs text-gray-400 line-through"
+                          >{{ part.originalValue }}</span
+                        >
                         <span class="font-medium" :class="priceToneClass(part.key)">{{
                           part.value
                         }}</span>
                         <span
-                          v-if="idx < rawModal.friendly.baseParts.length - 1"
+                          v-if="idx < friendly.baseParts.length - 1"
                           class="text-gray-300 dark:text-gray-600"
                           >,
                         </span>
                       </span>
                     </template>
                     <span v-else class="text-gray-800 dark:text-gray-200">{{
-                      rawModal.friendly.baseLine
+                      friendly.baseLine
                     }}</span>
                   </div>
                 </div>
 
                 <div
-                  v-if="rawModal.friendly.baseTiers?.length"
+                  v-if="friendly.baseTiers?.length"
                   class="rounded-xl border border-orange-200/70 p-3 dark:border-orange-900/40"
                 >
                   <div class="mb-1.5 text-sm font-semibold text-orange-600 dark:text-orange-400">
                     分段定价
                   </div>
                   <div
-                    v-for="(tier, idx) in rawModal.friendly.baseTiers"
+                    v-for="(tier, idx) in friendly.baseTiers"
                     :key="'bt' + idx"
                     class="cursor-pointer font-num leading-relaxed hover:underline"
                     title="点击复制"
@@ -853,6 +970,11 @@
                     <template v-if="tier.parts?.length">
                       <span v-for="(part, pidx) in tier.parts" :key="'btp' + pidx" class="ml-1">
                         <span class="text-gray-500 dark:text-gray-400">{{ part.label }}:</span>
+                        <span
+                          v-if="part.changed && part.originalValue"
+                          class="mx-0.5 text-xs text-gray-400 line-through"
+                          >{{ part.originalValue }}</span
+                        >
                         <span class="font-medium" :class="priceToneClass(part.key)">{{
                           part.value
                         }}</span>
@@ -868,20 +990,20 @@
                 </div>
 
                 <div
-                  v-if="rawModal.friendly.tierLines?.length"
+                  v-if="friendly.tierLines?.length"
                   class="rounded-xl border border-violet-200/70 p-3 dark:border-violet-900/40"
                 >
                   <div class="mb-1.5 text-sm font-semibold text-violet-600 dark:text-violet-400">
                     分级定价
                   </div>
                   <p
-                    v-if="rawModal.friendly.tierLines.some((line) => line.estimated || String(line.label).includes('推导'))"
+                    v-if="friendly.tierLines.some((line) => line.estimated || String(line.label).includes('推导'))"
                     class="mb-1 text-sm text-orange-600 dark:text-orange-400"
                   >
                     标注「推导」的长上下文单价由基础档倍率估算，非官方独立报价，对账请以实收字段为准。
                   </p>
                   <div
-                    v-for="(line, idx) in rawModal.friendly.tierLines"
+                    v-for="(line, idx) in friendly.tierLines"
                     :key="'tl' + idx"
                     class="cursor-pointer font-num leading-relaxed hover:underline"
                     title="点击复制"
@@ -895,6 +1017,11 @@
                     <template v-if="line.parts?.length">
                       <span v-for="(part, pidx) in line.parts" :key="'tlp' + pidx" class="ml-1">
                         <span class="text-gray-500 dark:text-gray-400">{{ part.label }}:</span>
+                        <span
+                          v-if="part.changed && part.originalValue"
+                          class="mx-0.5 text-xs text-gray-400 line-through"
+                          >{{ part.originalValue }}</span
+                        >
                         <span class="font-medium" :class="priceToneClass(part.key)">{{
                           part.value
                         }}</span>
@@ -910,28 +1037,52 @@
                 </div>
 
                 <div
-                  v-if="rawModal.friendly.multimodalLine"
+                  v-if="friendly.multimodalLine"
                   class="rounded-xl border border-teal-200/70 p-3 dark:border-teal-900/40"
                 >
                   <div class="mb-1.5 text-sm font-semibold text-teal-600 dark:text-teal-400">
                     多模态定价
                   </div>
                   <div
-                    class="cursor-pointer font-num font-medium text-teal-700 hover:underline dark:text-teal-300"
+                    class="cursor-pointer font-num leading-relaxed hover:underline"
                     title="点击复制"
-                    @click="copyCell(rawModal.friendly.multimodalLine)"
+                    @click="copyCell(friendly.multimodalLine)"
                   >
-                    {{ rawModal.friendly.multimodalLine }}
+                    <template v-if="friendly.multimodalParts?.length">
+                      <span
+                        v-for="(part, midx) in friendly.multimodalParts"
+                        :key="'mmp' + midx"
+                        class="mr-2 inline-block"
+                      >
+                        <span class="text-gray-500 dark:text-gray-400">{{ part.label }}:</span>
+                        <span
+                          v-if="part.changed && part.originalValue"
+                          class="mx-0.5 text-xs text-gray-400 line-through"
+                          >{{ part.originalValue }}</span
+                        >
+                        <span class="font-medium text-teal-700 dark:text-teal-300">{{
+                          part.value
+                        }}</span>
+                        <span
+                          v-if="midx < friendly.multimodalParts.length - 1"
+                          class="text-gray-300 dark:text-gray-600"
+                          >,
+                        </span>
+                      </span>
+                    </template>
+                    <span v-else class="font-medium text-teal-700 dark:text-teal-300">{{
+                      friendly.multimodalLine
+                    }}</span>
                   </div>
                 </div>
 
-                <div v-if="rawModal.friendly.capabilityTags?.length">
+                <div v-if="friendly.capabilityTags?.length">
                   <div class="mb-1.5 text-sm font-semibold text-gray-600 dark:text-gray-300">
                     全部能力
                   </div>
                   <div class="flex flex-wrap gap-1">
                     <span
-                      v-for="tag in rawModal.friendly.capabilityTags"
+                      v-for="tag in friendly.capabilityTags"
                       :key="tag"
                       class="rounded bg-blue-50 px-1.5 py-0.5 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300"
                       >{{ tag }}</span
@@ -941,10 +1092,10 @@
 
                 <p
                   v-if="
-                    !rawModal.friendly.baseLine &&
-                    !rawModal.friendly.baseTiers?.length &&
-                    !rawModal.friendly.tierLines?.length &&
-                    !rawModal.friendly.multimodalLine
+                    !friendly.baseLine &&
+                    !friendly.baseTiers?.length &&
+                    !friendly.tierLines?.length &&
+                    !friendly.multimodalLine
                   "
                   class="text-gray-500 dark:text-gray-400"
                 >
@@ -1009,6 +1160,7 @@ import ModalTransition from '@/components/common/modal_transition.vue'
 import CustomDropdown from '@/components/common/custom_dropdown.vue'
 import SegmentedTabs from '@/components/common/segmented_tabs.vue'
 import InternalModelEditor from '@/components/settings/internal_model_editor.vue'
+import ModelPromoModal from '@/components/settings/model_promo_modal.vue'
 import { registerModalEscape } from '@/libs/modal_escape'
 import {
   getImportableModelsApi,
@@ -1028,7 +1180,16 @@ import { isOk, msgOf } from '@/libs/http_envelope'
 import { showToast, copyText } from '@/libs/tools'
 import { formatLocalDateTime } from '@/libs/time'
 import { sortModelsForDisplay } from '@/libs/model_sort'
-import { buildModelPricingDetailView } from '@/libs/model_pricing_detail_format'
+import { buildModelPricingDetailView, formatPriceMoney } from '@/libs/model_pricing_detail_format'
+import {
+  computePromoPrice,
+  formatBeijingDateTime,
+  formatPromoDiscount,
+  formatPromoSummary,
+  isPromoActive,
+  promoStatusMeta
+} from '@/libs/model_promo'
+import { usePromoClock } from '@/libs/use_promo_clock'
 
 const props = defineProps({
   // 用户统计页只读模式：走公开接口，隐藏刷新与原始数据操作
@@ -1066,8 +1227,10 @@ const pricingData = ref({})
 const pricingStatus = ref({})
 const searchQuery = ref('')
 const activeProvider = ref('')
+const promoOnly = ref(false)
 const sortField = ref('display')
 const sortAsc = ref(true)
+const promoEditor = ref({ show: false, modelName: '', promo: null, basePrices: null })
 
 
 const rawModal = ref({
@@ -1077,7 +1240,6 @@ const rawModal = ref({
   content: '',
   viewMode: 'friendly', // friendly | json
   scope: 'one', // one | all
-  friendly: null,
   friendlyAll: null,
   modelName: '',
   isInternal: false
@@ -1131,15 +1293,42 @@ const buildCapabilityTags = (data) => {
   if (data.input_cost_per_token_priority != null || data.output_cost_per_token_priority != null) {
     tags.push('Priority')
   }
+  if (
+    data.input_cost_per_token_ultrafast != null ||
+    data.output_cost_per_token_ultrafast != null
+  ) {
+    tags.push('Ultrafast')
+  }
   if (data.input_cost_per_token_flex != null || data.output_cost_per_token_flex != null) {
     tags.push('Flex')
   }
   return tags
 }
 
-const allModels = computed(() =>
-  Object.entries(pricingData.value).map(([name, data]) => {
+const promoNow = usePromoClock(() =>
+  Object.values(pricingData.value || {}).map((item) => item?._promo)
+)
+
+const allModels = computed(() => {
+  const nowMs = promoNow.value
+  return Object.entries(pricingData.value).map(([name, data]) => {
     const litellmProvider = (data.litellm_provider || '').trim()
+    const rawPromo = data._promo && typeof data._promo === 'object' ? data._promo : null
+    const visiblePromo = props.readonly && rawPromo?.showToClient === false ? null : rawPromo
+    const activePromo = isPromoActive(visiblePromo, nowMs) ? visiblePromo : null
+    const inputCost = toPerM(data.input_cost_per_token)
+    const outputCost = toPerM(data.output_cost_per_token)
+    const cacheCreateCost = toPerM(data.cache_creation_input_token_cost)
+    const cacheCreate1hCost = toPerM(data.cache_creation_input_token_cost_above_1hr)
+    const cacheCreate12hCost = toPerM(data.cache_creation_input_token_cost_above_12hr)
+    const cacheReadCost = toPerM(data.cache_read_input_token_cost)
+    const promoPrices = {
+      input: computePromoPrice(inputCost, activePromo, 'standard'),
+      output: computePromoPrice(outputCost, activePromo, 'standard'),
+      cacheCreate: computePromoPrice(cacheCreateCost, activePromo, 'standard'),
+      cacheCreate1h: computePromoPrice(cacheCreate1hCost, activePromo, 'standard'),
+      cacheRead: computePromoPrice(cacheReadCost, activePromo, 'standard')
+    }
     return {
       name,
       // 优先用价格表官方供应商字段，缺失时按模型名推断
@@ -1147,11 +1336,20 @@ const allModels = computed(() =>
       billingSource: data._billingSource === 'internal' ? 'internal' : 'seed',
       mode: data.mode || '',
       deprecationDate: data.deprecation_date || '',
-      inputCost: toPerM(data.input_cost_per_token),
-      outputCost: toPerM(data.output_cost_per_token),
-      cacheCreateCost: toPerM(data.cache_creation_input_token_cost),
-      cacheCreate1hCost: toPerM(data.cache_creation_input_token_cost_above_1hr),
-      cacheReadCost: toPerM(data.cache_read_input_token_cost),
+      inputCost,
+      outputCost,
+      cacheCreateCost,
+      cacheCreate1hCost,
+      cacheCreate12hCost,
+      cacheReadCost,
+      effectiveInputCost: promoPrices.input.effective,
+      effectiveOutputCost: promoPrices.output.effective,
+      promoPrices,
+      rawPromo,
+      activePromo,
+      promoMeta: promoStatusMeta(rawPromo, nowMs),
+      promoDiscountText: activePromo ? formatPromoDiscount(activePromo) : '',
+      promoSummary: activePromo ? formatPromoSummary(activePromo) : '',
       priorityInputCost: toPerM(data.input_cost_per_token_priority),
       priorityOutputCost: toPerM(data.output_cost_per_token_priority),
       maxInputTokens: data.max_input_tokens || data.max_tokens || 0,
@@ -1161,7 +1359,9 @@ const allModels = computed(() =>
       capabilityTags: buildCapabilityTags(data)
     }
   })
-)
+})
+
+const activePromoCount = computed(() => allModels.value.filter((m) => Boolean(m.activePromo)).length)
 
 // 从当前数据动态收集供应商列表，供可搜索下拉使用
 const providerOptions = computed(() => {
@@ -1207,6 +1407,9 @@ const filteredModels = computed(() => {
   if (activeProvider.value) {
     models = models.filter((model) => model.provider === activeProvider.value)
   }
+  if (promoOnly.value) {
+    models = models.filter((model) => Boolean(model.activePromo))
+  }
 
   // 模糊搜索：空格拆多关键词，全部命中（模型名/供应商/mode/能力标签）
   const raw = (searchQuery.value || '').trim().toLowerCase()
@@ -1239,8 +1442,8 @@ const sortedModels = computed(() => {
   }
 
   const fieldMap = {
-    input: (model) => model.inputCost ?? -1,
-    output: (model) => model.outputCost ?? -1
+    input: (model) => model.effectiveInputCost ?? model.inputCost ?? -1,
+    output: (model) => model.effectiveOutputCost ?? model.outputCost ?? -1
   }
   const getter = fieldMap[sortField.value]
   if (!getter) return sortModelsForDisplay(models)
@@ -1276,15 +1479,7 @@ const detectProvider = (name) => {
   return ''
 }
 
-const formatPrice = (price) => {
-  if (price == null || price === '') return '-'
-  const num = Number(price)
-  if (!Number.isFinite(num)) return '-'
-  if (num === 0) return '$0'
-  if (Math.abs(num) < 0.01) return `$${num.toFixed(4)}`
-  if (Math.abs(num) < 1) return `$${num.toFixed(3)}`
-  return `$${num.toFixed(2)}`
-}
+const formatPrice = (price) => formatPriceMoney(price) ?? '-'
 
 // 详情弹窗价格语义色
 const priceToneClass = (key) => {
@@ -1301,6 +1496,7 @@ const priceToneClass = (key) => {
 
 const serviceTierLabelClass = (line) => {
   const tier = String(line?.tier || line?.label || '').toLowerCase()
+  if (tier.includes('ultrafast')) return 'text-rose-600 dark:text-rose-400'
   if (tier.includes('priority')) return 'text-violet-700 dark:text-violet-300'
   if (tier.includes('flex')) return 'text-cyan-700 dark:text-cyan-300'
   if (tier.includes('batch')) return 'text-slate-600 dark:text-slate-300'
@@ -1335,9 +1531,19 @@ const toggleSort = (field) => {
 
 // tone：价格语义色（对齐 llysc 输入绿/输出红）
 const buildFriendlyOne = (name, data) => {
-  // 对齐 llysc 详情：基础价 / 分段 / Priority·Flex 分级 / 多模态 / 能力
-  return buildModelPricingDetailView(name, data && typeof data === 'object' ? data : {})
+  const rawPromo = data?._promo && typeof data._promo === 'object' ? data._promo : null
+  const visiblePromo = props.readonly && rawPromo?.showToClient === false ? null : rawPromo
+  // 对齐 llysc 详情：基础价 / 分段 / Priority·Flex 分级 / 多模态 / 能力 + 限时优惠
+  return buildModelPricingDetailView(name, data && typeof data === 'object' ? data : {}, {
+    promo: visiblePromo,
+    nowMs: promoNow.value
+  })
 }
+
+const friendly = computed(() => {
+  const { show, scope, modelName } = rawModal.value
+  return show && scope === 'one' ? buildFriendlyOne(modelName, pricingData.value[modelName]) : null
+})
 
 const buildFriendlyAll = () => {
   const models = allModels.value
@@ -1370,7 +1576,6 @@ const showRawOne = (name) => {
     content: JSON.stringify(data, null, 2),
     viewMode: 'friendly',
     scope: 'one',
-    friendly: buildFriendlyOne(name, data),
     friendlyAll: null,
     modelName: name,
     isInternal: data._billingSource === 'internal'
@@ -1385,7 +1590,6 @@ const showRawAll = () => {
     content: JSON.stringify(pricingData.value, null, 2),
     viewMode: 'friendly',
     scope: 'all',
-    friendly: null,
     friendlyAll: buildFriendlyAll(),
     modelName: '',
     isInternal: false
@@ -1398,8 +1602,8 @@ const copyRaw = () => {
     return
   }
   // 友好模式：复制 llysc 风格摘要
-  if (rawModal.value.scope === 'one' && rawModal.value.friendly?.summaryText) {
-    copyText(rawModal.value.friendly.summaryText)
+  if (rawModal.value.scope === 'one' && friendly.value?.summaryText) {
+    copyText(friendly.value.summaryText)
     return
   }
   if (rawModal.value.scope === 'all' && rawModal.value.friendlyAll) {
@@ -1641,6 +1845,35 @@ const openEditInternalByName = async (name) => {
 const handleInternalSaved = async () => {
   await loadData()
   await loadModelCatalog()
+}
+
+const openPromoModal = (model) => {
+  if (!model?.name) return
+  promoEditor.value = {
+    show: true,
+    modelName: model.name,
+    promo: model.rawPromo ? JSON.parse(JSON.stringify(model.rawPromo)) : null,
+    basePrices: {
+      inputCost: model.inputCost,
+      outputCost: model.outputCost,
+      cacheCreateCost: model.cacheCreateCost,
+      cacheCreate1hCost: model.cacheCreate1hCost,
+      cacheCreate12hCost: model.cacheCreate12hCost,
+      cacheReadCost: model.cacheReadCost
+    }
+  }
+}
+
+const openPromoFromDetail = (name) => {
+  const row = allModels.value.find((m) => m.name === name)
+  rawModal.value.show = false
+  if (row) {
+    openPromoModal(row)
+  }
+}
+
+const handlePromoSaved = async () => {
+  await loadData()
 }
 
 let releaseRawEsc = null

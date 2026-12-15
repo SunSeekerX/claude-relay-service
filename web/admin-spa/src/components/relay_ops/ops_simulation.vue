@@ -29,10 +29,10 @@
         </option>
       </select>
       <select v-if="openAI" v-model="form.serviceTier" aria-label="服务档位">
-        <option value="">默认档位</option>
-        <option value="priority">Priority</option>
-        <option value="flex">Flex</option>
-        <option value="ultrafast">Ultrafast</option>
+        <option value="">未指定档位</option>
+        <option v-for="tier in tiers" :key="tier" :value="tier">
+          {{ tier === 'fast' ? 'Fast（Priority 别名）' : formatServiceTier(tier) }}
+        </option>
       </select>
       <select v-if="!form.routeCode" v-model="form.provider" aria-label="原有绑定平台">
         <option value="">协议默认平台</option>
@@ -136,9 +136,14 @@
 <script setup>
 import { computed, reactive, ref, onBeforeUnmount, watch } from 'vue'
 import { getApiKeysWithParamsApi, getRelayRoutesApi, relayOpsApi as api } from '@/libs/http_apis'
+import { formatServiceTier } from '@/libs/relay_observation'
 import { money, label, unwrap } from './helpers'
 const props = defineProps({prefill: {type: Object,required:true}, refreshId: {type: Number,required:true}})
 const original = props.prefill
+const tiers = ['auto', 'default', 'priority', 'fast', 'flex', 'ultrafast']
+const requestedTier = Object.hasOwn(original, 'requestedServiceTier')
+  ? original.requestedServiceTier
+  : original.serviceTier
 const keyword = ref(''),
   keys = ref([]),
   routes = ref([]),
@@ -151,12 +156,7 @@ const form = reactive({
   format: original.format || 'openai-responses',
   routeCode: original.route === '默认' ? '' : (original.route ?? ''),
   provider: '',
-  serviceTier:
-    original.serviceTier === 'fast'
-      ? 'priority'
-      : ['priority', 'flex', 'ultrafast'].includes(original.serviceTier)
-        ? original.serviceTier
-        : '',
+  serviceTier: tiers.includes(requestedTier) ? requestedTier : '',
   model: original.requested || original.model || ''
 })
 const openAI = computed(() => ['openai-responses', 'openai-chat'].includes(form.format))

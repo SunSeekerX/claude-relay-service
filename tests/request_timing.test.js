@@ -1,6 +1,8 @@
 import { jest } from '@jest/globals'
 import { Readable } from 'node:stream'
 import {
+  markBodyReceived,
+  markBodyReady,
   startRequestTiming,
   finishRequestTiming,
   trackRequestTiming,
@@ -39,16 +41,73 @@ it('captures stages at their boundaries and resolves metadata after the first co
   finishUpstreamTiming(req)
   now = 1040
   req.firstTokenAt = now
-  expect(finalizeRequestDetailMeta(meta).timings).toEqual({
+  expect(finalizeRequestDetailMeta(meta).timings).toMatchObject({
     authenticationMs: 5,
     schedulingMs: 5,
     localPreparationMs: 10,
     upstreamHeadersMs: 10,
     upstreamResponseMs: null,
     firstContentWaitMs: 10,
-    upstreamAttempts: 1
+    upstreamAttempts: 1,
+    unattributedFirstMs: 0,
+    afterBodyFirstTokenMs: null,
   })
   expect(buildFailedRequestDetailPayload({ req, statusCode: 502 }).timings).toEqual(meta.timings)
+})
+
+it('splits a slow upload from parsing, waiting and post-body latency', () => {
+  const req = { requestStartedAt: 1000, body: { stream: true } }
+  now = 30000
+  markBodyReceived(req)
+  now = 30350
+  markBodyReady(req)
+  now = 30355
+  startRequestTiming(req, 'authentication')
+  now = 30356
+  finishRequestTiming(req, 'authentication')
+  now = 30357
+  startRequestTiming(req, 'scheduling')
+  now = 30358
+  finishRequestTiming(req, 'scheduling')
+  now = 30359
+  startUpstreamTiming(req)
+  now += 9307
+  finishUpstreamTiming(req)
+  req.firstTokenAt = now + 8375
+  expect(getRequestTimings(req)).toMatchObject({
+    bodyReadMs: 29000,
+    bodyParseMs: 350,
+    preAuthWaitMs: 5,
+    authenticationMs: 1,
+    preScheduleWaitMs: 1,
+    schedulingMs: 1,
+    localPreparationMs: 1,
+    upstreamHeadersMs: 9307,
+    firstContentWaitMs: 8375,
+    afterBodyFirstTokenMs: 17691,
+    unattributedFirstMs: 0,
+  })
+})
+
+it('keeps retry time out of local preparation and attributes the residual exactly once', () => {
+  const req = { requestStartedAt: now }
+  markBodyReceived(req)
+  markBodyReady(req)
+  startRequestTiming(req, 'authentication')
+  finishRequestTiming(req, 'authentication')
+  now += 5
+  startUpstreamTiming(req)
+  now += 2500
+  startUpstreamTiming(req)
+  now += 50
+  finishUpstreamTiming(req)
+  req.firstTokenAt = now + 10
+  expect(getRequestTimings(req)).toMatchObject({
+    localPreparationMs: 5,
+    upstreamAttempts: 2,
+    afterBodyFirstTokenMs: 2565,
+    unattributedFirstMs: 2500,
+  })
 })
 
 it('retains zero and leaves unobserved stages empty', () => {

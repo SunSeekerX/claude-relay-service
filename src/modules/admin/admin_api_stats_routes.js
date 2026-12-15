@@ -26,6 +26,7 @@ import {
   createChatCompletionsTestPayload,
 } from '../../common/test_payload_helper.js'
 import { pricingService } from '../pricing/pricing_service.js'
+import { modelPromoService } from '../pricing/pricing_model_promo_service.js'
 import { toPublicPricingMap } from '../pricing/pricing_model_pricing_convert.js'
 import { parseObjectBody } from '../../common/parse_body.js'
 import { quotaCardService } from '../payment/payment_quota_card_service.js'
@@ -1550,6 +1551,7 @@ router.get(
     if (!pricingService.pricingData || Object.keys(pricingService.pricingData).length === 0) {
       await pricingService.loadPricingData()
     }
+    await modelPromoService.ensureFresh()
     const status = pricingService.getStatus()
     // 公开面只投影展示字段，禁止把内部 metadata 任意键暴露给未认证访客
     const pricing = toPublicPricingMap(pricingService.getEffectivePricingData())

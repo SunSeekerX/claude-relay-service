@@ -13,15 +13,23 @@ export const IMPORTABLE_MODES = new Set([
   'rerank',
 ])
 
-const getFirstDefined = (obj, keys) => {
-  for (const key of keys) {
-    const value = obj?.[key]
-    if (value !== null) {
-      return value
-    }
-  }
-  return undefined
-}
+const billingPriceFields = [
+  'input_cost_per_token',
+  'output_cost_per_token',
+  'input_cost_per_image_token',
+  'output_cost_per_image_token',
+  'input_cost_per_image',
+  'output_cost_per_image',
+  'input_cost_per_audio_per_second',
+  'output_cost_per_audio_per_second',
+  'input_cost_per_video_per_second',
+  'output_cost_per_video_per_second',
+  'input_cost_per_request',
+  'input_cost_per_query',
+]
+
+export const hasBillableUnitPrice = (pricing) =>
+  billingPriceFields.some((field) => Number.isFinite(pricing?.[field]) && pricing[field] >= 0)
 
 // per-token → per-million 字符串。用 String 入乘，避免 2e-7 变 0.19999999999999998
 export const formatPerM = (value) => {
@@ -169,70 +177,45 @@ const buildImportedCapabilities = (raw) => ({
   service_tier: raw.supports_service_tier ?? false,
 })
 
-// 从 litellm 动态提取分段定价（$/M）
+const tokenRateFields = {
+  input_per_million_tokens: 'input_cost_per_token',
+  output_per_million_tokens: 'output_cost_per_token',
+  cache_write_per_million_tokens: 'cache_creation_input_token_cost',
+  cache_write_1h_per_million_tokens: 'cache_creation_input_token_cost_above_1hr',
+  cache_write_12h_per_million_tokens: 'cache_creation_input_token_cost_above_12hr',
+  cache_read_per_million_tokens: 'cache_read_input_token_cost',
+}
+
+const readRates = (raw, suffix) => {
+  const rates = {}
+  for (const [field, key] of Object.entries(tokenRateFields)) {
+    setIfDefined(rates, field, toPerMOpt(raw[key + suffix]))
+  }
+  return rates
+}
+
 const extractTiersPerM = (raw, suffix = '') => {
   const thresholds = new Set()
-  const suffixes = !suffix
-    ? ['']
-    : suffix === 'batch' || suffix === 'flex'
-      ? ['_batch', '_batches', '_flex']
-      : [`_${suffix}`]
-
-  for (const key of Object.keys(raw || {})) {
-    const matched =
-      key.match(/_per_token_above_(\d+)k_tokens(_.+)?$/) || key.match(/token_cost_above_(\d+)k_tokens(_.+)?$/)
-    if (!matched) {
-      continue
+  for (const key of Object.keys(raw)) {
+    const match = key.match(/_above_(\d+)k_tokens(.*)$/)
+    if (match && match[2] === suffix) {
+      thresholds.add(Number(match[1]) * 1000)
     }
-    const keySuffix = matched[2] ?? ''
-    if (!suffixes.includes(keySuffix)) {
-      continue
+  }
+  const tiers = []
+  for (const threshold of [...thresholds].sort((a, b) => a - b)) {
+    const rates = readRates(raw, `_above_${threshold / 1000}k_tokens${suffix}`)
+    if (Object.keys(rates).length) {
+      tiers.push({ threshold, ...rates })
     }
-    thresholds.add(Number(matched[1]) * 1000)
   }
+  return tiers.length ? tiers : undefined
+}
 
-  if (thresholds.size === 0) {
-    return null
-  }
-
-  return [...thresholds]
-    .sort((a, b) => a - b)
-    .map((threshold) => {
-      const tag = `${threshold / 1000}k`
-      return {
-        threshold,
-        input_per_million_tokens: toPerMOpt(
-          getFirstDefined(
-            raw,
-            suffixes.map((sfx) => `input_cost_per_token_above_${tag}_tokens${sfx}`),
-          ),
-        ),
-        output_per_million_tokens: toPerMOpt(
-          getFirstDefined(
-            raw,
-            suffixes.map((sfx) => `output_cost_per_token_above_${tag}_tokens${sfx}`),
-          ),
-        ),
-        cache_write_per_million_tokens: toPerMOpt(
-          getFirstDefined(
-            raw,
-            suffixes.map((sfx) => `cache_creation_input_token_cost_above_${tag}_tokens${sfx}`),
-          ),
-        ),
-        cache_write_1h_per_million_tokens: toPerMOpt(
-          getFirstDefined(
-            raw,
-            suffixes.map((sfx) => `cache_creation_input_token_cost_above_1hr_above_${tag}_tokens${sfx}`),
-          ),
-        ),
-        cache_read_per_million_tokens: toPerMOpt(
-          getFirstDefined(
-            raw,
-            suffixes.map((sfx) => `cache_read_input_token_cost_above_${tag}_tokens${sfx}`),
-          ),
-        ),
-      }
-    })
+const readServicePricing = (raw, suffix) => {
+  const rates = readRates(raw, suffix)
+  const tiers = extractTiersPerM(raw, suffix)
+  return tiers || Object.keys(rates).length ? { ...rates, price_tiers: tiers } : undefined
 }
 
 const scalePerMField = (longVal, baseVal, priVal) => {
@@ -291,7 +274,7 @@ const derivePriorityTiersFromBase = (baseTiers, basePrices, priorityPrices) => {
 }
 
 const buildMultimodalPricing = (raw) => {
-  const toStr = (value) => (value !== null ? String(value) : undefined)
+  const toStr = (value) => (value === null || value === undefined ? undefined : String(value))
   const scq = raw.search_context_cost_per_query
   const imageTierEntries = [
     { condition: '512x512', key: 'output_cost_per_image_above_512_and_512_pixels' },
@@ -309,14 +292,18 @@ const buildMultimodalPricing = (raw) => {
   const imageOutputTiers = imageTierEntries
     .map((entry) => {
       const value = raw[entry.key]
-      return value !== null ? { condition: entry.condition, output_per_image: toStr(value) } : null
+      return value !== null && value !== undefined
+        ? { condition: entry.condition, output_per_image: toStr(value) }
+        : null
     })
     .filter(Boolean)
 
   const videoInputTiers = [8, 15]
     .map((seconds) => {
       const value = raw[`input_cost_per_video_per_second_above_${seconds}s_interval`]
-      return value !== null ? { threshold_seconds: seconds, input_per_second: toStr(value) } : null
+      return value !== null && value !== undefined
+        ? { threshold_seconds: seconds, input_per_second: toStr(value) }
+        : null
     })
     .filter(Boolean)
 
@@ -409,52 +396,34 @@ const buildMultimodalPricing = (raw) => {
   }
 }
 
-const getFlexPricingRaw = (raw) => ({
-  input: getFirstDefined(raw, [
-    'input_cost_per_token_flex',
-    'input_cost_per_token_batches',
-    'input_cost_per_token_batch',
-  ]),
-  output: getFirstDefined(raw, [
-    'output_cost_per_token_flex',
-    'output_cost_per_token_batches',
-    'output_cost_per_token_batch',
-  ]),
-  cacheWrite: getFirstDefined(raw, [
-    'cache_creation_input_token_cost_flex',
-    'cache_creation_input_token_cost_batches',
-    'cache_creation_input_token_cost_batch',
-  ]),
-  cacheRead: getFirstDefined(raw, [
-    'cache_read_input_token_cost_flex',
-    'cache_read_input_token_cost_batches',
-    'cache_read_input_token_cost_batch',
-  ]),
-})
+const TRANSIENT_EFFECTIVE_KEYS = new Set(['_promo', '_billingSource'])
+
+const stripTransientEffectiveFields = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {}
+  }
+  const cleaned = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (TRANSIENT_EFFECTIVE_KEYS.has(key)) {
+      continue
+    }
+    cleaned[key] = value
+  }
+  return cleaned
+}
 
 // LiteLLM 种子条目 → 内部完整模型记录（导入用）
 export const litellmToInternalModel = (name, raw) => {
   const modelName = cleanModelName(name)
-  const source = raw && typeof raw === 'object' ? raw : {}
-  const flexPricingRaw = getFlexPricingRaw(source)
-  const priorityCacheWrite1h = getFirstDefined(source, ['cache_creation_input_token_cost_above_1hr_priority'])
-  const flexCacheWrite1h = getFirstDefined(source, [
-    'cache_creation_input_token_cost_above_1hr_flex',
-    'cache_creation_input_token_cost_above_1hr_batches',
-    'cache_creation_input_token_cost_above_1hr_batch',
-  ])
+  const source = stripTransientEffectiveFields(raw)
+  const priorityCacheWrite1h = source.cache_creation_input_token_cost_above_1hr_priority
   const priceTiers = extractTiersPerM(source)
   const baseInputPerM = toPerM(source.input_cost_per_token)
   const baseOutputPerM = toPerM(source.output_cost_per_token)
   const baseCacheWritePerM = toPerMOpt(source.cache_creation_input_token_cost)
   const baseCacheWrite1hPerM = get1hCachePerM(source, modelName)
   const baseCacheReadPerM = toPerMOpt(source.cache_read_input_token_cost)
-  const hasPriority =
-    source.input_cost_per_token_priority !== null ||
-    source.output_cost_per_token_priority !== null ||
-    source.cache_creation_input_token_cost_priority !== null ||
-    priorityCacheWrite1h !== null ||
-    source.cache_read_input_token_cost_priority !== null
+  const priority = readServicePricing(source, '_priority')
   const priorityInputPerM = toPerMOpt(source.input_cost_per_token_priority)
   const priorityOutputPerM = toPerMOpt(source.output_cost_per_token_priority)
   const priorityCacheWritePerM = toPerMOpt(source.cache_creation_input_token_cost_priority)
@@ -464,8 +433,8 @@ export const litellmToInternalModel = (name, raw) => {
   )
   const priorityCacheReadPerM = toPerMOpt(source.cache_read_input_token_cost_priority)
   const priorityTiers =
-    extractTiersPerM(source, 'priority') ??
-    (hasPriority
+    priority?.price_tiers ??
+    (priority
       ? derivePriorityTiersFromBase(
           priceTiers,
           {
@@ -485,42 +454,22 @@ export const litellmToInternalModel = (name, raw) => {
         )
       : undefined)
 
-  const hasFlex =
-    flexPricingRaw.input !== null ||
-    flexPricingRaw.output !== null ||
-    flexPricingRaw.cacheWrite !== null ||
-    flexCacheWrite1h !== null ||
-    flexPricingRaw.cacheRead !== null
-
   const pricing = {
     currency: 'USD',
     input_per_million_tokens: baseInputPerM,
     output_per_million_tokens: baseOutputPerM,
     cache_write_per_million_tokens: baseCacheWritePerM,
     cache_write_1h_per_million_tokens: baseCacheWrite1hPerM,
+    cache_write_12h_per_million_tokens: toPerMOpt(source.cache_creation_input_token_cost_above_12hr),
     cache_read_per_million_tokens: baseCacheReadPerM,
     reasoning_per_million_tokens: toPerMOpt(source.output_cost_per_reasoning_token),
     price_tiers: priceTiers || undefined,
-    priority_pricing: hasPriority
-      ? {
-          input_per_million_tokens: priorityInputPerM,
-          output_per_million_tokens: priorityOutputPerM,
-          cache_write_per_million_tokens: priorityCacheWritePerM,
-          cache_write_1h_per_million_tokens: priorityCacheWrite1hPerM,
-          cache_read_per_million_tokens: priorityCacheReadPerM,
-          price_tiers: priorityTiers,
-        }
+    priority_pricing: priority
+      ? { ...priority, cache_write_1h_per_million_tokens: priorityCacheWrite1hPerM, price_tiers: priorityTiers }
       : undefined,
-    flex_pricing: hasFlex
-      ? {
-          input_per_million_tokens: toPerMOpt(flexPricingRaw.input),
-          output_per_million_tokens: toPerMOpt(flexPricingRaw.output),
-          cache_write_per_million_tokens: toPerMOpt(flexPricingRaw.cacheWrite),
-          cache_write_1h_per_million_tokens: toTier1hPerMOpt(flexCacheWrite1h, flexPricingRaw.cacheWrite),
-          cache_read_per_million_tokens: toPerMOpt(flexPricingRaw.cacheRead),
-          price_tiers: extractTiersPerM(source, 'flex') || extractTiersPerM(source, 'batch') || undefined,
-        }
-      : undefined,
+    flex_pricing: readServicePricing(source, '_flex'),
+    batch_pricing: readServicePricing(source, '_batches') ?? readServicePricing(source, '_batch'),
+    ultrafast_pricing: readServicePricing(source, '_ultrafast'),
     fast_rate_multiplier:
       typeof source.provider_specific_entry?.fast === 'number' && source.provider_specific_entry.fast > 0
         ? source.provider_specific_entry.fast
@@ -558,40 +507,24 @@ const thresholdToTag = (threshold) => {
   return `${n}`
 }
 
-const applyTierFields = (target, tiers, suffix = '') => {
-  if (!Array.isArray(tiers)) {
+const applyRates = (target, block, suffix = '') => {
+  for (const [field, key] of Object.entries(tokenRateFields)) {
+    setIfDefined(target, key + suffix, perMToToken(block[field]))
+  }
+}
+
+const applyServicePricing = (target, block, suffix = '') => {
+  if (!block) {
     return
   }
-  for (const tier of tiers) {
-    const tag = thresholdToTag(tier?.threshold)
-    if (!tag) {
-      continue
+  applyRates(target, block, suffix)
+  if (Array.isArray(block.price_tiers)) {
+    for (const tier of block.price_tiers) {
+      const tag = thresholdToTag(tier?.threshold)
+      if (tag) {
+        applyRates(target, tier, `_above_${tag}_tokens${suffix}`)
+      }
     }
-    setIfDefined(
-      target,
-      `input_cost_per_token_above_${tag}_tokens${suffix}`,
-      perMToToken(tier.input_per_million_tokens),
-    )
-    setIfDefined(
-      target,
-      `output_cost_per_token_above_${tag}_tokens${suffix}`,
-      perMToToken(tier.output_per_million_tokens),
-    )
-    setIfDefined(
-      target,
-      `cache_creation_input_token_cost_above_${tag}_tokens${suffix}`,
-      perMToToken(tier.cache_write_per_million_tokens),
-    )
-    setIfDefined(
-      target,
-      `cache_creation_input_token_cost_above_1hr_above_${tag}_tokens${suffix}`,
-      perMToToken(tier.cache_write_1h_per_million_tokens),
-    )
-    setIfDefined(
-      target,
-      `cache_read_input_token_cost_above_${tag}_tokens${suffix}`,
-      perMToToken(tier.cache_read_per_million_tokens),
-    )
   }
 }
 
@@ -619,7 +552,7 @@ const metadataNonCostBase = (metadata) => {
   }
   const base = {}
   for (const [key, value] of Object.entries(metadata)) {
-    if (isLiteLLMCostKey(key)) {
+    if (TRANSIENT_EFFECTIVE_KEYS.has(key) || isLiteLLMCostKey(key)) {
       continue
     }
     base[key] = value
@@ -651,42 +584,12 @@ export const internalToLiteLLM = (record) => {
     deprecation_date: record.deprecationDate || metaBase.deprecation_date || undefined,
   }
 
-  setIfDefined(out, 'input_cost_per_token', perMToToken(pricing.input_per_million_tokens))
-  setIfDefined(out, 'output_cost_per_token', perMToToken(pricing.output_per_million_tokens))
-  setIfDefined(out, 'cache_creation_input_token_cost', perMToToken(pricing.cache_write_per_million_tokens))
-  setIfDefined(out, 'cache_creation_input_token_cost_above_1hr', perMToToken(pricing.cache_write_1h_per_million_tokens))
-  setIfDefined(out, 'cache_read_input_token_cost', perMToToken(pricing.cache_read_per_million_tokens))
+  applyServicePricing(out, pricing)
+  applyServicePricing(out, pricing.priority_pricing, '_priority')
+  applyServicePricing(out, pricing.flex_pricing, '_flex')
+  applyServicePricing(out, pricing.batch_pricing, '_batches')
+  applyServicePricing(out, pricing.ultrafast_pricing, '_ultrafast')
   setIfDefined(out, 'output_cost_per_reasoning_token', perMToToken(pricing.reasoning_per_million_tokens))
-
-  applyTierFields(out, pricing.price_tiers, '')
-
-  if (pricing.priority_pricing) {
-    const pp = pricing.priority_pricing
-    setIfDefined(out, 'input_cost_per_token_priority', perMToToken(pp.input_per_million_tokens))
-    setIfDefined(out, 'output_cost_per_token_priority', perMToToken(pp.output_per_million_tokens))
-    setIfDefined(out, 'cache_creation_input_token_cost_priority', perMToToken(pp.cache_write_per_million_tokens))
-    setIfDefined(
-      out,
-      'cache_creation_input_token_cost_above_1hr_priority',
-      perMToToken(pp.cache_write_1h_per_million_tokens),
-    )
-    setIfDefined(out, 'cache_read_input_token_cost_priority', perMToToken(pp.cache_read_per_million_tokens))
-    applyTierFields(out, pp.price_tiers, '_priority')
-  }
-
-  if (pricing.flex_pricing) {
-    const fp = pricing.flex_pricing
-    setIfDefined(out, 'input_cost_per_token_flex', perMToToken(fp.input_per_million_tokens))
-    setIfDefined(out, 'output_cost_per_token_flex', perMToToken(fp.output_per_million_tokens))
-    setIfDefined(out, 'cache_creation_input_token_cost_flex', perMToToken(fp.cache_write_per_million_tokens))
-    setIfDefined(
-      out,
-      'cache_creation_input_token_cost_above_1hr_flex',
-      perMToToken(fp.cache_write_1h_per_million_tokens),
-    )
-    setIfDefined(out, 'cache_read_input_token_cost_flex', perMToToken(fp.cache_read_per_million_tokens))
-    applyTierFields(out, fp.price_tiers, '_flex')
-  }
 
   // 多模态 / 其它
   setIfDefined(out, 'input_cost_per_audio_token', perMToToken(pricing.audio_input_per_million_tokens))
@@ -869,6 +772,7 @@ export const emptyPricing = () => ({
   output_per_million_tokens: '',
   cache_write_per_million_tokens: '',
   cache_write_1h_per_million_tokens: '',
+  cache_write_12h_per_million_tokens: '',
   cache_read_per_million_tokens: '',
   reasoning_per_million_tokens: '',
   price_tiers: [],
@@ -877,6 +781,7 @@ export const emptyPricing = () => ({
     output_per_million_tokens: '',
     cache_write_per_million_tokens: '',
     cache_write_1h_per_million_tokens: '',
+    cache_write_12h_per_million_tokens: '',
     cache_read_per_million_tokens: '',
     price_tiers: [],
   },
@@ -885,6 +790,7 @@ export const emptyPricing = () => ({
     output_per_million_tokens: '',
     cache_write_per_million_tokens: '',
     cache_write_1h_per_million_tokens: '',
+    cache_write_12h_per_million_tokens: '',
     cache_read_per_million_tokens: '',
     price_tiers: [],
   },
@@ -1168,7 +1074,7 @@ const sanitizeMetadataValue = (value, depth, keyPath) => {
   if (typeof value === 'object') {
     const out = {}
     for (const [key, child] of Object.entries(value)) {
-      if (METADATA_SENSITIVE_KEY.test(key)) {
+      if (TRANSIENT_EFFECTIVE_KEYS.has(key) || METADATA_SENSITIVE_KEY.test(key)) {
         continue
       }
       out[key] = sanitizeMetadataValue(child, depth + 1, key)
@@ -1255,6 +1161,36 @@ const isPublicPricingKey = (key) => {
   return false
 }
 
+const projectPublicPromo = (promo) => {
+  if (!promo || typeof promo !== 'object' || !promo.enabled || promo.showToClient === false) {
+    return null
+  }
+  const factor = Number(promo.factor)
+  if (!Number.isFinite(factor) || factor <= 0 || factor > 1) {
+    return null
+  }
+  const out = {
+    enabled: true,
+    mode: promo.mode || 'multiplier',
+    factor: String(promo.factor),
+    applyTo: promo.applyTo === 'base' ? 'base' : 'user_only',
+    showToClient: true,
+  }
+  if (Array.isArray(promo.tiers) && promo.tiers.length > 0) {
+    out.tiers = [...promo.tiers]
+  }
+  if (typeof promo.startAt === 'string' && promo.startAt) {
+    out.startAt = promo.startAt
+  }
+  if (typeof promo.endAt === 'string' && promo.endAt) {
+    out.endAt = promo.endAt
+  }
+  if (typeof promo.label === 'string' && promo.label) {
+    out.label = promo.label
+  }
+  return out
+}
+
 export const toPublicPricingEntry = (entry) => {
   if (!entry || typeof entry !== 'object') {
     return entry
@@ -1265,6 +1201,12 @@ export const toPublicPricingEntry = (entry) => {
       continue
     }
     out[key] = value
+  }
+  if (entry._promo) {
+    const publicPromo = projectPublicPromo(entry._promo)
+    if (publicPromo) {
+      out._promo = publicPromo
+    }
   }
   return out
 }

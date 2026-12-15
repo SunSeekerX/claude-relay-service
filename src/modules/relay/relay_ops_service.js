@@ -233,14 +233,26 @@ export const evaluateHealth = async (rows, settings) => {
       continue
     }
     const degraded = status !== 'ok'
-    if (degraded === warnings.has(row.model)) {
+    const previous = warnings.get(row.model)
+    // 更换阈值或非流式流量占比升高时，足够的上游请求数不代表有足够的首字样本。
+    if (
+      !degraded &&
+      previous === 'slow' &&
+      (row.firstLimit !== settings.firstP95 || !(row.firstChecked >= settings.minRequests))
+    ) {
+      continue
+    }
+    if (degraded === Boolean(previous)) {
+      if (degraded && previous !== status) {
+        warnings.set(row.model, status)
+      }
       continue
     }
     if (degraded) {
       if (warnings.size >= limits.alertGroups) {
         warnings.delete(warnings.keys().next().value)
       }
-      warnings.set(row.model, Date.now())
+      warnings.set(row.model, status)
     } else {
       warnings.delete(row.model)
     }
@@ -248,12 +260,13 @@ export const evaluateHealth = async (rows, settings) => {
       at: Date.now(),
       category: 'health',
       model: row.model,
-      reason: status === 'slow' ? '首字 P95 超过阈值' : degraded ? '上游成功率低于阈值' : '模型健康指标已恢复',
+      reason: status === 'slow' ? '解析后首字 P95 超过阈值' : degraded ? '上游成功率低于阈值' : '模型健康指标已恢复',
       success: row.success,
       upstream: row.upstream,
       upstreamSuccess: row.upstreamSuccess,
       minSuccess: settings.minSuccess,
       firstP95: row.firstP95,
+      afterBodyP95: row.afterBodyP95,
       firstLimit: settings.firstP95,
       firstChecked: row.firstChecked,
       firstOver: row.firstOver,

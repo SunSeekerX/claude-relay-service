@@ -12,6 +12,7 @@ import { logger } from '../../common/logger.js'
 import { config } from '../../../config/config.js'
 import { pricingService } from '../pricing/pricing_service.js'
 import { modelService } from '../pricing/pricing_model_service.js'
+import { modelPromoService } from '../pricing/pricing_model_promo_service.js'
 import { initTranslatorRegistry, listTranslators } from '../relay/translator/relay_translator_index.js'
 import { asyncRoute } from '../../common/route_handler.js'
 import { HttpError, ok, badRequest, notFound } from '../../common/http_result.js'
@@ -409,6 +410,7 @@ router.get(
     if (!pricingService.pricingData || Object.keys(pricingService.pricingData).length === 0) {
       await pricingService.loadPricingData()
     }
+    await modelPromoService.ensureFresh()
     const data = pricingService.getEffectivePricingData() || {}
     // meta 随价表一并放入 data 会污染模型名 key；价表本身作为 data，meta 作为并列字段
     // 前端现用 response.data 取价表 map，故返回价表本体；meta 若需要可走 status 接口
@@ -480,7 +482,7 @@ router.get(
       await pricingService.loadPricingData()
     }
     // 含 Grok 媒体兜底等 effective 条目，否则列表可见却无法导入
-    const models = modelService.listImportableModels(pricingService.getEffectivePricingData())
+    const models = modelService.listImportableModels(pricingService.getEffectivePricingData({ forImport: true }))
     return { models, total: models.length }
   }),
 )
@@ -495,7 +497,7 @@ router.post(
       if (!pricingService.pricingData || Object.keys(pricingService.pricingData).length === 0) {
         await pricingService.loadPricingData()
       }
-      return await modelService.importModels(models, pricingService.getEffectivePricingData())
+      return await modelService.importModels(models, pricingService.getEffectivePricingData({ forImport: true }))
     } catch (error) {
       rethrowAsClientOrServerError(error, '导入模型失败')
     }
@@ -550,7 +552,7 @@ router.post(
         await pricingService.loadPricingData()
       }
       // 与价表展示同源：种子 + Grok 兜底 + 已有内部覆盖
-      return modelService.buildFromSeed(name, pricingService.getEffectivePricingData(), {
+      return modelService.buildFromSeed(name, pricingService.getEffectivePricingData({ forImport: true }), {
         asCopy: !!asCopy,
       })
     } catch (error) {
@@ -582,6 +584,42 @@ router.put(
       return await modelService.saveInternalModel(body)
     } catch (error) {
       rethrowAsClientOrServerError(error, '保存内部模型失败')
+    }
+  }),
+)
+
+// === 单模型限时优惠管理 ===
+router.get(
+  '/models/promos',
+  authenticateAdmin,
+  asyncRoute('Failed to list model promos', async () => {
+    await modelPromoService.ensureFresh()
+    const promos = modelPromoService.listPromos()
+    return { promos, total: promos.length }
+  }),
+)
+
+router.put(
+  '/models/promos/:name',
+  authenticateAdmin,
+  asyncRoute('Failed to save model promo', async (req) => {
+    try {
+      const body = parseObjectBody(req.body, '保存模型限时优惠')
+      return await modelPromoService.setPromo(req.params.name, body)
+    } catch (error) {
+      rethrowAsClientOrServerError(error, '保存模型限时优惠失败')
+    }
+  }),
+)
+
+router.delete(
+  '/models/promos/:name',
+  authenticateAdmin,
+  asyncRoute('Failed to delete model promo', async (req) => {
+    try {
+      return await modelPromoService.removePromo(req.params.name)
+    } catch (error) {
+      rethrowAsClientOrServerError(error, '取消模型限时优惠失败')
     }
   }),
 )

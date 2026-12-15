@@ -5,6 +5,7 @@ import { config } from '../../../config/config.js'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
 import { serviceRatesService } from '../payment/payment_service_rates_service.js'
+import { PROMO_SNAPSHOT } from '../pricing/pricing_model_promo_service.js'
 import { requestDetailService } from '../relay/relay_request_detail_service.js'
 import { isClaudeFamilyModel } from '../relay/relay_model_helper.js'
 import {
@@ -36,7 +37,6 @@ import { getActivationDurationMs, isPendingApiKeyActivation } from './apikey_exp
 import { withRedisTransaction } from '../../infra/redis_transaction.js'
 import { costRankService } from '../pricing/pricing_cost_rank_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
-import { isUltrafast } from '../pricing/pricing_model_fallback_pricing.js'
 import { buildBillingAudit } from '../pricing/pricing_billing_audit.js'
 import { billingEventPublisher } from '../payment/payment_billing_event_publisher.js'
 import { balanceLedger } from '../payment/payment_balance_ledger.js'
@@ -50,6 +50,20 @@ import {
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
+const resolveBillingAt = (finalizedRequestMeta) => {
+  const raw = finalizedRequestMeta?.requestStartedAt
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed)) {
+      return parsed
+    }
+  }
+  return Date.now()
+}
+
 const resolveRouteBilling = (keyId, explicit) => {
   if (explicit) {
     return explicit
@@ -2171,6 +2185,7 @@ class ApiKeyService {
           }
         }
       }
+      const billingAt = resolveBillingAt(finalizedRequestMeta)
       const costInfo = CostCalculator.calculateCost(
         {
           input_tokens: inputTokens,
@@ -2192,9 +2207,8 @@ class ApiKeyService {
         },
         model,
         serviceTier,
-        ...(isUltrafast(serviceTier) && finalizedRequestMeta?.requestStartedAt
-          ? [Date.parse(finalizedRequestMeta.requestStartedAt)]
-          : []),
+        billingAt,
+        finalizedRequestMeta?.[PROMO_SNAPSHOT],
       )
 
       // 长上下文标记以计费结果为准，不在此重算。
@@ -2234,6 +2248,7 @@ class ApiKeyService {
           baseCost,
           accountType,
           finalizedRequestMeta?.routeBilling,
+          costInfo.userPromoMultiplier,
         )
       }
 
@@ -2309,9 +2324,7 @@ class ApiKeyService {
             isLongContextRequest,
             // 传真实成本(未乘服务倍率)：账户日成本直读它，不再按聚合 token 反推档位价
             realCost,
-            // 本路径 calculateCost 无 try 包裹；执行到此即算成功（零价模型算出 0 也是权威结果）。
-            // 仍显式要求金额有限：定价数据异常产出 NaN 时不得标记为权威
-            !pendingPrice && Number.isFinite(realCost),
+            pendingPrice ? 'pending' : Number.isFinite(realCost),
             cacheWriteDetails,
           )
           logger.database(`Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`)
@@ -2521,6 +2534,7 @@ class ApiKeyService {
         usedFallbackPricing: false,
         pricingSource: null,
       }
+      const billingAt = resolveBillingAt(finalizedRequestMeta)
       try {
         const billingUsage =
           finalizedRequestMeta &&
@@ -2537,6 +2551,8 @@ class ApiKeyService {
           },
           model,
           serviceTier,
+          billingAt,
+          finalizedRequestMeta?.[PROMO_SNAPSHOT],
         )
         const costs = calculatedCost?.costs || {}
         pricingSnapshot = calculatedCost?.pricing ?? null
@@ -2548,6 +2564,7 @@ class ApiKeyService {
 
         costInfo = {
           totalCost,
+          userPromoMultiplier: calculatedCost?.userPromoMultiplier,
           inputCost: Number(costs.input ?? calculatedCost?.inputCost ?? 0) || 0,
           outputCost: Number(costs.output ?? calculatedCost?.outputCost ?? 0) || 0,
           cacheCreateCost: Number(costs.cacheCreate ?? costs.cacheWrite ?? calculatedCost?.cacheCreateCost ?? 0) || 0,
@@ -2563,13 +2580,13 @@ class ApiKeyService {
             calculatedCost?.debug?.pricingSource ||
             (calculatedCost?.usingDynamicPricing ? 'dynamic' : 'unknown-fallback'),
         }
-        // 走到这里说明金额是算出来的（可能合法为 0），才算权威
         costCalculated = true
       } catch (pricingError) {
         logger.error(`Failed to calculate cost for model ${model}:`, pricingError)
         logger.error(`Usage object:`, JSON.stringify(usageObject))
       }
 
+      const pendingPrice = costInfo.pricingSource === 'ultrafast-unpriced'
       // 提取详细的缓存创建数据
       let ephemeral5mTokens = 0
       let ephemeral1hTokens = 0
@@ -2590,6 +2607,7 @@ class ApiKeyService {
           realCostWithDetails,
           accountType,
           finalizedRequestMeta?.routeBilling,
+          costInfo.userPromoMultiplier,
         )
       }
 
@@ -2672,7 +2690,7 @@ class ApiKeyService {
             realCostWithDetails,
             // 仅在定价确实算成功时才标记为权威（零价模型算出 0 也算成功）；
             // 算失败时传 false，让读取侧按 token 反推，而不是把失败固化成 $0
-            costCalculated,
+            pendingPrice ? 'pending' : costCalculated,
             cacheWriteDetails,
           )
           logger.database(`Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`)
@@ -2713,6 +2731,7 @@ class ApiKeyService {
         totalTokens,
         cost: Number(ratedCostWithDetails.toFixed(6)),
         realCost: Number(realCostWithDetails.toFixed(6)),
+        ...(pendingPrice ? { realCostSource: 'unpriced' } : {}),
         costBreakdown: {
           input: costInfo.inputCost || 0,
           output: costInfo.outputCost || 0,
@@ -2749,7 +2768,7 @@ class ApiKeyService {
         model,
         serviceTier,
         usage: usageObject,
-        pricing: pricingSnapshot,
+        pricing: pendingPrice ? null : pricingSnapshot,
         pricingSource: costInfo.pricingSource,
         baseCost: realCostWithDetails,
         ratedCost: ratedCostWithDetails,
@@ -2845,6 +2864,8 @@ class ApiKeyService {
       model: usageRecord.model || 'unknown',
       // 透传实际生效档位，供请求明细页展示 Fast/Flex 等
       serviceTier: usageRecord.serviceTier || null,
+      requestedServiceTier: requestMeta?.requestedServiceTier ?? null,
+      upstreamServiceTier: requestMeta?.upstreamServiceTier ?? null,
       // DEC_20260905_194420 上游请求标识必须从 requestMeta 落到 detail
       upstreamRequestId: requestMeta?.upstreamRequestId || usageRecord.upstreamRequestId || null,
       protocolBridge: requestMeta?.protocolBridge || usageRecord.protocolBridge || null,
@@ -3417,7 +3438,7 @@ class ApiKeyService {
    * @param {number} realCost - 真实成本（USD）
    * @returns {Promise<number>} 应用倍率后的费用
    */
-  async calculateRatedCost(keyId, service, realCost, accountType = null, routeBilling = null) {
+  async calculateRatedCost(keyId, service, realCost, accountType = null, routeBilling = null, promoRate = 1) {
     try {
       // 获取全局倍率
       const globalRate = await serviceRatesService.getServiceRate(service)
@@ -3447,8 +3468,8 @@ class ApiKeyService {
         }
       }
 
-      // 相乘计算：全局 × Key × 本次分组
-      return realCost * globalRate * keyRate * groupRate
+      // 相乘计算：单模型优惠 × 全局 × Key × 本次分组
+      return realCost * promoRate * globalRate * keyRate * groupRate
     } catch (error) {
       logger.error('Failed to calculate rated cost:', error)
       // 出错时返回原始费用

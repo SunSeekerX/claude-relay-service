@@ -56,14 +56,15 @@
             type="number"
         /></label>
         <label
-          >首字 P95 上限（毫秒）<input
+          >解析后首字 P95 上限（毫秒）<input
             v-model.number="draft.firstP95"
             max="600000"
             min="100"
             type="number"
         /></label>
         <p class="ops-muted">
-          首字告警按实测值判断。超过上限的样本多于 5% 时告警，修改上限后重新累计。
+          请求体解析完成后开始计算首字耗时。超过上限的样本多于 5%
+          时告警，修改上限后重新累计。慢上传单独统计。
         </p>
         <label><input v-model="draft.webhook" type="checkbox" />同时通知现有 Webhook</label>
         <p class="ops-muted">

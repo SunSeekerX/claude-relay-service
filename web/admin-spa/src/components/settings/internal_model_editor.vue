@@ -185,38 +185,41 @@
             </div>
           </section>
 
-          <!-- Priority -->
-          <section class="space-y-3 rounded-xl border border-gray-200 p-3 dark:border-gray-700">
+          <section
+            v-for="level in serviceLevels"
+            :key="level.key"
+            class="space-y-3 rounded-xl border border-gray-200 p-3 dark:border-gray-700"
+          >
             <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200">
-              Priority / Fast 定价
+              {{ level.label }} 定价
             </h4>
             <div class="grid gap-3 sm:grid-cols-2">
               <label
                 v-for="field in tierLevelFields"
-                :key="'p-' + field.key"
+                :key="field.key"
                 class="block text-sm"
               >
                 <span class="mb-1 block text-gray-600 dark:text-gray-300">{{ field.label }}</span>
                 <input
-                  v-model="form.pricing.priority_pricing[field.key]"
+                  v-model="form.pricing[level.key][field.key]"
                   class="form-input w-full"
-                  placeholder="留空=同基础价"
+                  :placeholder="level.placeholder"
                 />
               </label>
             </div>
             <div class="flex items-center justify-between">
-              <h5 class="text-sm font-medium text-gray-600 dark:text-gray-300">Priority 分段</h5>
+              <h5 class="text-sm font-medium text-gray-600 dark:text-gray-300">{{ level.label }} 分段</h5>
               <button
                 class="text-sm text-blue-600 dark:text-blue-400"
                 type="button"
-                @click="addTier(form.pricing.priority_pricing.price_tiers)"
+                @click="addTier(form.pricing[level.key].price_tiers)"
               >
                 + 添加分段
               </button>
             </div>
             <div
-              v-for="(tier, index) in form.pricing.priority_pricing.price_tiers"
-              :key="'p-tier-' + index"
+              v-for="(tier, index) in form.pricing[level.key].price_tiers"
+              :key="index"
               class="mb-2 space-y-2 rounded-lg border border-gray-100 p-2 dark:border-gray-700"
             >
               <div class="flex items-center justify-between">
@@ -224,7 +227,7 @@
                 <button
                   class="text-sm text-red-500"
                   type="button"
-                  @click="form.pricing.priority_pricing.price_tiers.splice(index, 1)"
+                  @click="form.pricing[level.key].price_tiers.splice(index, 1)"
                 >
                   删除
                 </button>
@@ -237,70 +240,7 @@
               <div class="grid gap-2 sm:grid-cols-2">
                 <label
                   v-for="field in tierPriceFields"
-                  :key="'pt-' + field.key"
-                  class="block text-sm"
-                >
-                  <span class="mb-1 block text-gray-600 dark:text-gray-300">{{ field.label }}</span>
-                  <input
-                    v-model="tier[field.key]"
-                    class="form-input w-full"
-                  />
-                </label>
-              </div>
-            </div>
-          </section>
-
-          <!-- Flex -->
-          <section class="space-y-3 rounded-xl border border-gray-200 p-3 dark:border-gray-700">
-            <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-200">Flex / Batch 定价</h4>
-            <div class="grid gap-3 sm:grid-cols-2">
-              <label
-                v-for="field in tierLevelFields"
-                :key="'f-' + field.key"
-                class="block text-sm"
-              >
-                <span class="mb-1 block text-gray-600 dark:text-gray-300">{{ field.label }}</span>
-                <input
-                  v-model="form.pricing.flex_pricing[field.key]"
-                  class="form-input w-full"
-                  placeholder="留空=同基础价"
-                />
-              </label>
-            </div>
-            <div class="flex items-center justify-between">
-              <h5 class="text-sm font-medium text-gray-600 dark:text-gray-300">Flex 分段</h5>
-              <button
-                class="text-sm text-blue-600 dark:text-blue-400"
-                type="button"
-                @click="addTier(form.pricing.flex_pricing.price_tiers)"
-              >
-                + 添加分段
-              </button>
-            </div>
-            <div
-              v-for="(tier, index) in form.pricing.flex_pricing.price_tiers"
-              :key="'f-tier-' + index"
-              class="mb-2 space-y-2 rounded-lg border border-gray-100 p-2 dark:border-gray-700"
-            >
-              <div class="flex items-center justify-between">
-                <span class="text-sm text-gray-500">threshold</span>
-                <button
-                  class="text-sm text-red-500"
-                  type="button"
-                  @click="form.pricing.flex_pricing.price_tiers.splice(index, 1)"
-                >
-                  删除
-                </button>
-              </div>
-              <input
-                v-model.number="tier.threshold"
-                class="form-input w-full"
-                type="number"
-              />
-              <div class="grid gap-2 sm:grid-cols-2">
-                <label
-                  v-for="field in tierPriceFields"
-                  :key="'ft-' + field.key"
+                  :key="field.key"
                   class="block text-sm"
                 >
                   <span class="mb-1 block text-gray-600 dark:text-gray-300">{{ field.label }}</span>
@@ -583,11 +523,18 @@ const capabilityKeys = [
   'service_tier'
 ]
 
+const serviceLevels = [
+  { key: 'priority_pricing', label: 'Priority / Fast', placeholder: '留空沿用基础价' },
+  { key: 'ultrafast_pricing', label: 'Ultrafast', placeholder: '缺价时仅用同模型官方价' },
+  { key: 'flex_pricing', label: 'Flex', placeholder: '留空沿用基础价' }
+]
+
 const basePriceFields = [
   { key: 'input_per_million_tokens', label: '输入' },
   { key: 'output_per_million_tokens', label: '输出' },
   { key: 'cache_write_per_million_tokens', label: '缓存写 5m' },
   { key: 'cache_write_1h_per_million_tokens', label: '缓存写 1h' },
+  { key: 'cache_write_12h_per_million_tokens', label: '缓存写 12h' },
   { key: 'cache_read_per_million_tokens', label: '缓存读' },
   { key: 'reasoning_per_million_tokens', label: '推理输出' },
   { key: 'cache_hit_per_million_tokens', label: '缓存命中' },
@@ -600,6 +547,7 @@ const tierLevelFields = [
   { key: 'output_per_million_tokens', label: '输出' },
   { key: 'cache_write_per_million_tokens', label: '缓存写 5m' },
   { key: 'cache_write_1h_per_million_tokens', label: '缓存写 1h' },
+  { key: 'cache_write_12h_per_million_tokens', label: '缓存写 12h' },
   { key: 'cache_read_per_million_tokens', label: '缓存读' }
 ]
 
@@ -608,6 +556,7 @@ const tierPriceFields = [
   { key: 'output_per_million_tokens', label: '输出 $/M' },
   { key: 'cache_write_per_million_tokens', label: '缓存写 5m' },
   { key: 'cache_write_1h_per_million_tokens', label: '缓存写 1h' },
+  { key: 'cache_write_12h_per_million_tokens', label: '缓存写 12h' },
   { key: 'cache_read_per_million_tokens', label: '缓存读' }
 ]
 
@@ -645,6 +594,7 @@ const emptyTier = () => ({
   output_per_million_tokens: '',
   cache_write_per_million_tokens: '',
   cache_write_1h_per_million_tokens: '',
+  cache_write_12h_per_million_tokens: '',
   cache_read_per_million_tokens: ''
 })
 
@@ -654,25 +604,11 @@ const emptyPricing = () => ({
   output_per_million_tokens: '',
   cache_write_per_million_tokens: '',
   cache_write_1h_per_million_tokens: '',
+  cache_write_12h_per_million_tokens: '',
   cache_read_per_million_tokens: '',
   reasoning_per_million_tokens: '',
   price_tiers: [],
-  priority_pricing: {
-    input_per_million_tokens: '',
-    output_per_million_tokens: '',
-    cache_write_per_million_tokens: '',
-    cache_write_1h_per_million_tokens: '',
-    cache_read_per_million_tokens: '',
-    price_tiers: []
-  },
-  flex_pricing: {
-    input_per_million_tokens: '',
-    output_per_million_tokens: '',
-    cache_write_per_million_tokens: '',
-    cache_write_1h_per_million_tokens: '',
-    cache_read_per_million_tokens: '',
-    price_tiers: []
-  },
+  ...Object.fromEntries(serviceLevels.map(({ key }) => [key, { price_tiers: [] }])),
   audio_input_per_million_tokens: '',
   audio_output_per_million_tokens: '',
   audio_input_per_second: '',
@@ -730,13 +666,14 @@ const resetFromModel = () => {
     ...emptyPricing(),
     ...(source.pricing || {})
   }
-  pricing.priority_pricing = {
-    ...emptyPricing().priority_pricing,
-    ...(source.pricing?.priority_pricing || {})
-  }
-  pricing.flex_pricing = {
-    ...emptyPricing().flex_pricing,
-    ...(source.pricing?.flex_pricing || {})
+  for (const { key } of serviceLevels) {
+    const block = source.pricing?.[key]
+    pricing[key] = {
+      ...block,
+      price_tiers: Array.isArray(block?.price_tiers)
+        ? block.price_tiers.map((tier) => ({ ...emptyTier(), ...tier }))
+        : []
+    }
   }
   pricing.search_context_cost = {
     low: '',
@@ -746,14 +683,6 @@ const resetFromModel = () => {
   }
   pricing.price_tiers = Array.isArray(source.pricing?.price_tiers)
     ? source.pricing.price_tiers.map((tier) => ({ ...emptyTier(), ...tier }))
-    : []
-  pricing.priority_pricing.price_tiers = Array.isArray(
-    source.pricing?.priority_pricing?.price_tiers
-  )
-    ? source.pricing.priority_pricing.price_tiers.map((tier) => ({ ...emptyTier(), ...tier }))
-    : []
-  pricing.flex_pricing.price_tiers = Array.isArray(source.pricing?.flex_pricing?.price_tiers)
-    ? source.pricing.flex_pricing.price_tiers.map((tier) => ({ ...emptyTier(), ...tier }))
     : []
   pricing.image_output_tiers = Array.isArray(source.pricing?.image_output_tiers)
     ? source.pricing.image_output_tiers.map((tier) => ({ ...tier }))

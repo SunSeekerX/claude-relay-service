@@ -17,6 +17,7 @@ import { redis } from './infra/redis.js'
 import { RedisKeys } from './infra/redis_key.js'
 import { RedisLua } from './infra/redis_lua.js'
 import { pricingService } from './modules/pricing/pricing_service.js'
+import { modelPromoService, PROMO_SNAPSHOT } from './modules/pricing/pricing_model_promo_service.js'
 import { cacheMonitor } from './common/cache_monitor.js'
 import { getSafeMessage } from './common/error_sanitizer.js'
 import * as migrations from './infra/migration_runner.js'
@@ -46,6 +47,7 @@ import { initPaymentProviders } from './modules/payment/payment_providers.js'
 import { browserFallbackMiddleware } from './infra/middleware_browser_fallback.js'
 import { createRequestBodyParser } from './infra/middleware_request_decompress.js'
 import { verifyJsonBody } from './common/json_body.js'
+import { markBodyReady } from './common/request_timing.js'
 import { formatStartupSummary } from './common/startup_banner.js'
 import { accountBalanceService } from './modules/account/account_balance_service.js'
 import { registerAllProviders } from './modules/payment/payment_balance_providers.js'
@@ -363,6 +365,7 @@ export class Application {
         }),
       )
       this.app.use((req, _res, next) => {
+        markBodyReady(req)
         req._crsReleaseRequestBodyProcessing?.()
         next()
       })
@@ -765,6 +768,8 @@ export class Application {
     }
 
     this.server.on('upgrade', async (req, socket, head) => {
+      req.requestStartedAt ??= Date.now()
+      req[PROMO_SNAPSHOT] = modelPromoService.capture(req.requestStartedAt)
       let releaseAuth = async () => {}
       try {
         const host = req.headers.host || 'localhost'

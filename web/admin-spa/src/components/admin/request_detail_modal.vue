@@ -44,7 +44,7 @@
               <span v-if="detail" class="text-sm text-gray-500 dark:text-gray-400">
                 {{ formatDuration(detail.durationMs) }}
                 <template v-if="detail.firstTokenMs != null">
-                  · 首字 {{ formatDuration(detail.firstTokenMs) }}
+                  · 端到端首字 {{ formatDuration(detail.firstTokenMs) }}
                 </template>
                 · {{ detail.stream ? '流式' : '非流式' }}
               </span>
@@ -160,7 +160,7 @@
                   <span class="font-medium">{{ formatDuration(detail.durationMs) }}</span>
                   <template v-if="detail.firstTokenMs != null">
                     <span class="mx-1 text-gray-300 dark:text-gray-600">·</span>
-                    首字
+                    端到端首字
                     <span class="font-medium">{{ formatDuration(detail.firstTokenMs) }}</span>
                   </template>
                   <span class="ml-1 text-gray-500 dark:text-gray-400">
@@ -199,10 +199,23 @@
                 </dd>
               </div>
               <div
+                v-if="detail.requestedServiceTier || detail.upstreamServiceTier"
+                class="grid grid-cols-[5.5rem_1fr] gap-x-2 py-1.5 sm:grid-cols-[6rem_1fr]"
+              >
+                <dt class="text-gray-500 dark:text-gray-400">请求 / 上游</dt>
+                <dd class="text-gray-900 dark:text-gray-100">
+                  {{ formatServiceTier(detail.requestedServiceTier) || '未指定' }} /
+                  {{ formatServiceTier(detail.upstreamServiceTier) || '未回报' }}
+                  <div v-if="tierChangeLabel(detail)" class="text-amber-700 dark:text-amber-300">
+                    {{ tierChangeLabel(detail) }}
+                  </div>
+                </dd>
+              </div>
+              <div
                 v-if="formatServiceTier(detail.serviceTier)"
                 class="grid grid-cols-[5.5rem_1fr] gap-x-2 py-1.5 sm:grid-cols-[6rem_1fr]"
               >
-                <dt class="text-gray-500 dark:text-gray-400">档位</dt>
+                <dt class="text-gray-500 dark:text-gray-400">计费档位</dt>
                 <dd class="text-gray-900 dark:text-gray-100">
                   <span
                     class="inline-flex rounded-full px-2 py-0.5 text-sm font-medium"
@@ -210,11 +223,6 @@
                   >
                     {{ formatServiceTier(detail.serviceTier) }}
                   </span>
-                  <span
-                    v-if="showRawServiceTier"
-                    class="ml-1 text-gray-500 dark:text-gray-400"
-                    >{{ detail.serviceTier }}</span
-                  >
                 </dd>
               </div>
               <div
@@ -485,6 +493,12 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import {
+  formatServiceTier,
+  serviceTierClass,
+  tierChangeLabel,
+  timingFields
+} from '@/libs/relay_observation'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import { getRequestDetailApi } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
@@ -507,26 +521,6 @@ const emit = defineEmits(['close'])
 const router = useRouter()
 
 const loading = ref(false)
-const timingFields = [
-  { key: 'authenticationMs', label: '鉴权与限流', description: 'API Key 鉴权、额度及并发检查' },
-  { key: 'schedulingMs', label: '账户调度', description: '本请求所有已观测账户选择的累计耗时' },
-  {
-    key: 'localPreparationMs',
-    label: '本地准备',
-    description: '最后一次调度结束至上游发送，含排队和请求准备'
-  },
-  { key: 'upstreamHeadersMs', label: '上游响应头', description: '最近一次上游发送至收到响应头' },
-  {
-    key: 'firstContentWaitMs',
-    label: '头后首正文',
-    description: '收到上游响应头至首次正文写出，含解析和背压等待'
-  },
-  {
-    key: 'upstreamResponseMs',
-    label: '上游响应',
-    description: '非流式最近一次发送至完整响应接收；不能当成响应头等待'
-  }
-]
 const detail = ref(null)
 const bodyPreviewEnabled = ref(false)
 const isMobileViewport = ref(false)
@@ -766,13 +760,6 @@ const billingAuditSummary = computed(() => {
   return rows
 })
 
-const showRawServiceTier = computed(() => {
-  const raw = detail.value?.serviceTier
-  if (typeof raw !== 'string' || !raw.trim()) return false
-  const formatted = formatServiceTier(raw)
-  return formatted && formatted.toLowerCase() !== raw.trim().toLowerCase()
-})
-
 const REASONING_SOURCE_LABELS = {
   request: '请求参数',
   body: '请求体',
@@ -841,26 +828,6 @@ const formatPercent = (value) => `${Number(value || 0).toFixed(2)}%`
 const formatCacheCreate = (value, notApplicable = false) =>
   notApplicable ? '-' : formatNumber(value)
 const formatReasoning = (value) => value || '-'
-// OpenAI service_tier：fast/priority 同溢价档，ultrafast/flex 单独标
-const formatServiceTier = (tier) => {
-  if (typeof tier !== 'string' || !tier.trim()) return ''
-  const normalized = tier.trim().toLowerCase()
-  if (normalized === 'fast' || normalized === 'priority') return 'Fast'
-  if (normalized === 'ultrafast') return 'Ultrafast'
-  if (normalized === 'flex') return 'Flex'
-  if (normalized === 'default' || normalized === 'auto') return 'Default'
-  return tier
-}
-const serviceTierClass = (tier) => {
-  const normalized = typeof tier === 'string' ? tier.trim().toLowerCase() : ''
-  if (normalized === 'fast' || normalized === 'priority' || normalized === 'ultrafast') {
-    return 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-  }
-  if (normalized === 'flex') {
-    return 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300'
-  }
-  return 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300'
-}
 const formatCost = (value) => {
   const num = Number(value || 0)
   if (num >= 1) return `$${num.toFixed(2)}`

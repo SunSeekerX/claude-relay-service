@@ -1,11 +1,15 @@
-const DURATION_FIELDS = [
+const FIRST_STAGES = [
+  'bodyReadMs',
+  'bodyParseMs',
+  'preAuthWaitMs',
   'authenticationMs',
+  'preScheduleWaitMs',
   'schedulingMs',
   'localPreparationMs',
   'upstreamHeadersMs',
-  'upstreamResponseMs',
   'firstContentWaitMs',
 ]
+const DURATION_FIELDS = [...FIRST_STAGES, 'upstreamResponseMs', 'afterBodyFirstTokenMs', 'unattributedFirstMs']
 
 const stateFor = (req) => {
   if (!req) {
@@ -15,10 +19,37 @@ const stateFor = (req) => {
   return req._crsTimings
 }
 
+// Express 的 verify 收到的是完整的解压后字节，此时还未执行 JSON / 表单解析。
+export const markBodyReceived = (req) => {
+  if (Number.isFinite(req.requestStartedAt)) {
+    const state = stateFor(req)
+    state.bodyReceivedAt = Date.now()
+    state.durations.bodyReadMs = Math.max(0, state.bodyReceivedAt - req.requestStartedAt)
+  }
+}
+
+export const markBodyReady = (req) => {
+  if (!Number.isFinite(req.requestStartedAt)) {
+    return
+  }
+  const state = stateFor(req)
+  state.bodyReadyAt = Date.now()
+  if (state.bodyReceivedAt !== undefined) {
+    state.durations.bodyParseMs = Math.max(0, state.bodyReadyAt - state.bodyReceivedAt)
+  }
+}
+
 export const startRequestTiming = (req, stage) => {
   const state = stateFor(req)
   if (state) {
-    state.started[stage] = Date.now()
+    const now = Date.now()
+    state.started[stage] = now
+    if (stage === 'authentication' && state.bodyReadyAt !== undefined) {
+      state.durations.preAuthWaitMs ??= Math.max(0, now - state.bodyReadyAt)
+    }
+    if (stage === 'scheduling' && state.authenticationFinishedAt !== undefined && !state.upstreamAttempts) {
+      state.durations.preScheduleWaitMs ??= Math.max(0, now - state.authenticationFinishedAt)
+    }
   }
 }
 
@@ -48,7 +79,12 @@ export const startUpstreamTiming = (req) => {
   if (!state) {
     return
   }
-  state.upstreamStartedAt = Date.now()
+  const now = Date.now()
+  const preparedAt = state.schedulingFinishedAt ?? state.authenticationFinishedAt
+  if (!state.upstreamAttempts && preparedAt !== undefined) {
+    state.durations.localPreparationMs = Math.max(0, now - preparedAt)
+  }
+  state.upstreamStartedAt = now
   state.upstreamHeadersAt = null
   state.upstreamHeadersMs = null
   state.upstreamResponseMs = null
@@ -77,7 +113,7 @@ export const timedUpstreamRequest = async (req, operation) => {
   return response
 }
 
-export const normalizeRequestTimings = (value) => {
+export const normalizeRequestTimings = (value, firstTokenMs = null) => {
   if (!value || typeof value !== 'object') {
     return null
   }
@@ -89,6 +125,11 @@ export const normalizeRequestTimings = (value) => {
   )
   timings.upstreamAttempts =
     Number.isSafeInteger(value.upstreamAttempts) && value.upstreamAttempts >= 0 ? value.upstreamAttempts : null
+  if (Number.isFinite(firstTokenMs) && firstTokenMs >= 0) {
+    // 整包响应和解析后首字均与分段重叠。重试、未埋点的间隙只进未归因。
+    const measured = FIRST_STAGES.reduce((sum, field) => sum + (timings[field] ?? 0), 0)
+    timings.unattributedFirstMs = Math.max(0, firstTokenMs - measured)
+  }
   return timings
 }
 
@@ -97,23 +138,30 @@ export const getRequestTimings = (req) => {
   if (!state) {
     return null
   }
-  const preparedAt = state.schedulingFinishedAt ?? state.authenticationFinishedAt
-  return normalizeRequestTimings({
-    ...state.durations,
-    localPreparationMs:
-      preparedAt !== undefined && state.upstreamStartedAt !== undefined
-        ? Math.max(0, state.upstreamStartedAt - preparedAt)
-        : null,
-    upstreamHeadersMs: state.upstreamHeadersMs,
-    upstreamResponseMs: state.upstreamResponseMs,
-    firstContentWaitMs:
-      state.upstreamHeadersAt !== null &&
-      state.upstreamHeadersAt !== undefined &&
-      req.firstTokenAt !== null &&
-      req.firstTokenAt !== undefined &&
-      req.firstTokenAt >= state.upstreamHeadersAt
-        ? Math.max(0, req.firstTokenAt - state.upstreamHeadersAt)
-        : null,
-    upstreamAttempts: state.upstreamAttempts,
-  })
+  const firstAt = req.firstTokenAt
+  const firstTokenMs =
+    Number.isFinite(firstAt) && Number.isFinite(req.requestStartedAt)
+      ? firstAt - req.requestStartedAt
+      : req.firstTokenMs
+  return normalizeRequestTimings(
+    {
+      ...state.durations,
+      afterBodyFirstTokenMs:
+        Number.isFinite(firstAt) && Number.isFinite(state.bodyReadyAt) && firstAt >= state.bodyReadyAt
+          ? firstAt - state.bodyReadyAt
+          : null,
+      upstreamHeadersMs: state.upstreamHeadersMs,
+      upstreamResponseMs: state.upstreamResponseMs,
+      firstContentWaitMs:
+        state.upstreamHeadersAt !== null &&
+        state.upstreamHeadersAt !== undefined &&
+        req.firstTokenAt !== null &&
+        req.firstTokenAt !== undefined &&
+        req.firstTokenAt >= state.upstreamHeadersAt
+          ? Math.max(0, req.firstTokenAt - state.upstreamHeadersAt)
+          : null,
+      upstreamAttempts: state.upstreamAttempts,
+    },
+    firstTokenMs,
+  )
 }

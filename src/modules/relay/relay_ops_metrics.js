@@ -1,4 +1,6 @@
 import { LIMITS } from '../../infra/redis_key.js'
+import { normalizeRequestTimings } from '../../common/request_timing.js'
+import { observedTier } from './relay_request_detail_helper.js'
 
 const limits = LIMITS.relayOps
 export const defaultOpsSettings = { webhook: false, minRequests: 10, minSuccess: 95, firstP95: 15000 }
@@ -17,18 +19,18 @@ const count = (row, key, by = 1) => {
 }
 const merge = (target, counters, firstLimit) => {
   for (const [key, value] of Object.entries(counters)) {
-    if (key === 'firstLimit') {
+    if (key === 'afterBodyLimit') {
       continue
     }
-    if (key === 'firstMax') {
-      target.firstMax = Math.max(target.firstMax ?? 0, value)
+    if (key === 'firstMax' || key === 'afterBodyMax') {
+      target[key] = Math.max(target[key] ?? 0, value)
       continue
     }
-    if (key === 'firstChecked' || key === 'firstOver') {
-      if (counters.firstLimit !== firstLimit) {
+    if (key === 'afterBodyChecked' || key === 'afterBodyOver') {
+      if (counters.afterBodyLimit !== firstLimit) {
         continue
       }
-      target.firstLimit = firstLimit
+      target.afterBodyLimit = firstLimit
     }
     count(target, key, value)
   }
@@ -52,8 +54,11 @@ const percentile = (counters, kind, ratio) => {
       let upper = Math.round(1.1 ** Number(key.slice(1)) - 1)
       if (kind === 'F' && counters.firstObserved === size) {
         upper = Math.min(upper, counters.firstMax)
-        if (counters.firstChecked === size && at <= size - (counters.firstOver ?? 0)) {
-          upper = Math.min(upper, counters.firstLimit)
+      }
+      if (kind === 'B') {
+        upper = Math.min(upper, counters.afterBodyMax)
+        if (counters.afterBodyChecked === size && at <= size - (counters.afterBodyOver ?? 0)) {
+          upper = Math.min(upper, counters.afterBodyLimit)
         }
       }
       return upper
@@ -153,13 +158,21 @@ export const diagnoseRequest = (entry) => {
   }
   if (entry.firstTokenMs >= 5000 || (!entry.stream && entry.durationMs >= 5000)) {
     const stages = [
+      ['bodyReadMs', '请求体接收与解压'],
+      ['bodyParseMs', '请求体解析'],
+      ['preAuthWaitMs', '鉴权前等待'],
       ['authenticationMs', '鉴权'],
+      ['preScheduleWaitMs', '调度前等待'],
       ['schedulingMs', '账户调度'],
       ['localPreparationMs', '本地准备'],
       ['upstreamHeadersMs', '上游响应头'],
       ['firstContentWaitMs', '上游首内容'],
+      [entry.stream ? 'unattributedFirstMs' : 'upstreamResponseMs', entry.stream ? '未归因耗时' : '上游完整响应'],
     ]
     const [key, label] = stages.sort(([a], [b]) => num(timings[b]) - num(timings[a]))[0]
+    if (key === 'unattributedFirstMs' && timings[key]) {
+      return '首字等待主要集中在未记录的阶段'
+    }
     return timings[key] ? `主要等待阶段为${label}` : '耗时较长，缺少分段计时'
   }
   return '请求完成'
@@ -173,15 +186,15 @@ const parseIdentity = (key) => {
   return { model, platform, account, route }
 }
 export const requestSample = (raw) => {
-  const t = raw.timings ?? {}
+  const t = normalizeRequestTimings(raw.timings, raw.firstTokenMs) ?? {}
   const entry = {
     at: Date.now(),
     model: safeId(raw.model, 200) || '未识别',
     platform: safeId(raw.platform, 40),
     format: safeId(raw.format, 32) || (raw.transport === 'ws' ? 'openai-responses' : ''),
-    serviceTier: ['auto', 'default', 'priority', 'fast', 'flex', 'ultrafast'].includes(raw.serviceTier)
-      ? raw.serviceTier
-      : '',
+    requestedServiceTier: observedTier(raw.requestedServiceTier),
+    upstreamServiceTier: observedTier(raw.upstreamServiceTier),
+    serviceTier: observedTier(raw.serviceTier),
     account: safeId(raw.account),
     route: safeId(raw.route, 80),
     keyId: safeId(raw.keyId),
@@ -202,18 +215,10 @@ export const requestSample = (raw) => {
     requested: safeId(raw.requested, 200),
     mapped: safeId(raw.mapped, 200),
     selection: safeId(raw.selection, 48),
-    timings: Object.fromEntries(
-      [
-        'authenticationMs',
-        'schedulingMs',
-        'localPreparationMs',
-        'upstreamHeadersMs',
-        'firstContentWaitMs',
-        'upstreamAttempts',
-      ]
-        .filter((key) => Number.isFinite(t[key]))
-        .map((key) => [key, t[key]]),
-    ),
+    timings: Object.fromEntries(Object.entries(t).filter(([, value]) => Number.isFinite(value))),
+  }
+  if (entry.transport === 'ws' && entry.firstTokenMs !== null) {
+    entry.timings.afterBodyFirstTokenMs = entry.firstTokenMs
   }
   entry.outcome = classifyOutcome(entry)
   entry.disconnected = isDisconnected(entry)
@@ -260,6 +265,7 @@ const updateCounters = (c, entry, firstLimit) => {
   )
   count(c, 'broken', Number(entry.broken))
   count(c, 'slow', Number(entry.firstTokenMs >= 5000))
+  count(c, 'slowUpload', Number(entry.timings.bodyReadMs >= 5000))
   count(c, 'output', entry.outputTokens)
   count(c, 'micro', Math.round(entry.cost * 1e6))
   histogram(c, 'D', entry.durationMs)
@@ -267,14 +273,20 @@ const updateCounters = (c, entry, firstLimit) => {
     histogram(c, 'F', entry.firstTokenMs)
     count(c, 'firstObserved')
     c.firstMax = Math.max(c.firstMax ?? 0, entry.firstTokenMs)
-    if (c.firstLimit !== firstLimit) {
-      c.firstLimit = firstLimit
-      c.firstChecked = 0
-      c.firstOver = 0
-    }
-    c.firstChecked++
-    if (entry.firstTokenMs > firstLimit) {
-      c.firstOver++
+    // DEC_20261212_232324 首字告警从正文解析完成后算，端到端首字和慢上传单列。
+    const observed = entry.timings.afterBodyFirstTokenMs
+    if (observed !== undefined) {
+      histogram(c, 'B', observed)
+      c.afterBodyMax = Math.max(c.afterBodyMax ?? 0, observed)
+      if (c.afterBodyLimit !== firstLimit) {
+        c.afterBodyLimit = firstLimit
+        c.afterBodyChecked = 0
+        c.afterBodyOver = 0
+      }
+      c.afterBodyChecked++
+      if (observed > firstLimit) {
+        c.afterBodyOver++
+      }
     }
     if (entry.durationMs > entry.firstTokenMs && entry.outputTokens > 0 && entry.outcome === 'ok') {
       count(c, 'genMs', entry.durationMs - entry.firstTokenMs)
@@ -300,35 +312,40 @@ export const healthStatus = (c, settings) => {
   }
   return 'ok'
 }
-const summary = (c, settings) => ({
-  total: c.total ?? 0,
-  ok: c.ok ?? 0,
-  failed: c.failed ?? 0,
-  limited: c.limited ?? 0,
-  cancelled: c.cancelled ?? 0,
-  rejected: c.rejected ?? 0,
-  upstream: c.upstream ?? 0,
-  upstreamOk: c.upstreamOk ?? 0,
-  upstreamSuccess: percent(c.upstreamOk, c.upstream),
-  firstLimit: settings.firstP95,
-  firstChecked: c.firstChecked ?? 0,
-  firstOver: c.firstOver ?? 0,
-  health: healthStatus(c, settings),
-  broken: c.broken ?? 0,
-  unconfirmed: c.unconfirmed ?? 0,
-  slow: c.slow ?? 0,
-  streams: c.streams ?? 0,
-  output: c.output ?? 0,
-  success: percent(c.ok, c.total),
-  httpSuccess: percent(c.httpOk, c.http),
-  interruption: percent(c.broken, c.streams),
-  firstP50: percentile(c, 'F', 0.5),
-  firstP95: percentile(c, 'F', 0.95),
-  durationP50: percentile(c, 'D', 0.5),
-  durationP95: percentile(c, 'D', 0.95),
-  tps: c.genMs ? Math.round((c.generated * 10000) / c.genMs) / 10 : null,
-  cost: (c.micro ?? 0) / 1e6,
-})
+const summary = (c, settings) => {
+  const row = {
+    total: c.total ?? 0,
+    ok: c.ok ?? 0,
+    failed: c.failed ?? 0,
+    limited: c.limited ?? 0,
+    cancelled: c.cancelled ?? 0,
+    rejected: c.rejected ?? 0,
+    upstream: c.upstream ?? 0,
+    upstreamOk: c.upstreamOk ?? 0,
+    upstreamSuccess: percent(c.upstreamOk, c.upstream),
+    firstLimit: settings.firstP95,
+    firstChecked: c.afterBodyChecked ?? 0,
+    firstOver: c.afterBodyOver ?? 0,
+    afterBodyP95: percentile(c, 'B', 0.95),
+    slowUpload: c.slowUpload ?? 0,
+    broken: c.broken ?? 0,
+    unconfirmed: c.unconfirmed ?? 0,
+    slow: c.slow ?? 0,
+    streams: c.streams ?? 0,
+    output: c.output ?? 0,
+    success: percent(c.ok, c.total),
+    httpSuccess: percent(c.httpOk, c.http),
+    interruption: percent(c.broken, c.streams),
+    firstP50: percentile(c, 'F', 0.5),
+    firstP95: percentile(c, 'F', 0.95),
+    durationP50: percentile(c, 'D', 0.5),
+    durationP95: percentile(c, 'D', 0.95),
+    tps: c.genMs ? Math.round((c.generated * 10000) / c.genMs) / 10 : null,
+    cost: (c.micro ?? 0) / 1e6,
+  }
+  row.health = healthStatus(row, settings)
+  return row
+}
 export const matchesOps = (row, filters) =>
   ['model', 'platform', 'account', 'route'].every((k) => !filters[k] || row[k] === filters[k])
 export const aggregateHealth = (buckets, step, filters = {}, settings = defaultOpsSettings) => {

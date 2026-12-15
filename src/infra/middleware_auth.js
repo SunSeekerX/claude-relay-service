@@ -14,6 +14,7 @@ import { calculateWaitTimeStats } from '../common/stats_helper.js'
 import { isClaudeFamilyModel } from '../modules/relay/relay_model_helper.js'
 import { assertModelAccess, getRequestModels, modelAccessErrorBody } from '../modules/relay/relay_model_access.js'
 import { rejectResponsesBackground } from '../modules/relay/relay_responses_configuration.js'
+import { modelPromoService, PROMO_SNAPSHOT } from '../modules/pricing/pricing_model_promo_service.js'
 import { checkRelayPricing } from '../modules/relay/relay_pricing_admission.js'
 import { opsBuffer } from '../modules/relay/relay_ops_metrics.js'
 import { hasStreamContent, IncrementalSSEParser } from '../modules/relay/relay_sse_parser.js'
@@ -562,6 +563,7 @@ export const authenticateApiKey = async (req, res, next) => {
       req._relayOpsKey = validation.keyData.id
       req._relayOpsFormat = routeFormat
       req._relayOpsRequested = req.body?.model ?? req.params?.modelName
+      req._relayOpsRequestedTier = req.body?.service_tier ?? ''
     }
     let relayRoute
     let discoveryRoutes = []
@@ -1915,6 +1917,9 @@ export const requestLogger = (req, res, next) => {
 
   req.requestId = requestId
   req.requestStartedAt = start
+  if (req.method === 'POST') {
+    req[PROMO_SNAPSHOT] = modelPromoService.capture(start)
+  }
   // 首包耗时（TTFT）：第一次向客户端写出「像模型内容」的 body 的时刻 - 请求开始
   // 对齐 new-api FirstResponseTime / sub2api first_token_ms
   // 跳过纯 SSE 控制帧（message_start / ping / 空 data），避免把协议开场误记为首字
@@ -2102,7 +2107,9 @@ export const requestLogger = (req, res, next) => {
         mapped: req._relayRouteModel?.mappedModel ?? req._crsRequestedModel,
         selection: req.apiKey?._ops?.reason ?? req._relayOpsSelection,
         format: req._relayOpsFormat,
-        serviceTier: req._serviceTier ?? req.body?.service_tier,
+        requestedServiceTier: req._relayOpsRequestedTier ?? usage?.requestedServiceTier ?? req.body?.service_tier,
+        upstreamServiceTier: usage?.upstreamServiceTier ?? req._crsUpstreamServiceTier,
+        serviceTier: usage?.serviceTier,
         status,
         relayStatus: result?.statusCode,
         terminal: relayMeta.protocolTerminal,

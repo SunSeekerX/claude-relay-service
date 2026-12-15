@@ -207,6 +207,15 @@ const complete = {
   hasUsage: true,
   timings: { upstreamAttempts: 1 },
 }
+test('waits for valid post-body samples before clearing a latency warning', async () => {
+  const settings = { webhook: true, minRequests: 3, minSuccess: 95, firstP95: 1500 }
+  const row = { model: 'latency-recovery', total: 6, upstream: 6, upstreamOk: 6, firstLimit: 1500 }
+  await evaluateHealth([{ ...row, firstOver: 2, firstChecked: 4 }], settings)
+  await evaluateHealth([{ ...row, firstOver: 0, firstChecked: 2 }], settings)
+  expect(notify).toHaveBeenCalledTimes(1)
+  await evaluateHealth([{ ...row, firstOver: 0, firstChecked: 3 }], settings)
+  expect(opsBuffer.drain().feeds.incidents.map((event) => event.recovered)).toEqual([false, true])
+})
 const healthRows = (buf, settings) => {
   const { buckets } = buf.drain()
   return aggregateHealth(
@@ -216,6 +225,47 @@ const healthRows = (buf, settings) => {
     settings,
   )
 }
+const timedSample = (firstTokenMs, bodyReadMs = 0) => ({
+  ...complete,
+  firstTokenMs,
+  timings: { upstreamAttempts: 1, bodyReadMs, afterBodyFirstTokenMs: firstTokenMs - bodyReadMs },
+})
+test('slow uploads remain diagnosable without raising a model alert or mixing historical timings', () => {
+  const buf = createOpsBuffer()
+  for (let i = 0; i < 10; i++) {
+    buf.observe(timedSample(21657, 17077))
+  }
+  const values = healthRows(buf).total
+  expect(values).toMatchObject({
+    afterBodyP95: 4580,
+    firstP95: 21657,
+    firstChecked: 10,
+    firstOver: 0,
+    slowUpload: 10,
+    health: 'ok',
+  })
+  expect(requestSample(timedSample(21657, 17077)).reason).toContain('接收与解压')
+  const events = createOpsBuffer()
+  events.observe({ ...complete, firstTokenMs: 99000 })
+  expect(healthRows(events).total).toMatchObject({ firstChecked: 0, afterBodyP95: null })
+  const ws = requestSample({ transport: 'ws', firstTokenMs: 27 })
+  expect(ws.timings.afterBodyFirstTokenMs).toBe(27)
+})
+test('identifies a timing gap rather than blaming the longest known upstream segment', () => {
+  const entry = requestSample({
+    ...complete,
+    firstTokenMs: 47039,
+    timings: {
+      authenticationMs: 4,
+      schedulingMs: 3,
+      localPreparationMs: 7,
+      upstreamHeadersMs: 9307,
+      firstContentWaitMs: 8375,
+    },
+  })
+  expect(entry.timings.unattributedFirstMs).toBe(29343)
+  expect(entry.reason).toContain('未记录')
+})
 test.each([
   [10, 14216],
   [11, 14913],
@@ -223,7 +273,7 @@ test.each([
 ])('does not alert on %i samples peaking at %i ms', async (n, max) => {
   const buf = createOpsBuffer()
   for (let i = 0; i < n; i++) {
-    buf.observe({ ...complete, firstTokenMs: i ? 6000 : max })
+    buf.observe(timedSample(i ? 6000 : max))
   }
   const { rows, total } = healthRows(buf)
   expect(total).toMatchObject({ firstP95: max, firstChecked: n, firstOver: 0, health: 'ok' })
@@ -233,10 +283,10 @@ test.each([
 test('exact threshold across batches uses nearest rank including ties and waits for a new limit', () => {
   const buf = createOpsBuffer()
   for (let i = 0; i < 20; i++) {
-    buf.observe({ ...complete, firstTokenMs: i ? 15000 : 15001 })
+    buf.observe(timedSample(i ? 15000 : 15001))
   }
   const one = buf.drain()
-  buf.observe({ ...complete, firstTokenMs: 15001 })
+  buf.observe(timedSample(15001))
   const two = buf.drain()
   const merged = [one, two].flatMap(({ buckets }) => [...buckets].map(([slot, rows]) => ({ slot, rows })))
   expect(aggregateHealth(merged.slice(0, 1), 60000).total).toMatchObject({ health: 'ok', firstOver: 1 })
@@ -245,7 +295,7 @@ test('exact threshold across batches uses nearest rank including ties and waits 
   expect(aggregateHealth(merged, 60000, {}, next).total).toMatchObject({ firstChecked: 0, firstOver: 0 })
   buf.setFirstLimit(350)
   for (let i = 0; i < 10; i++) {
-    buf.observe({ ...complete, firstTokenMs: 351 })
+    buf.observe(timedSample(351))
   }
   expect(healthRows(buf, next).rows[0]).toMatchObject({ firstOver: 10, health: 'slow' })
 })

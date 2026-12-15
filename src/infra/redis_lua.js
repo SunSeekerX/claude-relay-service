@@ -146,15 +146,15 @@ export const RedisLua = {
           end
           local data = old and cjson.decode(old) or {}
           if not old then count = count + 1 end
-          if r[2].firstLimit and r[2].firstLimit ~= data.firstLimit then
-            data.firstLimit = r[2].firstLimit
-            data.firstChecked = 0
-            data.firstOver = 0
+          if r[2].afterBodyLimit and r[2].afterBodyLimit ~= data.afterBodyLimit then
+            data.afterBodyLimit = r[2].afterBodyLimit
+            data.afterBodyChecked = 0
+            data.afterBodyOver = 0
           end
           for counter,value in pairs(r[2]) do
-            if counter == 'firstMax' then
+            if counter == 'firstMax' or counter == 'afterBodyMax' then
               data[counter] = math.max(data[counter] or 0, value)
-            elseif counter ~= 'firstLimit' then
+            elseif counter ~= 'afterBodyLimit' then
               data[counter] = (data[counter] or 0) + value
             end
           end

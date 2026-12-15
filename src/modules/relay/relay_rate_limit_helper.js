@@ -59,8 +59,10 @@ export const updateRateLimitCounters = async (
       cache_read_input_tokens: cacheReadTokens,
     }
 
+    let promoRate = 1
     try {
       const costInfo = pricingService.calculateCost(usagePayload, model)
+      promoRate = costInfo?.userPromoMultiplier ?? 1
       const { totalCost: calculatedCost } = costInfo || {}
       if (typeof calculatedCost === 'number') {
         totalCost = calculatedCost
@@ -74,6 +76,7 @@ export const updateRateLimitCounters = async (
       try {
         const fallback = CostCalculator.calculateCost(usagePayload, model)
         const { costs } = fallback || {}
+        promoRate = fallback?.userPromoMultiplier ?? 1
         if (costs && typeof costs.total === 'number') {
           totalCost = costs.total
         }
@@ -87,7 +90,7 @@ export const updateRateLimitCounters = async (
     if (totalCost > 0 && keyId) {
       try {
         const service = serviceRatesService.getService(accountType, model)
-        ratedCost = await apiKeyService.calculateRatedCost(keyId, service, totalCost)
+        ratedCost = await apiKeyService.calculateRatedCost(keyId, service, totalCost, accountType, null, promoRate)
       } catch (error) {
         ratedCost = totalCost
       }

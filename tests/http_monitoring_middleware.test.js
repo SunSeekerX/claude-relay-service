@@ -229,6 +229,45 @@ it('reports a safe admission error without copying the client response or adding
   expect(JSON.stringify(sample)).not.toContain('not for monitoring')
 })
 
+it('keeps requested, reported and billed service tiers distinct even after the outbound body is changed', () => {
+  opsBuffer.drain()
+  const { req, res } = fixture('/openai/responses', true)
+  req._relayOpsKey = 'fixture'
+  req._relayOpsRequestedTier = 'priority'
+  req._serviceTier = 'priority'
+  req.body.model = 'gpt-6.2-sol'
+  const meta = createRequestDetailMeta(req, { upstreamServiceTier: 'auto' })
+  recordRequestUsageSummary(meta, {
+    model: req.body.model,
+    cost: 0.003,
+    billingAudit: { serviceTier: 'auto', protocolTerminal: 'response.completed' },
+  })
+  res.emit('finish')
+  expect(opsBuffer.drain().feeds.samples[0]).toMatchObject({
+    requestedServiceTier: 'priority',
+    upstreamServiceTier: 'auto',
+    serviceTier: 'auto',
+    cost: 0.003,
+  })
+})
+
+it('keeps the upstream tier without inventing a billed tier on unmetered requests', () => {
+  opsBuffer.drain()
+  const { req, res } = fixture('/openai/responses', true)
+  req._relayOpsKey = 'fixture'
+  req._relayOpsRequestedTier = 'priority'
+  req.body.model = 'gpt-6.2-sol'
+  req._crsUpstreamServiceTier = 'auto'
+  req._crsProtocolTerminal = 'response.completed'
+  res.emit('finish')
+  expect(opsBuffer.drain().feeds.samples[0]).toMatchObject({
+    requestedServiceTier: 'priority',
+    upstreamServiceTier: 'auto',
+    serviceTier: null,
+    hasUsage: false,
+  })
+})
+
 it('retains slow nonstream request warnings and excludes query-string health requests', () => {
   const { res } = fixture('/admin/dashboard')
   jest.advanceTimersByTime(6000)

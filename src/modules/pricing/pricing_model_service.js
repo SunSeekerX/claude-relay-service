@@ -1,6 +1,7 @@
 import { logger } from '../../common/logger.js'
 import { RedisKeys, LIMITS } from '../../infra/redis_key.js'
 import * as modelPricingConvert from './pricing_model_pricing_convert.js'
+import { modelPromoService } from './pricing_model_promo_service.js'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
@@ -28,7 +29,7 @@ class ModelService {
   }
 
   async initialize() {
-    await this.loadImportedModels()
+    await Promise.all([this.loadImportedModels(), modelPromoService.initialize()])
 
     const totalModels = Object.values(this.supportedModels).reduce((sum, config) => sum + config.models.length, 0)
     const billingCount = [...this.importedModels.values()].filter((record) =>

@@ -103,6 +103,34 @@ it.each([0, 1e-10, 0.00001585])(
   },
 )
 
+it('persists both observed tiers and timing without a charge or a body snapshot when usage is missing', async () => {
+  const req = {
+    requestId: 'unmetered',
+    body: { model: 'fixture', service_tier: 'default', input: 'private prompt' },
+    _relayOpsRequestedTier: 'priority',
+    _crsUpstreamServiceTier: 'auto',
+  }
+  await requestDetailService.captureUnmeteredRequest(req, {
+    result: {
+      stream: true,
+      firstTokenMs: 20000,
+      timings: { afterBodyFirstTokenMs: 1000, bodyReadMs: 19000, upstreamHeadersMs: 800, firstContentWaitMs: 200 },
+    },
+  })
+  const saved = JSON.parse(stored.get('request_detail:item:unmetered'))
+  expect(saved).toMatchObject({
+    requestedServiceTier: 'priority',
+    upstreamServiceTier: 'auto',
+    serviceTier: null,
+    errorCode: 'usage_missing',
+    firstTokenMs: 20000,
+    timings: { afterBodyFirstTokenMs: 1000, bodyReadMs: 19000, unattributedFirstMs: 0 },
+    cost: 0,
+  })
+  expect(JSON.stringify(saved)).not.toContain('private prompt')
+  expect(calculateCost).not.toHaveBeenCalled()
+})
+
 it('stores timing zeros and leaves unavailable timing fields null', async () => {
   await requestDetailService.captureRequestDetail({
     requestId: 'timed',

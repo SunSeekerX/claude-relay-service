@@ -51,6 +51,16 @@ import {
 const lastUsedAtThrottle = new LRUCache(1000) // 最多缓存 1000 个账户
 const LAST_USED_AT_THROTTLE_MS = 60000
 
+const recordAccountUsage = async (account, totalTokens, settlement) => {
+  if (settlement?.duplicate) {
+    return
+  }
+  await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
+  if (Number(account.dailyQuota) > 0 && settlement?.realCost > 0) {
+    await openaiResponsesAccountService.updateUsageQuota(account.id, settlement.realCost)
+  }
+}
+
 class OpenAIResponsesRelayService {
   constructor() {
     this.defaultTimeout = config.requestTimeout || 600000
@@ -721,6 +731,7 @@ class OpenAIResponsesRelayService {
       const result = upstreamState.finish(transportError)
       const usageData = upstreamState.usage
       req._crsProtocolTerminal = upstreamState.terminalType
+      req._crsUpstreamServiceTier = upstreamState.serviceTier
       const actualModel = upstreamState.model
       const rateLimitErrorData = upstreamState.error
       const rateLimitDetected = isResponsesRateLimitError(rateLimitErrorData)
@@ -753,7 +764,7 @@ class OpenAIResponsesRelayService {
           const modelToRecord = actualModel || requestedModel || 'gpt-4'
 
           const serviceTier = resolveOpenAIServiceTier(upstreamState.serviceTier, req._serviceTier)
-          await apiKeyService.recordUsage(
+          const settlement = await apiKeyService.recordUsage(
             apiKeyData.id,
             buildTokenUsagePayload({
               inputTokens: actualInputTokens, // 实际输入（不含缓存）
@@ -777,27 +788,7 @@ class OpenAIResponsesRelayService {
             `Recorded usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${modelToRecord}`,
           )
 
-          // 更新账户的 token 使用统计
-          await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
-
-          // 更新账户使用额度（如果设置了额度限制）
-          if (parseFloat(account.dailyQuota) > 0) {
-            // 使用CostCalculator正确计算费用（考虑缓存token的不同价格）
-            const costInfo = CostCalculator.calculateCost(
-              {
-                input_tokens: actualInputTokens, // 实际输入（不含缓存）
-                output_tokens: outputTokens,
-                cache_creation_input_tokens: cacheCreateTokens,
-                cache_read_input_tokens: cacheReadTokens,
-                cache_write_tokens_details:
-                  usageData.input_tokens_details?.cache_write_tokens_details ??
-                  usageData.prompt_tokens_details?.cache_write_tokens_details,
-              },
-              modelToRecord,
-              serviceTier,
-            )
-            await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
-          }
+          await recordAccountUsage(account, totalTokens, settlement)
         } catch (error) {
           logger.error('Failed to record usage:', error)
         }
@@ -900,6 +891,7 @@ class OpenAIResponsesRelayService {
     // 支持两种格式：直接的 usage 或嵌套在 response 中的 usage
     const usageData = responseData?.usage || responseData?.response?.usage
     req._crsProtocolTerminal = responseData?.status ?? responseData?.response?.status ?? null
+    req._crsUpstreamServiceTier = responseData?.service_tier ?? responseData?.response?.service_tier
     req._crsRecordRelayResult?.({
       statusCode: response.status,
       errorCode: responseData?.error?.code ?? responseData?.response?.error?.code,
@@ -921,11 +913,8 @@ class OpenAIResponsesRelayService {
         } = normalizeOpenAITokenUsage(usageData)
         const totalTokens = totalInputTokens + outputTokens
 
-        const serviceTier = resolveOpenAIServiceTier(
-          responseData?.service_tier ?? responseData?.response?.service_tier,
-          req._serviceTier,
-        )
-        await apiKeyService.recordUsage(
+        const serviceTier = resolveOpenAIServiceTier(req._crsUpstreamServiceTier, req._serviceTier)
+        const settlement = await apiKeyService.recordUsage(
           apiKeyData.id,
           buildTokenUsagePayload({
             inputTokens: actualInputTokens, // 实际输入（不含缓存）
@@ -949,27 +938,7 @@ class OpenAIResponsesRelayService {
           `Recorded non-stream usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), CacheCreate: ${cacheCreateTokens}, Output: ${outputTokens}, Total: ${totalTokens}, Model: ${actualModel}`,
         )
 
-        // 更新账户的 token 使用统计
-        await openaiResponsesAccountService.updateAccountUsage(account.id, totalTokens)
-
-        // 更新账户使用额度（如果设置了额度限制）
-        if (parseFloat(account.dailyQuota) > 0) {
-          // 使用CostCalculator正确计算费用（考虑缓存token的不同价格）
-          const costInfo = CostCalculator.calculateCost(
-            {
-              input_tokens: actualInputTokens, // 实际输入（不含缓存）
-              output_tokens: outputTokens,
-              cache_creation_input_tokens: cacheCreateTokens,
-              cache_read_input_tokens: cacheReadTokens,
-              cache_write_tokens_details:
-                usageData.input_tokens_details?.cache_write_tokens_details ??
-                usageData.prompt_tokens_details?.cache_write_tokens_details,
-            },
-            actualModel,
-            serviceTier,
-          )
-          await openaiResponsesAccountService.updateUsageQuota(account.id, costInfo.costs.total)
-        }
+        await recordAccountUsage(account, totalTokens, settlement)
       } catch (error) {
         logger.error('Failed to record usage:', error)
       }

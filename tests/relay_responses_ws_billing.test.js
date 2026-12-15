@@ -35,6 +35,8 @@ pricingService.pricingData = Object.fromEntries(
   ]),
 )
 
+const { modelPromoService, PROMO_SNAPSHOT } = await import('../src/modules/pricing/pricing_model_promo_service.js')
+
 const makeBilling = () => {
   const billing = createResponsesWsBilling({
     req: { url: '/v1/responses', headers: {}, requestStartedAt: Date.now() },
@@ -73,6 +75,29 @@ beforeEach(() => {
 })
 
 describe('Responses WebSocket admission and settlement', () => {
+  it('locks the promo separately for each turn on the same connection', async () => {
+    const billing = makeBilling()
+    const original = modelPromoService.promos
+    try {
+      modelPromoService.promos = new Map([['gpt-test', { enabled: true, factor: '0.68', applyTo: 'user_only' }]])
+      await admit(billing, {})
+      modelPromoService.promos = new Map()
+      for (const id of ['discounted', 'standard']) {
+        if (id === 'standard') await admit(billing, {})
+        emit(billing, 'response.created', id)
+        emit(billing, 'response.completed', id, null, { usage: { input_tokens: 10, output_tokens: 5 } })
+        await billing.flush()
+      }
+      const factors = recordUsage.mock.calls.map((args) =>
+        modelPromoService.resolveDiscount('gpt-test', null, undefined, args[6][PROMO_SNAPSHOT]).userFactor,
+      )
+      expect(factors).toEqual([0.68, 1])
+    } finally {
+      modelPromoService.promos = original
+      await billing.close()
+    }
+  })
+
   it.each([true, false])(
     'distinguishes a client exit from upstream truncation, client exit %s',
     async (clientDisconnected) => {
@@ -110,6 +135,7 @@ describe('Responses WebSocket admission and settlement', () => {
     ])
   })
   it('requires exact Ultrafast rates before dispatch and honors an upstream downgrade', async () => {
+    opsBuffer.drain()
     const billing = makeBilling()
     for (const event of [
       { service_tier: 'ultrafast' },
@@ -135,6 +161,36 @@ describe('Responses WebSocket admission and settlement', () => {
     emit(billing, 'response.completed', 'second', null, { usage: { input_tokens: 10, output_tokens: 5 } })
     await billing.flush()
     expect(recordUsage.mock.calls[1][5]).toBe('auto')
+    expect(opsBuffer.drain().feeds.samples).toMatchObject([
+      { requestedServiceTier: 'ultrafast', upstreamServiceTier: 'default', serviceTier: 'default' },
+      { requestedServiceTier: 'ultrafast', upstreamServiceTier: 'auto', serviceTier: 'auto' },
+    ])
+    await billing.close()
+  })
+  it('retains the turn timing and reported tier without usage or a settlement', async () => {
+    opsBuffer.drain()
+    const billing = makeBilling()
+    await admit(billing, { service_tier: 'priority' })
+    emit(billing, 'response.created', 'unmetered', null, { service_tier: 'auto' })
+    billing.ingestUpstreamText(
+      JSON.stringify({ type: 'response.output_text.delta', response_id: 'unmetered', delta: 'hi' }),
+    )
+    emit(billing, 'response.completed', 'unmetered')
+    await billing.flush()
+    const [sample] = opsBuffer.drain().feeds.samples
+    expect(sample).toMatchObject({
+      requestedServiceTier: 'priority',
+      upstreamServiceTier: 'auto',
+      serviceTier: null,
+      firstTokenMs: expect.any(Number),
+    })
+    expect(captureUnmeteredRequest.mock.calls[0][1].result).toMatchObject({
+      requestedServiceTier: 'priority',
+      upstreamServiceTier: 'auto',
+      firstTokenMs: sample.firstTokenMs,
+      timings: { afterBodyFirstTokenMs: sample.firstTokenMs },
+    })
+    expect(recordUsage).not.toHaveBeenCalled()
     await billing.close()
   })
   it('rejects deferred generation and releases an unpriced turn before dispatch', async () => {

@@ -9,6 +9,8 @@ const axios = jest.fn()
 const videoDb = {
   eval: jest.fn().mockResolvedValue(1),
   hgetall: jest.fn(),
+  expire: jest.fn(),
+  zadd: jest.fn(),
   hset: jest.fn(),
   hdel: jest.fn(),
 }
@@ -175,6 +177,7 @@ for (const [name, exports] of Object.entries(modules)) {
 
 const { claudeConsoleRelayService } = await import('../src/modules/relay/relay_claude_console_relay_service.js')
 const { grokRelayService } = await import('../src/modules/relay/relay_grok_relay_service.js')
+const { modelPromoService, PROMO_SNAPSHOT } = await import('../src/modules/pricing/pricing_model_promo_service.js')
 const { CodexToOpenAIConverter } = await import('../src/modules/relay/relay_codex_to_openai.js')
 const { openaiResponsesRelayService } = await import('../src/modules/relay/relay_openai_responses_relay_service.js')
 const { handleMessages, handleStandardGenerateContent, handleStandardStreamGenerateContent } =
@@ -795,6 +798,79 @@ describe('OpenAI Responses stream completion', () => {
     expect(redisClient.decrOpenaiResponsesAccountConcurrency).toHaveBeenCalledTimes(1)
   })
 
+  it.each([true, false])('preserves the Azure tier without usage (stream=%s)', async (stream) => {
+    const azure = await import('../src/modules/relay/relay_azure_openai_relay_service.js')
+    const res = makeResponse()
+    res.req = makeRequest(res, { model: 'gpt-test', stream, service_tier: 'priority' })
+    if (stream) {
+      await azure.handleStreamResponse(
+        upstream([
+          { type: 'response.created', response: { id: 'azure', service_tier: 'auto' } },
+          { type: 'response.completed', response: { id: 'azure' } },
+        ]),
+        res,
+      )
+    } else {
+      azure.handleNonStreamResponse({ status: 200, headers: {}, data: { service_tier: 'auto' } }, res)
+    }
+    expect(res.req._crsUpstreamServiceTier).toBe('auto')
+    expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('uses the settled real cost once for account quota (stream=%s)', async (stream) => {
+    const res = makeResponse()
+    const req = makeRequest(res, { model: 'gpt-test', stream })
+    const limited = { ...account, dailyQuota: '1' }
+    apiKeyService.recordUsage.mockResolvedValueOnce({ realCost: 0.544, ratedCost: 0.272 })
+    if (stream) {
+      const response = upstream([{ type: 'response.completed', response: { id: 'quota', usage } }])
+      await openaiResponsesRelayService._handleStreamResponse(response, res, limited, req.apiKey, 'gpt-test', jest.fn(), req)
+    } else {
+      await openaiResponsesRelayService._handleNormalResponse(
+        { status: 200, data: { usage } }, res, limited, req.apiKey, 'gpt-test', req,
+      )
+    }
+    expect(openaiResponsesAccountService.updateUsageQuota).toHaveBeenCalledTimes(1)
+    expect(openaiResponsesAccountService.updateUsageQuota).toHaveBeenCalledWith(limited.id, 0.544)
+  })
+
+  it('keeps the first event tier when terminal usage omits it', async () => {
+    const res = makeResponse()
+    const req = makeRequest(res, { model: 'gpt-test', stream: true, service_tier: 'priority' })
+    req._serviceTier = 'priority'
+    await openaiResponsesRelayService._handleStreamResponse(
+      upstream([
+        { type: 'response.created', response: { id: 'fixture', service_tier: 'auto' } },
+        { type: 'response.completed', response: { usage } },
+      ]),
+      res,
+      account,
+      req.apiKey,
+      'gpt-test',
+      jest.fn(),
+      req,
+    )
+    const call = apiKeyService.recordUsage.mock.calls[0]
+    expect(call[5]).toBe('auto')
+    expect(call[6]).toMatchObject({ requestedServiceTier: 'priority', upstreamServiceTier: 'auto' })
+  })
+  it('uses the nested reported tier in non-stream responses while preserving the requested tier', async () => {
+    const res = makeResponse()
+    const req = makeRequest(res, { model: 'gpt-test', stream: false, service_tier: 'priority' })
+    req._serviceTier = 'priority'
+    await openaiResponsesRelayService._handleNormalResponse(
+      { status: 200, data: { response: { usage, service_tier: 'auto' } } },
+      res,
+      account,
+      req.apiKey,
+      'gpt-test',
+      req,
+    )
+    const call = apiKeyService.recordUsage.mock.calls[0]
+    expect(call[5]).toBe('auto')
+    expect(call[6]).toMatchObject({ requestedServiceTier: 'priority', upstreamServiceTier: 'auto' })
+  })
+
   it('ignores bytes after a terminal event in the same upstream chunk', async () => {
     const res = makeResponse()
     const req = makeRequest(res)
@@ -964,7 +1040,7 @@ describe('OpenAI Responses stream completion', () => {
     const res = makeResponse()
     const req = makeRequest(res)
     await openaiResponsesRelayService._handleStreamResponse(
-      upstream([{ type: 'response.created', response: { id: 'r1' } }]),
+      upstream([{ type: 'response.created', response: { id: 'r1', service_tier: 'default' } }]),
       res,
       account,
       req.apiKey,
@@ -973,6 +1049,7 @@ describe('OpenAI Responses stream completion', () => {
       req,
     )
     expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+    expect(req._crsUpstreamServiceTier).toBe('default')
     expect(requestDetailService.captureUnmeteredRequest).toHaveBeenCalledWith(
       req,
       expect.objectContaining({
@@ -1471,6 +1548,30 @@ describe('Grok video reservation and settlement', () => {
     })
     expect(reservation.amount).toBe(6.5)
     expect(reserveCost.mock.calls[0][2]).toBe(6.5)
+  })
+
+  it.each([true, false])('keeps the submitted promo during an asynchronous video poll (promo=%s)', async (active) => {
+    const model = 'grok-video'
+    const at = Date.parse('2026-12-15T12:00:00Z')
+    const promo = { enabled: true, factor: '0.68', applyTo: 'user_only', endAt: new Date(at + 1).toISOString() }
+    const snapshot = { at, promos: new Map(active ? [[model, promo]] : []) }
+    const body = { model, duration: 6 }
+    const reservation = await grokRelayService._reserveVideoCost({ id: 'key' }, model, body, snapshot)
+    await grokRelayService._createVideoTask({
+      apiKeyId: 'key', requestId: 'task', accountId: account.id, body, model, snapshot: reservation.snapshot,
+    })
+    const savedTask = videoDb.hset.mock.calls[0][1]
+    const res = makeResponse()
+    const req = makeRequest(res, {})
+    req[PROMO_SNAPSHOT] = { at: at + 2, promos: new Map([[model, { ...promo, factor: '0.4', endAt: null }]]) }
+    req._crsVideoSettlement = { ...savedTask, key: 'fixture-video:task', settlementOwner: 'owner' }
+    await grokRelayService._handleNormalResponse(
+      { status: 200, headers: {}, data: { video: { url: 'fixture', duration: 6 } } },
+      res, account, req.apiKey, model, req, { endpointKind: 'video_status' },
+    )
+    const captured = apiKeyService.recordUsage.mock.calls[0][5][PROMO_SNAPSHOT]
+    expect(captured.at).toBe(at)
+    expect(modelPromoService.resolveDiscount(model, null, undefined, captured).userFactor).toBe(active ? 0.68 : 1)
   })
 
   it('leaves processing polls unclaimed and unbilled', async () => {

@@ -59,6 +59,19 @@ export const saveInternalModelApi = (name, data) =>
     method: 'PUT',
     data
   })
+// 单模型限时优惠
+export const getModelPromosApi = () => request({ url: '/admin/models/promos', method: 'GET' })
+export const saveModelPromoApi = (name, data) =>
+  request({
+    url: `/admin/models/promos/${encodeURIComponent(name)}`,
+    method: 'PUT',
+    data
+  })
+export const deleteModelPromoApi = (name) =>
+  request({
+    url: `/admin/models/promos/${encodeURIComponent(name)}`,
+    method: 'DELETE'
+  })
 // 模型价格（公开只读，api-stats 用户页；内部优先）
 export const getPublicModelPricingApi = () =>
   request({ url: '/apiStats/model-pricing', method: 'GET' })

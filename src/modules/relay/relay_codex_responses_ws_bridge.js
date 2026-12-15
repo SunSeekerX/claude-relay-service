@@ -40,6 +40,7 @@ import { applyOpenAIServiceTierAlias } from './relay_openai_compact_v2.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
 import { normalizeCodexEfforts } from './relay_codex_models_manifest.js'
 import { lastResponsesEffortUpdate, rejectResponsesBackground } from './relay_responses_configuration.js'
+import { modelPromoService, PROMO_SNAPSHOT } from '../pricing/pricing_model_promo_service.js'
 import { admitHttpModel } from './relay_pricing_admission.js'
 import { opsBuffer } from './relay_ops_metrics.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
@@ -653,12 +654,15 @@ const relayOneHttpTurn = async ({
   }
   const hadTerminal = Boolean(upstreamState.terminalType)
   const result = upstreamState.finish(streamError)
+  const upstreamServiceTier = usagePayload?.service_tier ?? upstreamState.serviceTier
   if (reqMeta) {
+    reqMeta._crsUpstreamServiceTier = upstreamServiceTier
     reqMeta._opsResult = {
       status: result.statusCode,
       code: result.errorCode,
       terminal: upstreamState.terminalType,
       disconnected: contextAbortSignal?.aborted === true,
+      upstreamServiceTier,
       model: actualModel,
       hasUsage: Boolean(usagePayload),
       inputTokens: usagePayload?.input_tokens,
@@ -680,11 +684,8 @@ const relayOneHttpTurn = async ({
   let billingError = null
   if (usagePayload && apiKeyData?.id) {
     try {
-      const effectiveTier = resolveOpenAIServiceTier(
-        usagePayload.service_tier ?? upstreamState.serviceTier,
-        body?.service_tier || state?.serviceTier || null,
-      )
-      await apiKeyService.recordUsage(
+      const effectiveTier = resolveOpenAIServiceTier(upstreamServiceTier, body?.service_tier ?? state?.serviceTier)
+      const charge = await apiKeyService.recordUsage(
         apiKeyData.id,
         usagePayload,
         actualModel,
@@ -694,6 +695,7 @@ const relayOneHttpTurn = async ({
         createRequestDetailMeta(reqMeta || {}, {
           stream: true,
           ...result,
+          timings: { afterBodyFirstTokenMs: reqMeta.firstTokenMs },
           requestId: completedId ?? reqMeta.requestId,
           throwOnBillingFailure: true,
           billingDedupId: crypto
@@ -709,6 +711,8 @@ const relayOneHttpTurn = async ({
           },
         }),
       )
+      reqMeta._opsResult.serviceTier = effectiveTier
+      reqMeta._opsResult.cost = charge?.ratedCost
       usageRecorded = true
       reqMeta.apiKey.groupCostHoldGroupId = null
       reqMeta.apiKey.groupCostHoldMeta = null
@@ -729,7 +733,12 @@ const relayOneHttpTurn = async ({
       apiKeyId: apiKeyData.id,
       accountId,
       accountType,
-      result: createRequestDetailMeta(reqMeta, { ...result, stream: true, model: actualModel }),
+      result: {
+        ...result,
+        stream: true,
+        model: actualModel,
+        timings: { afterBodyFirstTokenMs: reqMeta.firstTokenMs },
+      },
     })
   }
 
@@ -800,7 +809,8 @@ const runOneTurn = async (args) => {
     ...args.reqMeta,
     body: args.body,
     requestId: crypto.randomUUID(),
-    requestStartedAt: Date.now(),
+    requestStartedAt: args.turn.startedAt,
+    [PROMO_SNAPSHOT]: args.turn[PROMO_SNAPSHOT],
   }
   const url = new URL(reqMeta.url, `http://${reqMeta.headers.host ?? 'localhost'}`)
   const auth = await validateWsApiKey(reqMeta, url)
@@ -812,6 +822,7 @@ const runOneTurn = async (args) => {
     return relayOneHttpTurn({ ...args, reqMeta })
   }
   reqMeta._serviceTier = args.body.service_tier ?? args.state?.serviceTier
+  reqMeta._relayOpsRequestedTier = args.turn.requestedServiceTier ?? reqMeta._serviceTier
   admitHttpModel(reqMeta, args.body.model)
   const lease = await acquireWsTurnConcurrency(auth.keyData)
   if (!lease.ok) {
@@ -847,7 +858,7 @@ const runOneTurn = async (args) => {
         route: auth.keyData._relayRoute?.code ?? '默认',
         durationMs: Date.now() - reqMeta.requestStartedAt,
         firstTokenMs: reqMeta.firstTokenMs,
-        serviceTier: reqMeta._serviceTier,
+        requestedServiceTier: reqMeta._relayOpsRequestedTier,
         ...reqMeta._opsResult,
       })
     }
@@ -923,6 +934,12 @@ export const createHttpBridgeLanes = ({
       emit(streamId, JSON.stringify(buildWebSocketClientError(error)))
       return Promise.resolve()
     }
+    const startedAt = Date.now()
+    const turn = {
+      startedAt,
+      [PROMO_SNAPSHOT]: modelPromoService.capture(startedAt),
+      requestedServiceTier: message.response?.service_tier ?? message.service_tier,
+    }
     const bytes = Buffer.byteLength(text)
     pendingBytes += bytes
     pendingCount += 1
@@ -953,7 +970,7 @@ export const createHttpBridgeLanes = ({
         const oldId = lane.state.lastResponseId
         const body = buildBody(message, lane.state)
         try {
-          await run(body, lane.state, (output) => emit(streamId, output))
+          await run(body, lane.state, (output) => emit(streamId, output), turn)
         } finally {
           if (lane.state.cyberPolicyBlocked) {
             blocked = {
@@ -1034,11 +1051,12 @@ export const handleResponsesWebSocketHttpBridge = async (
     signal: connectionAbort.signal,
     initialModel,
     sendText: (text) => endpoint.sendText(text),
-    run: async (body, state, sendText) => {
+    run: async (body, state, sendText, turn) => {
       assertModelAccess(apiKeyData, body.model)
       const selected = await ensureAccount(body.model)
       await runOneTurn({
         body,
+        turn,
         ...selected,
         clientHeaders: req.headers,
         sendText,
@@ -1343,9 +1361,10 @@ export const handleResponsesWebSocketLazyPassthrough = async (
             signal: connectionAbort.signal,
             initialModel: model,
             sendText: (outputText) => endpoint.sendText(outputText),
-            run: (body, state, sendText) =>
+            run: (body, state, sendText, turn) =>
               runOneTurn({
                 body,
+                turn,
                 accessToken,
                 account,
                 accountId: selected.accountId,

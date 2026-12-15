@@ -512,6 +512,7 @@ class DroidRelayService {
           const result = state.finish(transportError)
           const rawUsage = state.usage ?? {}
           const requestMeta = createRequestDetailMeta(clientRequest, {
+            upstreamServiceTier: observedServiceTier,
             requestBody,
             stream: true,
             ...result,
@@ -1040,6 +1041,7 @@ class DroidRelayService {
         normalizedUsage,
         Object.assign(
           createRequestDetailMeta(clientRequest, {
+            upstreamServiceTier: data.service_tier,
             requestBody,
             stream: false,
             statusCode: response.status || 200,

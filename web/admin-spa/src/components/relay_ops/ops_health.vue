@@ -68,8 +68,10 @@
             bucket.total +
             ' 次 · 完成 ' +
             bucket.ok +
-            ' 次 · 首字 P95 ' +
-            duration(bucket.firstP95)
+            ' 次 · 端到端首字 P95 ' +
+            duration(bucket.firstP95) +
+            ' · 解析后 P95 ' +
+            duration(bucket.afterBodyP95)
           "
         >
           <i :style="{ height: ((bucket.total - bucket.ok) * 100) / peak + '%' }" /><i
@@ -87,7 +89,8 @@
             <th>请求次数</th>
             <th>上游成功</th>
             <th>客户完成</th>
-            <th>首字 P50 / P95</th>
+            <th>端到端首字 P50 / P95</th>
+            <th>解析后首字 P95</th>
             <th>总耗时 P95</th>
             <th>限流 / 断开</th>
             <th>流中断</th>
@@ -116,10 +119,13 @@
             </td>
             <td>
               {{ duration(row.firstP50) }} / {{ duration(row.firstP95) }}
-              <small
-                >超过 {{ duration(row.firstLimit) }} · {{ row.firstOver }} /
-                {{ row.firstChecked }}</small
-              >
+              <small>慢上传 {{ row.slowUpload }} 次</small>
+            </td>
+            <td>
+              {{ duration(row.afterBodyP95) }}
+              <small :title="'实测超过 ' + duration(row.firstLimit) + ' 的请求数 / 计时样本数'">
+                &gt; {{ duration(row.firstLimit) }} · {{ row.firstOver }}/{{ row.firstChecked }}
+              </small>
             </td>
             <td>
               {{ duration(row.durationP95) }}
@@ -152,8 +158,9 @@
       </div>
     </div>
     <div class="ops-foot">
-      上游成功率仅统计有效转发，客户完成率按全部请求统计。首字分位数为估算值，告警按实测超时比例判断。
-      本地拒绝 {{ total.rejected ?? 0 }} 次，未确认 {{ total.unconfirmed ?? 0 }} 次。
+      首字告警只看解析后的实测值，分位数为估算值。接收与解压达到 5 秒计为慢上传，共
+      {{ total.slowUpload ?? 0 }} 次。 本地拒绝 {{ total.rejected ?? 0 }} 次，未确认
+      {{ total.unconfirmed ?? 0 }} 次。
     </div>
     <AppDialog v-model="showCapacity" size="xl" title="账户容量快照">
       <div class="ops ops-dialog">
@@ -258,7 +265,7 @@ const stats = computed(() => [
   ['请求次数', total.value.total ?? 0],
   ['上游成功率', percent(total.value.upstreamSuccess)],
   ['客户完成率', percent(total.value.success)],
-  ['首字 P95', duration(total.value.firstP95)],
+  ['解析后首字 P95', duration(total.value.afterBodyP95)],
   ['流内失败', total.value.broken ?? 0],
   ['客户端断开', total.value.cancelled ?? 0]
 ])

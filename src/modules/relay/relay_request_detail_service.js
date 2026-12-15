@@ -721,6 +721,8 @@ class RequestDetailService {
       model: detail.model || 'unknown',
       // 实际生效的 OpenAI service_tier（fast/priority/flex/ultrafast/default）
       serviceTier,
+      requestedServiceTier: requestDetailHelper.observedTier(detail.requestedServiceTier),
+      upstreamServiceTier: requestDetailHelper.observedTier(detail.upstreamServiceTier),
       inputTokens,
       outputTokens,
       cacheReadTokens,
@@ -746,7 +748,7 @@ class RequestDetailService {
       costRecomputed: detail.costRecomputed === true,
       durationMs,
       firstTokenMs,
-      timings: normalizeRequestTimings(detail.timings),
+      timings: normalizeRequestTimings(detail.timings, detail.firstTokenMs),
       isLongContextRequest: detail.isLongContextRequest === true,
       reasoningDisplay: detail.reasoningDisplay || reasoningInfo.reasoningDisplay || null,
       reasoningSource: detail.reasoningSource || reasoningInfo.reasoningSource || null,

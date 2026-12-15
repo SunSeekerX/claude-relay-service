@@ -494,10 +494,8 @@ export const attach = (redisClient) => {
     // 本次请求的真实成本（未乘服务倍率）。由调用方按实际生效的 service_tier / 长上下文档算出，
     // 落盘后账户日成本直接读它，不再按聚合 token 反推——反推在任何档位下都必然失真
     realCost = 0,
-    // 调用方是否确实算过本次成本（与金额大小无关：零价模型的 0 也是权威结果）。
-    // 只有 true 才把本次 token 记为「已精确计费」，false 表示手上没有可信金额、
-    // 交给读取侧按 token 反推（如 droid 的无 API Key 兜底路径）
-    costRecorded = false,
+    // true 已精确计价（包括零价），false 可按历史用量估算，pending 待核实且禁止估算。
+    costCoverage = false,
     cacheWriteDetails = null,
   ) {
     const now = new Date()
@@ -536,7 +534,7 @@ export const attach = (redisClient) => {
     // 读取侧会把它们当未覆盖残量、按【读取时】的价格重算 —— 一旦定价源当日把某模型
     // 从免费改为付费，已经发生的免费请求就会被追溯计费。故由调用方显式声明是否已算过成本，
     // 零成本也照样写 costed*(只是不写 cost)，把这些 token 钉死为「已覆盖、金额 0」。
-    const costIsAuthoritative = costRecorded === true && Number.isFinite(parsedRealCost)
+    const costIsAuthoritative = costCoverage === true && Number.isFinite(parsedRealCost)
     const actualTotalTokens = finalInputTokens + finalOutputTokens + finalCacheCreateTokens + finalCacheReadTokens
     const coreTokens = finalInputTokens + finalOutputTokens
 
@@ -545,6 +543,27 @@ export const attach = (redisClient) => {
     const incrIfNonZero = (key, field, delta) => {
       if (delta !== 0) {
         pipeline.hincrby(key, field, delta)
+      }
+    }
+
+    // DEC_20261212_211332 待核实用量单列，不能进入历史成本反推。
+    // 滚动统计在模型索引缺失时也读取账户桶。
+    if (costCoverage === 'pending') {
+      for (const bucket of [
+        accountDaily,
+        accountMonthly,
+        accountHourly,
+        accountModelDaily,
+        accountModelMonthly,
+        accountModelHourly,
+      ]) {
+        pipeline.hincrby(bucket, 'pendingRequests', 1)
+        incrIfNonZero(bucket, 'pendingInputTokens', finalInputTokens)
+        incrIfNonZero(bucket, 'pendingOutputTokens', finalOutputTokens)
+        incrIfNonZero(bucket, 'pendingCacheCreateTokens', finalCacheCreateTokens)
+        incrIfNonZero(bucket, 'pendingCacheReadTokens', finalCacheReadTokens)
+        incrIfNonZero(bucket, 'pendingEphemeral5mTokens', finalEphemeral5mTokens)
+        incrIfNonZero(bucket, 'pendingEphemeral1hTokens', finalEphemeral1hTokens)
       }
     }
 
@@ -663,6 +682,8 @@ export const attach = (redisClient) => {
           pipeline.hincrby(bucket, field, amount)
           if (costIsAuthoritative) {
             pipeline.hincrby(bucket, `costed${field[0].toUpperCase()}${field.slice(1)}`, amount)
+          } else if (costCoverage === 'pending') {
+            pipeline.hincrby(bucket, `pending${field[0].toUpperCase()}${field.slice(1)}`, amount)
           }
         }
         pipeline.hincrby(accountHourly, `model:${normalizedModel}:${field}`, amount)

@@ -1,6 +1,7 @@
 import zlib from 'node:zlib'
 import { Transform, finished } from 'node:stream'
 import { requestResourcesConfig } from '../../config/request_resources.js'
+import { markBodyReceived } from '../common/request_timing.js'
 
 const originalRequest = Symbol('originalRequest')
 const decodedBytes = Symbol('decodedBytes')
@@ -32,6 +33,7 @@ export const createRequestBodyParser = (createParser, options) => {
         : options.type,
     verify: (request, res, buffer, encoding) => {
       const req = request[originalRequest] ?? request
+      markBodyReceived(req)
       req[decodedBytes] = buffer.length
       options.verify?.(req, res, buffer, encoding)
     },

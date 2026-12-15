@@ -28,6 +28,7 @@ import {
 import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
 import { ResponsesStreamState, isResponsesRateLimitError } from './relay_responses_stream_state.js'
 import { requestDetailService } from './relay_request_detail_service.js'
+import { modelPromoService, PROMO_SNAPSHOT } from '../pricing/pricing_model_promo_service.js'
 import { pricingService } from '../pricing/pricing_service.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
@@ -47,7 +48,16 @@ import * as claudeResponses from './translator/relay_translator_claude_responses
  */
 
 class GrokRelayService {
-  async _createVideoTask({ apiKeyId, requestId, accountId, model, body, reservationId = null, reservedCost = null }) {
+  async _createVideoTask({
+    apiKeyId,
+    requestId,
+    accountId,
+    model,
+    body,
+    reservationId = null,
+    reservedCost = null,
+    snapshot = modelPromoService.capture(),
+  }) {
     if (!apiKeyId || !requestId) {
       return null
     }
@@ -56,7 +66,6 @@ class GrokRelayService {
       video_output_seconds: Number.isFinite(duration) && duration > 0 ? duration : 6,
       video_resolution: body?.resolution ?? body?.video_resolution ?? body?.size,
     }
-    const pricing = pricingService.calculateCost(reservedUsage, model)
     const key = RedisKeys.session.grokVideoTask(apiKeyId, requestId)
     const task = {
       apiKeyId,
@@ -64,7 +73,10 @@ class GrokRelayService {
       accountId,
       model,
       billingUsage: JSON.stringify(this._buildMediaBillingUsage(null, { body }, 'videos_generations')),
-      reservedCost: reservedCost ?? Number(pricing.totalCost),
+      promoAt: snapshot.at,
+      modelPromo: JSON.stringify(modelPromoService.getPromo(model, snapshot)),
+      reservedCost:
+        reservedCost ?? pricingService.calculateCost(reservedUsage, model, null, snapshot.at, snapshot).totalCost,
       reservedDuration: reservedUsage.video_output_seconds,
       reservationId: reservationId || '',
       status: 'processing',
@@ -144,20 +156,22 @@ class GrokRelayService {
     }
   }
 
-  async _reserveVideoCost(apiKeyData, model, body) {
+  async _reserveVideoCost(apiKeyData, model, body, snapshot = modelPromoService.capture()) {
     const duration = Number(body?.duration ?? 6)
     const usage = {
       ...this._buildMediaBillingUsage(null, { body }, 'videos_generations'),
       video_output_seconds: Number.isFinite(duration) && duration > 0 ? duration : 6,
       video_resolution: body?.resolution ?? body?.video_resolution ?? body?.size,
     }
-    const estimate = pricingService.calculateCost(usage, model)
+    const estimate = pricingService.calculateCost(usage, model, null, snapshot.at, snapshot)
     const baseCost = Number(estimate.totalCost)
     const amount = await apiKeyService.calculateRatedCost(
       apiKeyData.id,
       serviceRatesService.getService('grok', model),
       baseCost,
       'grok',
+      null,
+      estimate.userPromoMultiplier,
     )
     const reservationId = crypto.randomUUID()
     if (typeof redis.reserveCost !== 'function') {
@@ -171,7 +185,7 @@ class GrokRelayService {
       totalLimit: Number(apiKeyData.totalCostLimit) || 0,
       prepaid: apiKeyData.billingMode === 'prepaid',
     })
-    return { reservationId, amount }
+    return { reservationId, amount, snapshot }
   }
 
   constructor() {
@@ -412,6 +426,7 @@ class GrokRelayService {
           apiKeyData,
           body.model || requestedModel || this._defaultMediaModel(endpointKind),
           body,
+          req[PROMO_SNAPSHOT],
         )
       }
 
@@ -751,6 +766,7 @@ class GrokRelayService {
               body,
               reservationId: videoReservation?.reservationId || null,
               reservedCost: videoReservation?.amount ?? null,
+              snapshot: videoReservation?.snapshot,
             })
             req._crsVideoTaskId = requestId
             if (videoReservation) {
@@ -1167,6 +1183,10 @@ class GrokRelayService {
         requestedModel || req._crsVideoSettlement?.model,
         billingEndpoint,
       )
+      const task = req._crsVideoSettlement
+      const snapshot = task?.modelPromo
+        ? { at: Number(task.promoAt), promos: new Map([[task.model, JSON.parse(task.modelPromo)]]) }
+        : req[PROMO_SNAPSHOT]
       req._crsUsageDetailHandled = true
       await apiKeyService
         .recordUsage(
@@ -1179,6 +1199,7 @@ class GrokRelayService {
             ...failure,
             statusCode,
             stream: false,
+            [PROMO_SNAPSHOT]: snapshot,
             throwOnBillingFailure: Boolean(req._crsVideoSettlement),
             billingDedupTtl: req._crsVideoSettlement ? TTL.grokVideoTask : null,
             billingDedupId: req._crsVideoSettlement

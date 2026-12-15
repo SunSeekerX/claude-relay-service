@@ -1034,8 +1034,6 @@ export const handleResponses = async (req, res) => {
     // 处理响应并捕获 usage 数据和真实的 model
     let usageData = null
     let actualModel = null
-    // 上游实际生效的 service_tier（response.completed 回包里带），供计费定档
-    let streamServiceTierFromUpstream = null
     let usageReported = false
     let rateLimitDetected = false
     let rateLimitResetsInSeconds = null
@@ -1081,6 +1079,7 @@ export const handleResponses = async (req, res) => {
         actualModel =
           (responseData && typeof responseData === 'object' && responseData.model) || upstreamRequestedModel || 'gpt-4'
         usageData = responseData && typeof responseData === 'object' ? responseData.usage : null
+        req._crsUpstreamServiceTier = responseData?.service_tier ?? responseData?.response?.service_tier
 
         logger.debug(`Non-stream response - Model: ${actualModel}, Usage:`, usageData)
 
@@ -1096,10 +1095,7 @@ export const handleResponses = async (req, res) => {
           } = normalizedUsage
 
           // 实际生效档以上游回包为准（请求 auto 时上游才定档），请求体兜底
-          const nonStreamServiceTier = resolveOpenAIServiceTier(
-            responseData?.service_tier ?? responseData?.response?.service_tier,
-            req._serviceTier,
-          )
+          const nonStreamServiceTier = resolveOpenAIServiceTier(req._crsUpstreamServiceTier, req._serviceTier)
           const nonStreamCosts = await apiKeyService.recordUsage(
             apiKeyData.id,
             buildTokenUsagePayload({
@@ -1164,7 +1160,6 @@ export const handleResponses = async (req, res) => {
       responsesStreamState.observe(eventData)
       usageData = responsesStreamState.usage
       actualModel = responsesStreamState.model
-      streamServiceTierFromUpstream = responsesStreamState.serviceTier
       rateLimitErrorData = responsesStreamState.error
       rateLimitDetected = isResponsesRateLimitError(rateLimitErrorData)
       const resetSeconds = Number(rateLimitErrorData?.resets_in_seconds)
@@ -1233,6 +1228,7 @@ export const handleResponses = async (req, res) => {
     const hadTerminal = Boolean(responsesStreamState.terminalType)
     const streamResult = responsesStreamState.finish(streamError)
     req._crsProtocolTerminal = responsesStreamState.terminalType
+    req._crsUpstreamServiceTier = responsesStreamState.serviceTier
     try {
       if (req._crsBridgeFailure) {
         Object.assign(streamResult, req._crsBridgeFailure, { statusCode: 502 })
@@ -1256,7 +1252,7 @@ export const handleResponses = async (req, res) => {
           // 使用响应中的真实 model，如果没有则使用请求中的 model，最后回退到默认值
           const modelToRecord = actualModel || upstreamRequestedModel || 'gpt-4'
 
-          const streamServiceTier = resolveOpenAIServiceTier(streamServiceTierFromUpstream, req._serviceTier)
+          const streamServiceTier = resolveOpenAIServiceTier(req._crsUpstreamServiceTier, req._serviceTier)
           const streamCosts = await apiKeyService.recordUsage(
             apiKeyData.id,
             buildTokenUsagePayload({

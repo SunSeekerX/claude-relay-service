@@ -812,10 +812,14 @@ export const captureBeforeSnapshot = async (method, normalizedPath) => {
       return null
     }
 
-    // 3. 内部模型定价 /models/internal/:name
+    // 3. 内部模型定价 /models/internal/:name 与模型限时优惠 /models/promos/:name
     const internalModelMatch = /^\/models\/internal\/([^/]+)$/i.exec(normalizedPath)
     if (internalModelMatch && isCandidateEntityId(internalModelMatch[1])) {
       return await readHashJsonSnapshot(client, RedisKeys.importedModels, safeDecodeSegment(internalModelMatch[1]))
+    }
+    const modelPromoMatch = /^\/models\/promos\/([^/]+)$/i.exec(normalizedPath)
+    if (modelPromoMatch && isCandidateEntityId(modelPromoMatch[1])) {
+      return await readHashJsonSnapshot(client, RedisKeys.modelPromos, safeDecodeSegment(modelPromoMatch[1]))
     }
 
     // 4. API Keys 单实体（排除新建 POST /api-keys 及非 ID 子路由）

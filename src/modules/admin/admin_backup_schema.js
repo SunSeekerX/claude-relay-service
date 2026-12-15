@@ -51,6 +51,7 @@ export const SYSTEM_CONFIG_SPECS = [
   { name: 'quotaCardLimits', key: RedisKeys.system.quotaCardLimits, type: 'json' },
   { name: 'pricingSource', key: RedisKeys.pricingSource, type: 'json' },
   { name: 'importedModels', key: RedisKeys.importedModels, type: 'hashJson' },
+  { name: 'modelPromos', key: RedisKeys.modelPromos, type: 'hashJson', optional: true },
   { name: 'testModelConfig', key: RedisKeys.testModelConfig, type: 'json' },
   { name: 'testPromptConfig', key: RedisKeys.testPromptConfig, type: 'json' },
   { name: 'adminLoginSettings', key: RedisKeys.adminLogin.settings, type: 'json' },
@@ -217,7 +218,7 @@ export const validateWebBackup = (archive) => {
 
   requireObject(data.systemConfigs, 'systemConfigs')
   for (const spec of SYSTEM_CONFIG_SPECS) {
-    if (!Object.hasOwn(data.systemConfigs, spec.name)) {
+    if (!spec.optional && !Object.hasOwn(data.systemConfigs, spec.name)) {
       throw new Error(`备份预检失败：缺少配置项 ${spec.name}`)
     }
   }

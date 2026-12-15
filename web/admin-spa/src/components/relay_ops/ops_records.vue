@@ -37,7 +37,7 @@
             <th>账户 / 入口</th>
             <th>诊断</th>
             <th>HTTP / 中转</th>
-            <th>首字 / 总耗时</th>
+            <th>端到端首字 / 总耗时</th>
             <th>操作</th>
           </tr>
         </thead>
@@ -57,12 +57,18 @@
             </td>
             <td class="ops-wrap">
               {{ row.reason }}<small>{{ row.code || row.terminal }}</small>
+              <small v-if="tierChange(row)" class="ops-warn-text">{{ tierChange(row) }}</small>
             </td>
             <td>
               {{ row.transport === 'ws' ? 'WS' : row.status || '—' }} /
               {{ row.forwarded === false ? '未转发' : row.relayStatus || row.status || '—' }}
             </td>
-            <td>{{ duration(row.firstTokenMs) }} / {{ duration(row.durationMs) }}</td>
+            <td>
+              {{ duration(row.firstTokenMs) }} / {{ duration(row.durationMs) }}
+              <small v-if="row.timings?.afterBodyFirstTokenMs != null">
+                解析后 {{ duration(row.timings.afterBodyFirstTokenMs) }}
+              </small>
+            </td>
             <td><button @click="current = row">详情</button></td>
           </tr>
         </tbody>
@@ -118,8 +124,31 @@
           <dt>费用</dt>
           <dd>
             {{ current.source === 'ultrafast-unpriced' ? '待核实，未扣款' : money(current.cost) }}
-            {{ current.serviceTier }} {{ current.source }}
+            {{ current.source }}
           </dd>
+          <template
+            v-if="
+              current.requestedServiceTier || current.upstreamServiceTier || current.serviceTier
+            "
+          >
+            <template v-if="Object.hasOwn(current, 'requestedServiceTier')">
+              <dt>请求档位</dt>
+              <dd>{{ formatServiceTier(current.requestedServiceTier) || '未指定' }}</dd>
+              <dt>上游回报</dt>
+              <dd>
+                {{ formatServiceTier(current.upstreamServiceTier) || '未回报' }}
+                <span v-if="tierChangeLabel(current)" class="ops-warn-text">
+                  · {{ tierChangeLabel(current) }}</span
+                >
+              </dd>
+              <dt>计费档位</dt>
+              <dd>{{ formatServiceTier(current.serviceTier) || '—' }}</dd>
+            </template>
+            <template v-else
+              ><dt>历史档位</dt>
+              <dd>{{ formatServiceTier(current.serviceTier) }}</dd></template
+            >
+          </template>
           <template v-if="current.category === 'billing'"
             ><dt>价表 / 实际成本</dt>
             <dd>{{ money(current.baseCost) }} / {{ money(current.realCost) }}</dd></template
@@ -127,7 +156,7 @@
           <template v-if="current.category === 'health'"
             ><dt>最近 5 分钟</dt>
             <dd>
-              {{ current.total }} 次 · 客户完成 {{ percent(current.success) }} · 首字 P95 估算
+              {{ current.total }} 次 · 客户完成 {{ percent(current.success) }} · 端到端首字 P95
               {{ duration(current.firstP95) }}
             </dd>
             <template v-if="current.upstream != null">
@@ -136,8 +165,11 @@
                 {{ percent(current.upstreamSuccess) }} · 有效 {{ current.upstream }} 次 · 下限
                 {{ current.minSuccess }}%
               </dd>
-              <dt>首字实测</dt>
+              <dt>{{ Object.hasOwn(current, 'afterBodyP95') ? '解析后首字' : '历史首字' }}</dt>
               <dd>
+                <span v-if="current.afterBodyP95 != null"
+                  >P95 {{ duration(current.afterBodyP95) }} ·
+                </span>
                 超过 {{ duration(current.firstLimit) }} 的请求 {{ current.firstOver }} /
                 {{ current.firstChecked }}
               </dd>
@@ -146,9 +178,11 @@
           <template v-if="current.timings">
             <dt>上游尝试</dt>
             <dd>{{ current.timings.upstreamAttempts ?? '—' }}</dd>
-            <template v-for="(title, k) in stages" :key="k"
-              ><dt>{{ title }}</dt>
-              <dd>{{ duration(current.timings[k]) }}</dd></template
+            <dt>端到端首字</dt>
+            <dd>{{ duration(current.firstTokenMs) }}</dd>
+            <template v-for="field in timingFields" :key="field.key"
+              ><dt :title="field.description">{{ field.label }}</dt>
+              <dd>{{ duration(current.timings[field.key]) }}</dd></template
             >
           </template>
           <template v-if="current.requestId && !current.hasDetail">
@@ -176,7 +210,17 @@ import RequestDetailModal from '@/components/admin/request_detail_modal.vue'
 import AppDialog from '@/components/common/app_dialog.vue'
 import { relayOpsApi as api } from '@/libs/http_apis'
 import { duration, percent, money, when, windows, unwrap, label } from './helpers'
-const props = defineProps({scope: {type: Object,required:true}, accounts: {type: Array,required:true}, refreshId: {type: Number,required:true}})
+import {
+  formatServiceTier,
+  tierChange,
+  tierChangeLabel,
+  timingFields
+} from '@/libs/relay_observation'
+const props = defineProps({
+  scope: { type: Object, required: true },
+  accounts: { type: Array, required: true },
+  refreshId: { type: Number, required: true }
+})
 defineEmits(['simulate'])
 const filters = ref({ ...props.scope }),
   type = ref(props.scope.range ? 'samples' : 'incidents'),
@@ -189,13 +233,6 @@ const query = ref(''),
   loading = ref(false),
   error = ref('')
 const data = ref({ rows: [], total: 0 })
-const stages = {
-  authenticationMs: '鉴权',
-  schedulingMs: '调度',
-  localPreparationMs: '准备',
-  upstreamHeadersMs: '等待响应头',
-  firstContentWaitMs: '等待首段内容'
-}
 const name = (row) =>
   props.accounts.find((a) => a.id === row.account && a.type === row.platform)?.name ||
   row.account ||

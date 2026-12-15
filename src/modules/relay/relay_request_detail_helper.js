@@ -1,5 +1,6 @@
 import { getRequestTimings, normalizeRequestTimings } from '../../common/request_timing.js'
 import { getOpenAICacheWriteDetails } from '../../common/openai_cache_write.js'
+import { PROMO_SNAPSHOT } from '../pricing/pricing_model_promo_service.js'
 import { projectUpstreamUsage } from '../pricing/pricing_billing_audit.js'
 import { lastResponsesEffortUpdate } from './relay_responses_configuration.js'
 
@@ -14,6 +15,11 @@ const TOOLS_KEY = 'tools'
 const PREVIEW_TRUNCATION_SUFFIX_PATTERN = /\.\.\.\[(?:truncated )?(\d+) chars\]$/
 const OPENAI_RELATED_ACCOUNT_TYPES = new Set(['openai', 'openai-responses', 'azure-openai'])
 const requestMetaRequests = new WeakMap()
+const serviceTiers = new Set(['auto', 'default', 'fast', 'priority', 'flex', 'ultrafast', 'scale'])
+export const observedTier = (value) => {
+  const tier = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return serviceTiers.has(tier) ? tier : null
+}
 export const CACHE_HIT_FORMULA = 'cacheReadTokens / (inputTokens + cacheReadTokens + cacheCreateTokens)'
 
 const toFiniteNumber = (value) => {
@@ -544,7 +550,12 @@ export const createRequestDetailMeta = (req, overrides = {}) => {
 
   const firstTokenMsOverride = toFiniteNumber(overrides.firstTokenMs)
   const meta = {
+    [PROMO_SNAPSHOT]: overrides[PROMO_SNAPSHOT] ?? req?.[PROMO_SNAPSHOT],
     billingModel: overrides.billingModel ?? req?._crsBillingModel ?? null,
+    requestedServiceTier: observedTier(
+      overrides.requestedServiceTier ?? req?._relayOpsRequestedTier ?? requestBody?.service_tier,
+    ),
+    upstreamServiceTier: observedTier(overrides.upstreamServiceTier ?? req?._crsUpstreamServiceTier),
     routeBilling: req?.apiKey?._relayRoute
       ? {
           groupId: req.apiKey._relayRoute.binding.startsWith('group:') ? req.apiKey._relayRoute.binding.slice(6) : null,
@@ -700,6 +711,9 @@ export const recordRequestUsageSummary = (requestMeta, record) => {
   const previous = req._crsUsageSummary
   const summary = {
     model: record.model,
+    requestedServiceTier: observedTier(requestMeta.requestedServiceTier),
+    upstreamServiceTier: observedTier(requestMeta.upstreamServiceTier),
+    serviceTier: observedTier(record.billingAudit?.serviceTier ?? record.serviceTier),
     accountId: record.accountId,
     accountType: record.accountType,
     protocolTerminal: record.billingAudit?.protocolTerminal ?? null,
@@ -943,6 +957,8 @@ export const buildFailedRequestDetailPayload = ({ req, statusCode, durationMs, r
     statusCode: Number.isInteger(statusCode) ? statusCode : 500,
     errorMessage: summary.errorMessage,
     errorCode: summary.errorCode,
+    requestedServiceTier: observedTier(req?._relayOpsRequestedTier ?? body?.service_tier),
+    upstreamServiceTier: observedTier(req?._crsUpstreamServiceTier),
     stream: Boolean(body && body.stream === true),
     durationMs: toFiniteNumber(durationMs),
     firstTokenMs: toFiniteNumber(req?.firstTokenMs),

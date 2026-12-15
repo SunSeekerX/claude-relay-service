@@ -24,11 +24,31 @@ describe('HTTP bridge WebSocket lanes', () => {
   it('lets reverse-provider lanes resolve a persisted parent outside the current connection', async () => {
     const run = jest.fn(async () => {})
     const sendText = jest.fn()
-    const lanes = createHttpBridgeLanes({ run, sendText, allowExternalPreviousResponse: true,
-      buildBody: (message, state) => ({ ...message, externalAllowed: state.allowExternalPreviousResponse }) })
-    await lanes.processText(JSON.stringify({ type: 'response.create', model: 'claude-test', previous_response_id: 'resp_stored', input: [] }))
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ previous_response_id: 'resp_stored', externalAllowed: true }), expect.any(Object), expect.any(Function))
+    const lanes = createHttpBridgeLanes({
+      run,
+      sendText,
+      allowExternalPreviousResponse: true,
+      buildBody: (message, state) => ({ ...message, externalAllowed: state.allowExternalPreviousResponse }),
+    })
+    await lanes.processText(
+      JSON.stringify({ type: 'response.create', model: 'claude-test', previous_response_id: 'resp_stored', input: [] }),
+    )
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ previous_response_id: 'resp_stored', externalAllowed: true }),
+      expect.any(Object),
+      expect.any(Function),
+      expect.objectContaining({ startedAt: expect.any(Number) }),
+    )
     expect(sendText).not.toHaveBeenCalled()
+  })
+  it('preserves the client tier outside of the aliased upstream payload', async () => {
+    const run = jest.fn()
+    const lanes = createHttpBridgeLanes({ run, sendText: jest.fn() })
+    await lanes.processText(
+      JSON.stringify({ type: 'response.create', model: 'gpt-test', service_tier: 'fast', input: [] }),
+    )
+    expect(run.mock.calls[0][0].service_tier).toBe('priority')
+    expect(run.mock.calls[0][3].requestedServiceTier).toBe('fast')
   })
   it('runs separate lanes concurrently and queues each lane in order', async () => {
     const started = []

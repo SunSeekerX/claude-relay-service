@@ -499,18 +499,22 @@
                     <div class="font-semibold text-amber-600 dark:text-amber-400">
                       {{ formatCost(record.cost) }}
                       <span
-                        v-if="formatServiceTier(record.serviceTier)"
+                        v-if="tierChange(record) || formatServiceTier(record.serviceTier)"
                         class="ml-1 inline-flex rounded-full px-1.5 py-0.5 text-sm font-medium"
                         :class="serviceTierClass(record.serviceTier)"
                         :title="record.serviceTier"
                       >
-                        {{ formatServiceTier(record.serviceTier) }}
+                        {{ tierChange(record) || formatServiceTier(record.serviceTier) }}
                       </span>
                     </div>
                     <div class="text-sm text-gray-500 dark:text-gray-400">
                       {{ formatDuration(record.durationMs) }}
                       <template v-if="record.firstTokenMs != null">
-                        · 首字 {{ formatDuration(record.firstTokenMs) }}
+                        · 首字 {{ formatDuration(record.firstTokenMs)
+                        }}<template v-if="record.timings?.afterBodyFirstTokenMs != null">
+                          · 解析后
+                          {{ formatDuration(record.timings.afterBodyFirstTokenMs) }}</template
+                        >
                       </template>
                     </div>
                   </td>
@@ -565,17 +569,21 @@
                   <p class="text-sm font-semibold text-amber-600 dark:text-amber-400">
                     {{ formatCost(record.cost) }}
                     <span
-                      v-if="formatServiceTier(record.serviceTier)"
+                      v-if="tierChange(record) || formatServiceTier(record.serviceTier)"
                       class="ml-1 inline-flex rounded-full px-1.5 py-0.5 text-sm font-medium"
                       :class="serviceTierClass(record.serviceTier)"
                     >
-                      {{ formatServiceTier(record.serviceTier) }}
+                      {{ tierChange(record) || formatServiceTier(record.serviceTier) }}
                     </span>
                   </p>
                   <p class="text-sm text-gray-500">
                     {{ formatDuration(record.durationMs) }}
                     <template v-if="record.firstTokenMs != null">
-                      · 首字 {{ formatDuration(record.firstTokenMs) }}
+                      · 首字 {{ formatDuration(record.firstTokenMs)
+                      }}<template v-if="record.timings?.afterBodyFirstTokenMs != null">
+                        · 解析后
+                        {{ formatDuration(record.timings.afterBodyFirstTokenMs) }}</template
+                      >
                     </template>
                   </p>
                   <p
@@ -647,6 +655,12 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import dayjs from 'dayjs'
 import { useRouter } from 'vue-router'
+import {
+  formatServiceTier,
+  serviceTierClass,
+  tierChange,
+  timingFields
+} from '@/libs/relay_observation'
 import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
 import {
@@ -1040,7 +1054,10 @@ const exportCsv = async () => {
       '使用账户',
       '消费类型',
       '模型',
-      '档位',
+      '请求档位',
+      '上游回报档位',
+      '计费档位',
+      '档位变化',
       '推理',
       '接口',
       '输入',
@@ -1052,13 +1069,8 @@ const exportCsv = async () => {
       '缓存命中率',
       '费用',
       '耗时(ms)',
-      '首字(ms)',
-      '鉴权与限流(ms)',
-      '账户调度(ms)',
-      '本地准备(ms)',
-      '上游响应头(ms)',
-      '头后首正文(ms)',
-      '上游完整响应(ms)',
+      '端到端首字(ms)',
+      ...timingFields.map((field) => field.label + '(ms)'),
       '上游尝试次数'
     ]
 
@@ -1086,7 +1098,10 @@ const exportCsv = async () => {
         record.accountName || record.accountId || '',
         record.accountTypeName || record.accountType || '',
         record.model || '',
-        formatServiceTier(record.serviceTier) || record.serviceTier || '',
+        record.requestedServiceTier ?? '',
+        record.upstreamServiceTier ?? '',
+        record.serviceTier ?? '',
+        tierChange(record),
         formatReasoning(record.reasoningDisplay),
         record.endpoint || '',
         record.inputTokens || 0,
@@ -1099,15 +1114,8 @@ const exportCsv = async () => {
         formatCost(record.cost),
         record.durationMs || 0,
         record.firstTokenMs != null ? record.firstTokenMs : '',
-        ...[
-          'authenticationMs',
-          'schedulingMs',
-          'localPreparationMs',
-          'upstreamHeadersMs',
-          'firstContentWaitMs',
-          'upstreamResponseMs',
-          'upstreamAttempts'
-        ].map((field) => record.timings?.[field] ?? '')
+        ...timingFields.map(({ key }) => record.timings?.[key] ?? ''),
+        record.timings?.upstreamAttempts ?? ''
       ]
       rows.push(row.map((cell) => escapeCsvCell(cell)).join(','))
     })
@@ -1207,27 +1215,6 @@ const shortEndpoint = (value) => {
 const formatDuration = (value) => `${Number(value || 0)}ms`
 const formatPercent = (value) => `${Number(value || 0).toFixed(2)}%`
 const formatReasoning = (value) => value || '-'
-// OpenAI service_tier：fast/priority 同溢价档
-const formatServiceTier = (tier) => {
-  if (typeof tier !== 'string' || !tier.trim()) return ''
-  const normalized = tier.trim().toLowerCase()
-  if (normalized === 'fast' || normalized === 'priority') return 'Fast'
-  if (normalized === 'ultrafast') return 'Ultrafast'
-  if (normalized === 'flex') return 'Flex'
-  if (normalized === 'default' || normalized === 'auto') return 'Default'
-  return tier
-}
-const serviceTierClass = (tier) => {
-  const normalized = typeof tier === 'string' ? tier.trim().toLowerCase() : ''
-  if (normalized === 'fast' || normalized === 'priority' || normalized === 'ultrafast') {
-    return 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-  }
-  if (normalized === 'flex') {
-    return 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300'
-  }
-  return 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300'
-}
-
 const debouncedKeywordFetch = debounce(() => {
   pagination.currentPage = 1
   invalidateSnapshot()

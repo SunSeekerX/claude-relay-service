@@ -502,6 +502,9 @@ export const RedisKeys = {
   // 完整记录含 pricing(llysc 对齐 $/M 结构)/capabilities 等；有完整 pricing 时计费与用户价表优先用它
   // 旧瘦记录 {provider,mode,importedAt} 仍可读（仅目录，计费回落种子）；删除仅删本 Hash 内的条目
   importedModels: 'system:imported_models',
+  // Hash: 单模型限时优惠配置(modelName -> JSON)，独立于种子同步与内部整模覆盖
+  modelPromos: 'system:model_promos',
+  modelPromosChangedChannel: 'system:model_promos:changed',
 
   // === 配额卡 / 兑换 ===
   quotaCard: {
@@ -570,6 +573,7 @@ export const RedisKeys = {
 const DAY = 86400
 
 export const TTL = {
+  modelPromoCache: 15,
   // DEC_20261212_182301 分钟统计一天、小时统计七天，异常和目录变更保留三十天。
   relayOpsMinute: DAY,
   relayOpsHour: DAY * 7,
@@ -741,4 +745,5 @@ export const LIMITS = {
   errorHistoryAll: 5000,
   // 导入模型目录条目上限(单 Hash 不得无界增长)。上游全量定价约 226 个模型,1000 留足余量
   importedModels: 1000,
+  modelPromos: 1000,
 }
