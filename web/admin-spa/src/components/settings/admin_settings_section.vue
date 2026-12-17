@@ -1,7 +1,14 @@
 <template>
   <div class="admin-settings max-w-4xl space-y-4 text-sm">
     <!-- 卡片 1：管理员登录有效期 -->
-    <section class="as-card">
+    <section
+      class="as-card"
+      :class="{
+        'is-config-error': Boolean(loginError),
+        'is-config-pending': !loginError && loginDirty,
+        'is-config-active': !loginError && !loginDirty && loginMode === 'custom'
+      }"
+    >
       <header class="as-card__head">
         <div class="min-w-0">
           <h3 class="as-card__title">管理员登录有效期</h3>
@@ -10,7 +17,15 @@
           </p>
         </div>
         <div class="as-card__actions">
-          <span v-if="loginDirty" class="as-dirty-badge">未保存</span>
+          <button
+            v-if="loginDirty"
+            :disabled="loginSaving || loginLoading"
+            class="config-revert-pill"
+            type="button"
+            @click="revertLogin"
+          >
+            待保存 · 还原 ↺
+          </button>
           <button
             class="btn btn-secondary h-8 px-3 text-sm"
             :disabled="loginLoading || loginSaving"
@@ -97,7 +112,13 @@
     </section>
 
     <!-- 卡片 2：API Key 快捷调整预设 -->
-    <section class="as-card">
+    <section
+      class="as-card"
+      :class="{
+        'is-config-error': Boolean(presetsError),
+        'is-config-pending': !presetsError && presetsDirty
+      }"
+    >
       <header class="as-card__head">
         <div class="min-w-0">
           <h3 class="as-card__title">API Key 快捷调整预设</h3>
@@ -106,7 +127,15 @@
           </p>
         </div>
         <div class="as-card__actions">
-          <span v-if="presetsDirty" class="as-dirty-badge">未保存</span>
+          <button
+            v-if="presetsDirty"
+            :disabled="presetsSaving || presetsLoading"
+            class="config-revert-pill"
+            type="button"
+            @click="revertPresets"
+          >
+            待保存 · 还原 ↺
+          </button>
           <button
             class="btn btn-secondary h-8 px-3 text-sm"
             :disabled="presetsLoading || presetsSaving"
@@ -229,6 +258,28 @@ const applyLogin = (data) => {
   loginBaseline.value = loginSnapshot()
 }
 
+const revertLogin = () => {
+  if (loginSaving.value || loginLoading.value || !loginBaseline.value) return
+  try {
+    const parsed = JSON.parse(loginBaseline.value)
+    loginMode.value = parsed.mode === 'custom' ? 'custom' : 'default'
+    loginHours.value = parsed.hours ?? 24
+    loginError.value = ''
+  } catch {
+    // ignore malformed snapshot
+  }
+}
+
+const revertPresets = () => {
+  if (presetsSaving.value || presetsLoading.value || !presetsBaseline.value) return
+  try {
+    presets.value = JSON.parse(presetsBaseline.value)
+    presetsError.value = ''
+  } catch {
+    // ignore malformed snapshot
+  }
+}
+
 const loadLogin = async () => {
   loginLoading.value = true
   loginError.value = ''
@@ -272,7 +323,8 @@ const saveLogin = async () => {
     loginMode.value === 'custom' &&
     (!Number.isSafeInteger(loginHours.value) || loginHours.value < 1 || loginHours.value > 8760)
   ) {
-    showToast('登录有效期需为 1 至 8760 之间的整数小时', 'error')
+    loginError.value = '登录有效期需为 1 至 8760 之间的整数小时'
+    showToast(loginError.value, 'error')
     return
   }
   loginSaving.value = true

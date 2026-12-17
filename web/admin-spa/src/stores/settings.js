@@ -32,12 +32,15 @@ export const useSettingsStore = defineStore('settings', () => {
 
   const saveOemSettings = async (settings) => {
     saving.value = true
-    const res = await updateOemSettingsApi(settings)
-    if (isOk(res)) {
-      oemSettings.value = { ...oemSettings.value, ...res.data }
+    try {
+      const res = await updateOemSettingsApi(settings)
+      if (isOk(res)) {
+        oemSettings.value = { ...oemSettings.value, ...settings, ...res.data }
+      }
+      return res
+    } finally {
+      saving.value = false
     }
-    saving.value = false
-    return res
   }
 
   const resetOemSettings = async () => {
@@ -50,8 +53,7 @@ export const useSettingsStore = defineStore('settings', () => {
       updatedAt: null
     }
 
-    oemSettings.value = { ...defaultSettings }
-    return await saveOemSettings(defaultSettings)
+    return saveOemSettings(defaultSettings)
   }
 
   // 格式化日期时间

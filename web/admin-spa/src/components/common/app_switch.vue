@@ -81,17 +81,20 @@ const onToggle = () => {
   opacity: 0.55;
 }
 
-/* 开：按色板 */
+/* 开：按色板 + 柔和发光外圈一眼辨识 */
 .app-switch.is-on.is-green {
   background-color: #22c55e;
+  box-shadow: 0 0 0 3px rgb(34 197 94 / 0.22);
 }
 
 .app-switch.is-on.is-blue {
   background-color: #3b82f6;
+  box-shadow: 0 0 0 3px rgb(59 130 246 / 0.22);
 }
 
 .app-switch.is-on.is-amber {
   background-color: #f59e0b;
+  box-shadow: 0 0 0 3px rgb(245 158 11 / 0.24);
 }
 
 .app-switch__thumb {

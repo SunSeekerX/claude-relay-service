@@ -1,0 +1,89 @@
+/* 量化三态配置与筛选高光规范（复用 --primary-color / --surface-color 等主题语义变量，自动适配全主题与日夜模式） */
+
+:root {
+  --config-active-border: color-mix(in srgb, var(--primary-color, #3b82f6) 56%, var(--border-color, #d1d5db));
+  --config-active-bg: color-mix(in srgb, var(--primary-color, #3b82f6) 9%, var(--surface-color, #ffffff));
+  --config-active-text: color-mix(in srgb, var(--primary-color, #3b82f6) 76%, var(--text-primary, #111827));
+  --config-pending-accent: #f59e0b;
+  --config-pending-border: color-mix(in srgb, #f59e0b 65%, var(--border-color, #d1d5db));
+  --config-pending-bg: color-mix(in srgb, #f59e0b 11%, var(--surface-color, #ffffff));
+  --config-pending-text: #b45309;
+  --config-error-accent: #ef4444;
+  --config-error-border: color-mix(in srgb, #ef4444 58%, var(--border-color, #d1d5db));
+  --config-error-bg: color-mix(in srgb, #ef4444 10%, var(--surface-color, #ffffff));
+}
+
+html.dark {
+  --config-active-border: color-mix(in srgb, var(--primary-color, #60a5fa) 66%, var(--border-color, #374151));
+  --config-active-bg: color-mix(in srgb, var(--primary-color, #60a5fa) 15%, var(--surface-color, #111827));
+  --config-active-text: color-mix(in srgb, var(--primary-color, #60a5fa) 82%, var(--text-primary, #f9fafb));
+  --config-pending-bg: color-mix(in srgb, #f59e0b 16%, var(--surface-color, #111827));
+  --config-pending-text: #fcd34d;
+  --config-error-bg: color-mix(in srgb, #ef4444 16%, var(--surface-color, #111827));
+}
+
+html .is-config-active,
+html .is-config-non-default {
+  background: var(--config-active-bg) !important;
+  border-color: var(--config-active-border) !important;
+  box-shadow: inset 3px 0 0 var(--primary-color, #3b82f6);
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+html .is-config-pending {
+  background: var(--config-pending-bg) !important;
+  border-color: var(--config-pending-border) !important;
+  box-shadow: inset 3px 0 0 var(--config-pending-accent);
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+html .is-config-error {
+  background: var(--config-error-bg) !important;
+  border-color: var(--config-error-border) !important;
+  box-shadow: inset 3px 0 0 var(--config-error-accent);
+}
+
+html .config-non-default-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--primary-color, #3b82f6);
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+html .config-custom-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--config-active-text);
+  background: var(--config-active-bg);
+  border: 1px solid var(--config-active-border);
+}
+
+html .config-revert-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--config-pending-text);
+  background: var(--config-pending-bg);
+  border: 1px solid var(--config-pending-border);
+  cursor: pointer;
+}
+
+html :is(input, select, textarea).form-input.is-filter-active,
+html body .cute-dropdown .cute-dropdown__trigger.is-filter-active {
+  background: var(--config-active-bg) !important;
+  border-color: var(--config-active-border) !important;
+  color: var(--config-active-text);
+  font-weight: 500;
+}

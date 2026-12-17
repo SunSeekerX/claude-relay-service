@@ -16,10 +16,10 @@
           title-class="text-white dark:text-gray-100"
         >
           <template #after-title>
-            <!-- 版本信息 -->
-            <div class="hidden items-center gap-2 md:flex">
+            <!-- 版本信息（窄窗下同样保底常显，更新提示永不折叠隐藏） -->
+            <div class="flex shrink-0 items-center gap-1.5">
               <button
-                class="font-mono text-sm text-gray-400 transition-colors hover:text-blue-500 dark:text-gray-500 dark:hover:text-blue-400 sm:text-sm"
+                class="rounded-full border border-current/20 px-2 py-0.5 font-mono text-xs text-gray-300 transition-colors hover:border-blue-400 hover:text-blue-400 sm:text-sm"
                 title="前往系统更新中心"
                 type="button"
                 @click="openSystemUpdatePage"
@@ -29,12 +29,12 @@
               <!-- 更新提示 -->
               <button
                 v-if="versionInfo.hasUpdate"
-                class="inline-flex items-center gap-1 rounded-full border border-green-600 bg-green-500 px-2 py-0.5 text-sm text-white transition-colors hover:bg-green-600"
+                class="inline-flex shrink-0 items-center gap-1 rounded-full border border-green-600 bg-green-500 px-2 py-0.5 text-xs text-white transition-colors hover:bg-green-600 sm:text-sm"
                 title="点击前往系统更新中心"
                 type="button"
                 @click="openSystemUpdatePage"
               >
-                <i class="i-lucide-arrow-up text-sm" />
+                <i class="i-lucide-arrow-up text-xs sm:text-sm" />
                 <span>新版本</span>
               </button>
             </div>

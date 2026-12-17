@@ -17,7 +17,13 @@
 
     <div v-else class="cs-stack">
       <!-- 仅 Claude Code -->
-      <div class="cs-block">
+      <ConfigSaveGroup
+        :active="savedConfig.claudeCodeOnlyEnabled"
+        :items="groupChanges('client')"
+        :busy="Boolean(pendingWrites.client)"
+        @revert="revertField"
+        @retry="saveField"
+      >
         <div class="cs-row">
           <div class="cs-row__text">
             <div class="cs-row__title">仅允许 Claude Code 客户端</div>
@@ -36,10 +42,16 @@
             @change="(value) => onToggle('claudeCodeOnlyEnabled', value)"
           />
         </div>
-      </div>
+      </ConfigSaveGroup>
 
       <!-- 会话绑定 -->
-      <div class="cs-block">
+      <ConfigSaveGroup
+        :active="savedConfig.globalSessionBindingEnabled"
+        :items="groupChanges('binding')"
+        :busy="Boolean(pendingWrites.binding)"
+        @revert="revertField"
+        @retry="saveField"
+      >
         <div class="cs-row">
           <div class="cs-row__text">
             <div class="cs-row__title">强制会话绑定</div>
@@ -63,7 +75,7 @@
               max="365"
               min="1"
               type="number"
-              @change="saveClaudeConfig({ silent: true })"
+              @change="saveField('sessionBindingTtlDays')"
             />
           </label>
           <label class="cs-field">
@@ -73,14 +85,20 @@
               class="form-input w-full"
               placeholder="你的本地session已污染，请清理后使用。"
               rows="2"
-              @change="saveClaudeConfig({ silent: true })"
+              @change="saveField('sessionBindingErrorMessage')"
             ></textarea>
           </label>
         </div>
-      </div>
+      </ConfigSaveGroup>
 
       <!-- 用户消息串行队列 -->
-      <div class="cs-block">
+      <ConfigSaveGroup
+        :active="savedConfig.userMessageQueueEnabled"
+        :items="groupChanges('messages')"
+        :busy="Boolean(pendingWrites.messages)"
+        @revert="revertField"
+        @retry="saveField"
+      >
         <div class="cs-row">
           <div class="cs-row__text">
             <div class="cs-row__title">用户消息串行队列</div>
@@ -104,7 +122,7 @@
               max="10000"
               min="0"
               type="number"
-              @change="saveClaudeConfig({ silent: true })"
+              @change="saveField('userMessageQueueDelayMs')"
             />
           </label>
           <label class="cs-field">
@@ -115,14 +133,20 @@
               max="300000"
               min="1000"
               type="number"
-              @change="saveClaudeConfig({ silent: true })"
+              @change="saveField('userMessageQueueTimeoutMs')"
             />
           </label>
         </div>
-      </div>
+      </ConfigSaveGroup>
 
       <!-- 并发请求排队 -->
-      <div class="cs-block">
+      <ConfigSaveGroup
+        :active="savedConfig.concurrentRequestQueueEnabled"
+        :items="groupChanges('concurrent')"
+        :busy="Boolean(pendingWrites.concurrent)"
+        @revert="revertField"
+        @retry="saveField"
+      >
         <div class="cs-row">
           <div class="cs-row__text">
             <div class="cs-row__title">并发请求排队</div>
@@ -143,7 +167,7 @@
               class="form-input"
               min="0"
               type="number"
-              @change="saveClaudeConfig({ silent: true })"
+              @change="saveField('concurrentRequestQueueMaxSize')"
             />
           </label>
           <label class="cs-field">
@@ -154,7 +178,7 @@
               min="0"
               step="0.1"
               type="number"
-              @change="saveClaudeConfig({ silent: true })"
+              @change="saveField('concurrentRequestQueueMaxSizeMultiplier')"
             />
           </label>
           <label class="cs-field">
@@ -164,14 +188,20 @@
               class="form-input"
               min="1000"
               type="number"
-              @change="saveClaudeConfig({ silent: true })"
+              @change="saveField('concurrentRequestQueueTimeoutMs')"
             />
           </label>
         </div>
-      </div>
+      </ConfigSaveGroup>
 
       <!-- 请求明细 -->
-      <div class="cs-block">
+      <ConfigSaveGroup
+        :active="savedConfig.requestDetailCaptureEnabled"
+        :items="groupChanges('detail')"
+        :busy="Boolean(pendingWrites.detail)"
+        @revert="revertField"
+        @retry="saveField"
+      >
         <div class="cs-row">
           <div class="cs-row__text">
             <div class="cs-row__title">请求明细采集</div>
@@ -198,7 +228,7 @@
                   max="30"
                   min="0"
                   type="number"
-                  @change="handleRequestDetailRetentionChange"
+                  @change="saveField('requestDetailRetentionHours')"
                 />
               </label>
               <label class="min-w-0 flex-1">
@@ -209,7 +239,7 @@
                   max="23"
                   min="0"
                   type="number"
-                  @change="handleRequestDetailRetentionChange"
+                  @change="saveField('requestDetailRetentionHours')"
                 />
               </label>
             </div>
@@ -233,17 +263,22 @@
             </div>
             <AppSwitch
               color="blue"
-              :disabled="requestDetailBodyPreviewSaving"
               :model-value="!!claudeConfig.requestDetailBodyPreviewEnabled"
               size="sm"
-              @change="handleRequestDetailBodyPreviewToggle"
+              @change="(value) => onToggle('requestDetailBodyPreviewEnabled', value)"
             />
           </div>
         </div>
-      </div>
+      </ConfigSaveGroup>
 
       <!-- 账号错误收集 -->
-      <div class="cs-block">
+      <ConfigSaveGroup
+        :active="savedConfig.errorHistoryCollectionEnabled"
+        :items="groupChanges('history')"
+        :busy="Boolean(pendingWrites.history)"
+        @revert="revertField"
+        @retry="saveField"
+      >
         <div class="cs-row">
           <div class="cs-row__text">
             <div class="cs-row__title">账号错误收集</div>
@@ -253,13 +288,12 @@
           </div>
           <AppSwitch
             color="blue"
-            :disabled="errorHistoryCollectionSaving"
             :model-value="!!claudeConfig.errorHistoryCollectionEnabled"
             size="md"
-            @change="handleErrorHistoryCollectionToggle"
+            @change="(value) => onToggle('errorHistoryCollectionEnabled', value)"
           />
         </div>
-      </div>
+      </ConfigSaveGroup>
 
       <div v-if="claudeConfig.updatedAt" class="pt-2 t-text-secondary text-sm">
         最后更新：{{ formatDateTime(claudeConfig.updatedAt) }}
@@ -277,6 +311,7 @@ import * as httpApis from '@/libs/http_apis'
 import { showToast } from '@/libs/tools'
 import { useSettingsStore } from '@/stores/settings'
 import AppSwitch from '@/components/common/app_switch.vue'
+import ConfigSaveGroup from './config_save_group.vue'
 
 const settingsStore = useSettingsStore()
 const formatDateTime = settingsStore.formatDateTime
@@ -317,8 +352,26 @@ const requestDetailRetentionInput = reactive({
   days: 0,
   hours: REQUEST_DETAIL_RETENTION_DEFAULT_HOURS
 })
-const requestDetailBodyPreviewSaving = ref(false)
-const errorHistoryCollectionSaving = ref(false)
+const savedConfig = ref({})
+const pendingWrites = reactive({})
+const saveErrors = reactive({})
+const fields = {
+  claudeCodeOnlyEnabled: ['client', '仅允许 Claude Code 客户端'],
+  globalSessionBindingEnabled: ['binding', '强制会话绑定'],
+  sessionBindingTtlDays: ['binding', '绑定有效期（天）'],
+  sessionBindingErrorMessage: ['binding', '旧会话提示'],
+  userMessageQueueEnabled: ['messages', '用户消息串行队列'],
+  userMessageQueueDelayMs: ['messages', '请求间隔（ms）'],
+  userMessageQueueTimeoutMs: ['messages', '消息超时（ms）'],
+  concurrentRequestQueueEnabled: ['concurrent', '并发请求排队'],
+  concurrentRequestQueueMaxSize: ['concurrent', '固定最小排队数'],
+  concurrentRequestQueueMaxSizeMultiplier: ['concurrent', '排队数倍数'],
+  concurrentRequestQueueTimeoutMs: ['concurrent', '排队超时（ms）'],
+  requestDetailCaptureEnabled: ['detail', '请求明细采集'],
+  requestDetailRetentionHours: ['detail', '保留时间（小时）'],
+  requestDetailBodyPreviewEnabled: ['detail', '完整请求和响应快照'],
+  errorHistoryCollectionEnabled: ['history', '账号错误收集']
+}
 
 const normalizeRetentionPart = (value) => {
   const parsed = Number.parseInt(value, 10)
@@ -349,6 +402,9 @@ const requestDetailRetentionTotalHours = computed(() => {
 })
 
 const requestDetailRetentionError = computed(() => {
+  if (![requestDetailRetentionInput.days, requestDetailRetentionInput.hours].every(Number.isInteger)) {
+    return '天数和小时须为整数'
+  }
   const days = normalizeRetentionPart(requestDetailRetentionInput.days)
   const hours = normalizeRetentionPart(requestDetailRetentionInput.hours)
   if (days < 0 || hours < 0) return '保留时间不能为负数'
@@ -406,6 +462,7 @@ const loadClaudeConfig = async () => {
         updatedBy: config.updatedBy || null
       }
       syncRequestDetailRetentionInput(claudeConfig.value.requestDetailRetentionHours)
+      savedConfig.value = { ...claudeConfig.value }
       configReady.value = true
       loadFailed.value = false
     } else {
@@ -427,133 +484,82 @@ const loadClaudeConfig = async () => {
   }
 }
 
-const saveClaudeConfig = async (options = {}) => {
-  if (!isMounted.value) return
-  if (!configReady.value || loadFailed.value) {
-    showToast('配置未加载成功，请先重新加载后再保存', 'error')
-    return { code: 0, msg: '配置未加载成功' }
-  }
-  const silent = options.silent === true
-  try {
-    const requestDetailBodyPreviewEnabled = Object.prototype.hasOwnProperty.call(
-      options,
-      'requestDetailBodyPreviewEnabled'
-    )
-      ? options.requestDetailBodyPreviewEnabled === true
-      : claudeConfig.value.requestDetailBodyPreviewEnabled
+const retentionKey = 'requestDetailRetentionHours'
+const displayValue = (value) => {
+  if (typeof value === 'boolean') return value ? '开启' : '关闭'
+  return value === '' || value == null ? '空' : String(value)
+}
+const draftValue = (key) =>
+  key === retentionKey ? requestDetailRetentionTotalHours.value : claudeConfig.value[key]
 
-    const payload = {
-      claudeCodeOnlyEnabled: claudeConfig.value.claudeCodeOnlyEnabled,
-      globalSessionBindingEnabled: claudeConfig.value.globalSessionBindingEnabled,
-      sessionBindingErrorMessage: claudeConfig.value.sessionBindingErrorMessage,
-      sessionBindingTtlDays: claudeConfig.value.sessionBindingTtlDays,
-      userMessageQueueEnabled: claudeConfig.value.userMessageQueueEnabled,
-      userMessageQueueDelayMs: claudeConfig.value.userMessageQueueDelayMs,
-      userMessageQueueTimeoutMs: claudeConfig.value.userMessageQueueTimeoutMs,
-      concurrentRequestQueueEnabled: claudeConfig.value.concurrentRequestQueueEnabled,
-      concurrentRequestQueueMaxSize: claudeConfig.value.concurrentRequestQueueMaxSize,
-      concurrentRequestQueueMaxSizeMultiplier:
-        claudeConfig.value.concurrentRequestQueueMaxSizeMultiplier,
-      concurrentRequestQueueTimeoutMs: claudeConfig.value.concurrentRequestQueueTimeoutMs,
-      requestDetailCaptureEnabled: claudeConfig.value.requestDetailCaptureEnabled,
-      requestDetailRetentionHours: claudeConfig.value.requestDetailRetentionHours,
-      requestDetailBodyPreviewEnabled,
-      errorHistoryCollectionEnabled: claudeConfig.value.errorHistoryCollectionEnabled
-    }
-
-    if (options.purgeRequestDetailBodySnapshots === true) {
-      payload.purgeRequestDetailBodySnapshots = true
-    }
-
-    const response = await httpApis.updateClaudeRelayConfigApi(payload, {
-      signal: abortController.value.signal
+const groupChanges = (group) => {
+  const items = []
+  for (const [key, [owner, label]] of Object.entries(fields)) {
+    if (owner !== group) continue
+    const effective = savedConfig.value[key]
+    const draft = draftValue(key)
+    const invalid = key === retentionKey && requestDetailRetentionError.value
+    if (!invalid && draft === effective && !saveErrors[key]) continue
+    items.push({
+      key, label,
+      current: displayValue(effective),
+      target: invalid ? '输入无效' : displayValue(draft),
+      error: invalid || saveErrors[key] || '',
+      saving: pendingWrites[group] === key,
+      invalid: Boolean(invalid)
     })
-    if (isOk(response) && isMounted.value) {
-      const payload = dataOf(response) || {}
-      const config = payload.config || {}
-      claudeConfig.value = {
-        ...claudeConfig.value,
-        requestDetailRetentionHours:
-          config.requestDetailRetentionHours ?? claudeConfig.value.requestDetailRetentionHours,
-        requestDetailBodyPreviewEnabled:
-          config.requestDetailBodyPreviewEnabled ??
-          claudeConfig.value.requestDetailBodyPreviewEnabled,
-        updatedAt: config.updatedAt || new Date().toISOString(),
-        updatedBy: config.updatedBy || null
-      }
-      syncRequestDetailRetentionInput(claudeConfig.value.requestDetailRetentionHours)
-      if (payload.warning) {
-        showToast(payload.warning, 'warning')
-      } else if (!silent) {
-        showToast(msgOf(response, '转发配置已保存'), 'success')
-      } else {
-        showToast('已保存', 'success', '', 1600)
-      }
-      return response
+  }
+  return items
+}
+
+const revertField = (key) => {
+  if (pendingWrites[fields[key][0]]) return
+  claudeConfig.value[key] = savedConfig.value[key]
+  if (key === retentionKey) syncRequestDetailRetentionInput(savedConfig.value[key])
+  delete saveErrors[key]
+}
+
+// 接口接受按字段更新，但服务端按整份配置读改写。串行提交，避免跨组覆盖。
+let writes = Promise.resolve()
+const saveField = (key) => {
+  const [group] = fields[key]
+  if (!configReady.value || !isMounted.value || pendingWrites[group]) return
+  if (key === retentionKey && requestDetailRetentionError.value) return
+  const value = draftValue(key)
+  delete saveErrors[key]
+  if (value === savedConfig.value[key]) return
+  pendingWrites[group] = key
+  const commit = async () => {
+    try {
+      if (!isMounted.value) return
+      const response = await httpApis.updateClaudeRelayConfigApi({ [key]: value }, {
+        signal: abortController.value.signal
+      })
+      if (!isMounted.value) return
+      if (!isOk(response)) throw new Error(msgOf(response, '保存转发配置失败'))
+      const { config = {}, warning } = dataOf(response) || {}
+      const accepted = config[key] ?? value
+      savedConfig.value[key] = accepted
+      claudeConfig.value[key] = accepted
+      if (key === retentionKey) syncRequestDetailRetentionInput(accepted)
+      claudeConfig.value.updatedAt = config.updatedAt || new Date().toISOString()
+      claudeConfig.value.updatedBy = config.updatedBy || null
+      if (warning) showToast(warning, 'warning')
+      else showToast('已保存', 'success', '', 1600)
+    } catch (error) {
+      if (isMounted.value) saveErrors[key] = error?.message || '保存转发配置失败'
+    } finally {
+      delete pendingWrites[group]
     }
-
-    if (isMounted.value) {
-      showToast(msgOf(response, '保存转发配置失败'), 'error')
-    }
-    return response
-  } catch (error) {
-    if (error.name === 'AbortError') return
-    if (!isMounted.value) return
-    showToast('保存转发配置失败', 'error')
-    console.error(error)
-    // 非信封失败体：无 code，isOk 为 false
-    return { code: 500, msg: error.message || '保存转发配置失败' }
   }
+  writes = writes.then(commit, commit)
+  return writes
 }
 
-const onToggle = async (field, value) => {
-  const previous = claudeConfig.value[field]
-  claudeConfig.value[field] = value
-  const response = await saveClaudeConfig({ silent: true })
-  if (!isOk(response)) {
-    claudeConfig.value[field] = previous
-  }
-}
-
-const handleRequestDetailRetentionChange = () => {
-  if (requestDetailRetentionError.value) {
-    showToast(requestDetailRetentionError.value, 'error')
-    return
-  }
-  claudeConfig.value.requestDetailRetentionHours = requestDetailRetentionTotalHours.value
-  saveClaudeConfig({ silent: true })
-}
-
-const handleRequestDetailBodyPreviewToggle = async (nextValue) => {
-  if (requestDetailBodyPreviewSaving.value) return
-  requestDetailBodyPreviewSaving.value = true
-  try {
-    await saveClaudeConfig({
-      requestDetailBodyPreviewEnabled: nextValue === true,
-      silent: true
-    })
-  } catch (error) {
-    if (error?.name === 'AbortError') return
-    showToast('更新请求体预览配置失败', 'error')
-    console.error(error)
-  } finally {
-    requestDetailBodyPreviewSaving.value = false
-  }
-}
-
-const handleErrorHistoryCollectionToggle = async (nextValue) => {
-  if (errorHistoryCollectionSaving.value) return
-  const previous = claudeConfig.value.errorHistoryCollectionEnabled
-  claudeConfig.value.errorHistoryCollectionEnabled = nextValue === true
-  errorHistoryCollectionSaving.value = true
-  try {
-    const response = await saveClaudeConfig({ silent: true })
-    if (!isOk(response)) {
-      claudeConfig.value.errorHistoryCollectionEnabled = previous
-    }
-  } finally {
-    errorHistoryCollectionSaving.value = false
-  }
+const onToggle = (key, value) => {
+  if (pendingWrites[fields[key][0]]) return
+  claudeConfig.value[key] = value
+  return saveField(key)
 }
 
 onMounted(() => {

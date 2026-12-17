@@ -7,7 +7,14 @@
   >
     <div ref="content" class="layout-settings">
       <section aria-label="内容宽度">
-        <h4>内容宽度</h4>
+        <h4 class="flex items-center gap-1.5">
+          <span>内容宽度</span>
+          <span
+            v-if="themeStore.workspaceWidth !== 'wide'"
+            class="config-non-default-dot"
+            title="已自定义"
+          />
+        </h4>
         <div class="layout-width-options">
           <button
             v-for="option in widthOptions"
@@ -26,7 +33,14 @@
         </div>
       </section>
       <section aria-label="主导航位置">
-        <h4>主导航位置</h4>
+        <h4 class="flex items-center gap-1.5">
+          <span>主导航位置</span>
+          <span
+            v-if="themeStore.navigationLayout !== 'sidebar'"
+            class="config-non-default-dot"
+            title="已自定义"
+          />
+        </h4>
         <SegmentedTabs
           :model-value="themeStore.navigationLayout"
           size="sm"
@@ -54,6 +68,8 @@
     </div>
     <template #footer
       ><span class="layout-saved">本机自动记忆</span
+      ><span v-if="layoutCustomCount > 0" class="config-custom-badge"
+        >已自定义 {{ layoutCustomCount }} 项</span
       ><button class="btn btn-secondary" type="button" @click="themeStore.resetLayout">
         恢复布局默认</button
       ><DialogSaveActions
@@ -65,13 +81,19 @@
 </template>
 
 <script setup>
-import { ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useThemeStore } from '@/stores/theme'
 import { showToast } from '@/libs/tools'
 import AppDialog from './app_dialog.vue'
 import SegmentedTabs from './segmented_tabs.vue'
 
 const themeStore = useThemeStore()
+const layoutCustomCount = computed(() => {
+  let count = 0
+  if (themeStore.workspaceWidth !== 'wide') count += 1
+  if (themeStore.navigationLayout !== 'sidebar') count += 1
+  return count
+})
 const content = ref(null)
 const fullscreen = ref(!!document.fullscreenElement)
 const fullscreenAvailable =

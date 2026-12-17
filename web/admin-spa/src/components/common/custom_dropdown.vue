@@ -19,7 +19,8 @@
         {
           'is-open': isOpen,
           'is-placeholder': !selectedLabel,
-          'has-icon': !!icon
+          'has-icon': !!icon,
+          'is-filter-active': isFilterActive
         }
       ]"
       :disabled="disabled"
@@ -268,6 +269,14 @@ const selectedCount = computed(() => {
 const hasValue = computed(() => {
   if (props.multiple) return selectedCount.value > 0
   return props.modelValue !== '' && props.modelValue !== null && props.modelValue !== undefined
+})
+
+const isFilterActive = computed(() => {
+  if (!hasValue.value || props.disabled) return false
+  if (props.multiple) return true
+  if (props.modelValue === 'all') return false
+  if (props.clearable) return true
+  return props.options.some((opt) => opt && (opt.value === '' || opt.value === null || opt.value === 'all'))
 })
 
 const isSelected = (value) => {

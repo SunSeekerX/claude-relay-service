@@ -10,6 +10,7 @@ import './assets/styles/controls.css'
 import './assets/styles/theme.css'
 import './assets/styles/theme_personalities.css'
 import './assets/styles/admin_workspace.css'
+import './assets/styles/config_highlight.css'
 import { useThemeStore } from './stores/theme'
 
 // 创建Vue应用

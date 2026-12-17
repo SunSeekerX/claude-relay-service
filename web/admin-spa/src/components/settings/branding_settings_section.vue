@@ -1,9 +1,23 @@
 <template>
   <div class="branding-settings max-w-3xl">
-    <div class="t-setting-stack">
-      <div class="t-setting-row sm:items-start">
+    <div class="t-setting-stack" :inert="saving" :aria-busy="saving">
+      <div
+        class="t-setting-row sm:items-start"
+        :class="rowStateClass(siteNamePending, isCustomSiteName)"
+      >
         <div class="t-setting-row__label">
-          <div class="t-setting-row__title">网站名称</div>
+          <div class="t-setting-row__title flex flex-wrap items-center gap-2">
+            <span>网站名称</span>
+            <button
+              v-if="siteNamePending"
+              class="config-revert-pill"
+              :disabled="saving"
+              type="button"
+              @click="revertField('siteName')"
+            >
+              待保存 ↺
+            </button>
+          </div>
           <p class="t-setting-row__desc">显示在浏览器标题和页面头部</p>
         </div>
         <div class="t-setting-row__control">
@@ -18,9 +32,23 @@
         </div>
       </div>
 
-      <div class="t-setting-row sm:items-start">
+      <div
+        class="t-setting-row sm:items-start"
+        :class="rowStateClass(siteIconPending, Boolean(oemSettings.siteIconData || oemSettings.siteIcon))"
+      >
         <div class="t-setting-row__label">
-          <div class="t-setting-row__title">网站图标</div>
+          <div class="t-setting-row__title flex flex-wrap items-center gap-2">
+            <span>网站图标</span>
+            <button
+              v-if="siteIconPending"
+              class="config-revert-pill"
+              :disabled="saving"
+              type="button"
+              @click="revertField('siteIcon')"
+            >
+              待保存 ↺
+            </button>
+          </div>
           <p class="t-setting-row__desc">.ico / .png / .jpg / .svg，最大 350KB</p>
         </div>
         <div class="t-setting-row__control space-y-2">
@@ -54,9 +82,23 @@
         </div>
       </div>
 
-      <div class="t-setting-row sm:items-center">
+      <div
+        class="t-setting-row sm:items-center"
+        :class="rowStateClass(adminButtonPending, hideAdminButton)"
+      >
         <div class="t-setting-row__label">
-          <div class="t-setting-row__title">管理入口</div>
+          <div class="t-setting-row__title flex flex-wrap items-center gap-2">
+            <span>管理入口</span>
+            <button
+              v-if="adminButtonPending"
+              class="config-revert-pill"
+              :disabled="saving"
+              type="button"
+              @click="revertField('showAdminButton')"
+            >
+              待保存 ↺
+            </button>
+          </div>
           <p class="t-setting-row__desc">隐藏后需直接访问 /admin/login</p>
         </div>
         <div class="t-setting-row__control flex items-center gap-3">
@@ -67,9 +109,23 @@
         </div>
       </div>
 
-      <div class="t-setting-row sm:items-start">
+      <div
+        class="t-setting-row sm:items-start"
+        :class="rowStateClass(noticePending, Boolean(oemSettings.apiStatsNotice?.enabled))"
+      >
         <div class="t-setting-row__label">
-          <div class="t-setting-row__title">统计页通知</div>
+          <div class="t-setting-row__title flex flex-wrap items-center gap-2">
+            <span>统计页通知</span>
+            <button
+              v-if="noticePending"
+              class="config-revert-pill"
+              :disabled="saving"
+              type="button"
+              @click="revertField('apiStatsNotice')"
+            >
+              待保存 ↺
+            </button>
+          </div>
           <p class="t-setting-row__desc">在 API Stats 页顶部展示公告</p>
         </div>
         <div class="t-setting-row__control space-y-3">
@@ -104,8 +160,16 @@
       </div>
     </div>
 
+    <p
+      v-if="saveError"
+      class="is-config-error mt-4 rounded-lg border px-3 py-2 text-sm text-red-600 dark:text-red-400"
+      role="alert"
+    >
+      {{ saveError }}
+    </p>
+
     <div class="mt-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <div class="flex flex-wrap gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           class="btn btn-primary h-8 px-3 text-sm"
           type="button"
@@ -115,6 +179,15 @@
           <div v-if="saving" class="loading-spinner mr-1.5"></div>
           <i v-else class="i-lucide-save mr-1.5" />
           {{ saving ? '保存中...' : '保存' }}
+        </button>
+        <button
+          v-if="pendingCount > 0"
+          class="config-revert-pill h-8 px-3 text-xs"
+          type="button"
+          :disabled="saving"
+          @click="revertAll"
+        >
+          待保存 {{ pendingCount }} 项 · 放弃 ↺
         </button>
         <button
           class="btn btn-secondary h-8 px-3 text-sm"
@@ -160,6 +233,96 @@ const authStore = useAuthStore()
 const { saving, oemSettings } = storeToRefs(settingsStore)
 const iconFileInput = ref(null)
 const loadingLocal = ref(false)
+const saveError = ref('')
+const savedBaseline = ref(null)
+
+const snapshotOem = () => ({
+  siteName: oemSettings.value?.siteName ?? '',
+  siteIcon: oemSettings.value?.siteIcon ?? '',
+  siteIconData: oemSettings.value?.siteIconData ?? '',
+  showAdminButton: Boolean(oemSettings.value?.showAdminButton ?? true),
+  apiStatsNotice: {
+    enabled: Boolean(oemSettings.value?.apiStatsNotice?.enabled),
+    title: oemSettings.value?.apiStatsNotice?.title ?? '',
+    content: oemSettings.value?.apiStatsNotice?.content ?? ''
+  }
+})
+
+const captureBaseline = () => {
+  savedBaseline.value = snapshotOem()
+  saveError.value = ''
+}
+
+const siteNamePending = computed(
+  () =>
+    savedBaseline.value !== null &&
+    (oemSettings.value?.siteName ?? '') !== savedBaseline.value.siteName
+)
+const siteIconPending = computed(
+  () =>
+    savedBaseline.value !== null &&
+    ((oemSettings.value?.siteIcon ?? '') !== savedBaseline.value.siteIcon ||
+      (oemSettings.value?.siteIconData ?? '') !== savedBaseline.value.siteIconData)
+)
+const adminButtonPending = computed(
+  () =>
+    savedBaseline.value !== null &&
+    Boolean(oemSettings.value?.showAdminButton ?? true) !== savedBaseline.value.showAdminButton
+)
+const noticePending = computed(() => {
+  if (savedBaseline.value === null) return false
+  const cur = oemSettings.value?.apiStatsNotice || {}
+  const base = savedBaseline.value.apiStatsNotice
+  return (
+    Boolean(cur.enabled) !== base.enabled ||
+    (cur.title ?? '') !== base.title ||
+    (cur.content ?? '') !== base.content
+  )
+})
+const pendingCount = computed(
+  () =>
+    (siteNamePending.value ? 1 : 0) +
+    (siteIconPending.value ? 1 : 0) +
+    (adminButtonPending.value ? 1 : 0) +
+    (noticePending.value ? 1 : 0)
+)
+const isCustomSiteName = computed(() => {
+  const name = (oemSettings.value?.siteName ?? '').trim()
+  return name !== '' && name !== 'Claude Relay Service'
+})
+
+const rowStateClass = (pending, active) => ({
+  'is-config-error': Boolean(saveError.value) && pending,
+  'is-config-pending': !saveError.value && pending,
+  'is-config-active': !pending && active
+})
+
+const revertField = (field) => {
+  if (saving.value || !savedBaseline.value) return
+  if (field === 'siteName') {
+    oemSettings.value.siteName = savedBaseline.value.siteName
+  } else if (field === 'siteIcon') {
+    oemSettings.value.siteIcon = savedBaseline.value.siteIcon
+    oemSettings.value.siteIconData = savedBaseline.value.siteIconData
+  } else if (field === 'showAdminButton') {
+    oemSettings.value.showAdminButton = savedBaseline.value.showAdminButton
+  } else if (field === 'apiStatsNotice') {
+    oemSettings.value.apiStatsNotice = { ...savedBaseline.value.apiStatsNotice }
+  }
+  if (pendingCount.value === 0) {
+    saveError.value = ''
+  }
+}
+
+const revertAll = () => {
+  if (saving.value || !savedBaseline.value) return
+  oemSettings.value.siteName = savedBaseline.value.siteName
+  oemSettings.value.siteIcon = savedBaseline.value.siteIcon
+  oemSettings.value.siteIconData = savedBaseline.value.siteIconData
+  oemSettings.value.showAdminButton = savedBaseline.value.showAdminButton
+  oemSettings.value.apiStatsNotice = { ...savedBaseline.value.apiStatsNotice }
+  saveError.value = ''
+}
 
 const hideAdminButton = computed({
   get() {
@@ -205,6 +368,8 @@ const handleCancelModal = () => {
 const formatDateTime = settingsStore.formatDateTime
 
 const saveOemSettings = async () => {
+  if (saving.value) return
+  saveError.value = ''
   try {
     const settings = {
       siteName: oemSettings.value.siteName,
@@ -216,11 +381,15 @@ const saveOemSettings = async () => {
     const result = await settingsStore.saveOemSettings(settings)
     if (isOk(result)) {
       authStore.applyOemSettings(result.data)
+      captureBaseline()
       showToast('OEM设置保存成功', 'success')
     } else {
-      showToast(msgOf(result, '保存失败'), 'error')
+      const msg = msgOf(result, '保存失败')
+      saveError.value = msg
+      showToast(msg, 'error')
     }
   } catch (error) {
+    saveError.value = error?.message || '保存OEM设置失败'
     showToast('保存OEM设置失败', 'error')
     console.error(error)
   }
@@ -243,12 +412,15 @@ const resetOemSettings = async () => {
     const result = await settingsStore.resetOemSettings()
     if (isOk(result)) {
       authStore.applyOemSettings(result.data)
+      captureBaseline()
       showToast('已重置为默认设置', 'success')
     } else {
-      showToast('重置失败', 'error')
+      saveError.value = msgOf(result, '重置失败，已保留原设置')
+      showToast(saveError.value, 'error')
     }
   } catch (error) {
-    showToast('重置失败', 'error')
+    saveError.value = error?.message || '重置失败，已保留原设置'
+    showToast(saveError.value, 'error')
     console.error(error)
   }
 }
@@ -295,5 +467,6 @@ onMounted(async () => {
       loadingLocal.value = false
     }
   }
+  captureBaseline()
 })
 </script>

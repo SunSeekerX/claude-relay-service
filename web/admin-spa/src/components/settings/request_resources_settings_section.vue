@@ -6,7 +6,9 @@
         <span class="t-text-secondary">
           单进程独立生效，0 表示不限制；超限时返回 503，在途请求不受影响。
         </span>
-        <span v-if="dirty" class="rr-dirty-badge">未保存</span>
+        <button v-if="dirty" :disabled="saving || loading" class="config-revert-pill" type="button" @click="revertAll">
+          待保存 · 放弃 ↺
+        </button>
       </div>
       <div class="rr-topbar__right">
         <button
@@ -88,12 +90,36 @@
 
       <!-- 阈值配置卡片 -->
       <form class="rr-card" @submit.prevent="save">
+        <p
+          v-if="saveError"
+          class="is-config-error mx-4 mt-4 rounded-lg border px-3 py-2 text-xs text-red-600 dark:text-red-400"
+          role="alert"
+        >
+          {{ saveError }}
+        </p>
         <fieldset
           class="grid grid-cols-1 gap-4 border-0 p-4 sm:grid-cols-2"
           :disabled="!ready || loading || saving"
         >
-          <div class="rr-field-box">
-            <label class="rr-field-title" for="rr-max-requests">最大在途请求数</label>
+          <div
+            class="rr-field-box"
+            :class="{
+              'is-config-error': maxRequestsInvalid || (Boolean(saveError) && maxRequestsPending),
+              'is-config-pending': !maxRequestsInvalid && !saveError && maxRequestsPending,
+              'is-config-active': !maxRequestsInvalid && !maxRequestsPending && saved.maxRequests > 0
+            }"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="rr-field-title" for="rr-max-requests">最大在途请求数</label>
+              <button
+                v-if="maxRequestsPending"
+                class="config-revert-pill"
+                type="button"
+                @click="revertField('maxRequests')"
+              >
+                待保存 ↺
+              </button>
+            </div>
             <p id="request-count-help" class="rr-field-desc">
               填写正整数启用上限，0 表示不限制；与 Key 及账户并发限制同时生效。
             </p>
@@ -124,8 +150,26 @@
             </div>
           </div>
 
-          <div class="rr-field-box">
-            <label class="rr-field-title" for="rr-max-body">在途请求体总预算</label>
+          <div
+            class="rr-field-box"
+            :class="{
+              'is-config-error': maxBodyInvalid || (Boolean(saveError) && maxBodyPending),
+              'is-config-pending': !maxBodyInvalid && !saveError && maxBodyPending,
+              'is-config-active':
+                !maxBodyInvalid && !maxBodyPending && saved.maxInflightBodyMiB > 0
+            }"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="rr-field-title" for="rr-max-body">在途请求体总预算</label>
+              <button
+                v-if="maxBodyPending"
+                class="config-revert-pill"
+                type="button"
+                @click="revertField('maxInflightBodyMiB')"
+              >
+                待保存 ↺
+              </button>
+            </div>
             <p id="request-body-help" class="rr-field-desc">
               按解压后的请求正文大小累计，0 表示不限制；不等同于服务进程总内存。
             </p>
@@ -182,15 +226,34 @@ const loading = ref(true)
 const saving = ref(false)
 const ready = ref(false)
 const loadError = ref('')
+const saveError = ref('')
 const form = reactive({ maxRequests: 0, maxInflightBodyMiB: 0 })
 const saved = ref({ maxRequests: 0, maxInflightBodyMiB: 0, updatedAt: null, updatedBy: null })
 const runtime = ref({ activeRequests: 0, activeBodyBytes: 0 })
 
-const dirty = computed(
-  () =>
-    form.maxRequests !== saved.value.maxRequests ||
-    form.maxInflightBodyMiB !== saved.value.maxInflightBodyMiB
+const maxRequestsPending = computed(() => form.maxRequests !== saved.value.maxRequests)
+const maxBodyPending = computed(() => form.maxInflightBodyMiB !== saved.value.maxInflightBodyMiB)
+const maxRequestsInvalid = computed(
+  () => !Number.isSafeInteger(form.maxRequests) || form.maxRequests < 0
 )
+const maxBodyInvalid = computed(
+  () => !Number.isSafeInteger(form.maxInflightBodyMiB) || form.maxInflightBodyMiB < 0
+)
+
+const dirty = computed(() => maxRequestsPending.value || maxBodyPending.value)
+
+const revertField = (field) => {
+  if (saving.value || loading.value) return
+  form[field] = saved.value[field]
+  if (!dirty.value) saveError.value = ''
+}
+
+const revertAll = () => {
+  if (saving.value || loading.value) return
+  form.maxRequests = saved.value.maxRequests
+  form.maxInflightBodyMiB = saved.value.maxInflightBodyMiB
+  saveError.value = ''
+}
 
 const activeBodyMiBNum = computed(() => runtime.value.activeBodyBytes / 1024 / 1024)
 const bodyMiB = computed(() =>
@@ -234,12 +297,15 @@ const load = async () => {
 
 const save = async () => {
   if (!ready.value || saving.value || loading.value) return
+  saveError.value = ''
   if (
     ![form.maxRequests, form.maxInflightBodyMiB].every(
       (value) => Number.isSafeInteger(value) && value >= 0
     )
   ) {
-    showToast('请填写大于或等于 0 的整数，0 表示不限制', 'error')
+    const msg = '请填写大于或等于 0 的整数，0 表示不限制'
+    saveError.value = msg
+    showToast(msg, 'error')
     return
   }
   saving.value = true
@@ -248,9 +314,13 @@ const save = async () => {
     if (controller.signal.aborted) return
     if (!isOk(response)) throw new Error(msgOf(response, '保存配置失败'))
     apply(response.data)
+    saveError.value = ''
     showToast('实例资源保护配置已保存并生效', 'success')
   } catch (error) {
-    if (!controller.signal.aborted) showToast(error.message, 'error')
+    if (!controller.signal.aborted) {
+      saveError.value = error.message
+      showToast(error.message, 'error')
+    }
   } finally {
     saving.value = false
   }
