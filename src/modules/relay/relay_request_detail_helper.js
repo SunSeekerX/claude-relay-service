@@ -4,8 +4,8 @@ import { PROMO_SNAPSHOT } from '../pricing/pricing_model_promo_service.js'
 import { projectUpstreamUsage } from '../pricing/pricing_billing_audit.js'
 import { lastResponsesEffortUpdate } from './relay_responses_configuration.js'
 
-const SENSITIVE_KEY_PATTERN =
-  /(authorization|proxy-authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|cookie|set-cookie|client_secret|private[_-]?key|proxy)/i
+const CREDENTIAL_KEY_PATTERN = /authorization|api[_-]?key|token|secret|password|cookie|private[_-]?key/i
+const isSensitiveKey = (key) => CREDENTIAL_KEY_PATTERN.test(key) || /proxy/i.test(key)
 const DEFAULT_MAX_STRING_CHARS = 80
 const DEFAULT_MAX_ARRAY_ITEMS = 24
 const DEFAULT_MAX_DEPTH = 6
@@ -373,7 +373,7 @@ const sanitizeValue = (value, ctx, keyPath = '', depth = 0) => {
   }
 
   if (typeof value === 'string') {
-    if (keyPath && SENSITIVE_KEY_PATTERN.test(keyPath)) {
+    if (keyPath && isSensitiveKey(keyPath)) {
       return maskSensitiveValue(value)
     }
     return truncateString(value, ctx.maxStringChars)
@@ -443,7 +443,7 @@ const sanitizeValue = (value, ctx, keyPath = '', depth = 0) => {
         continue
       }
 
-      if (SENSITIVE_KEY_PATTERN.test(key)) {
+      if (isSensitiveKey(key)) {
         result[key] = maskSensitiveValue(childValue)
         continue
       }
@@ -620,28 +620,42 @@ export const createRequestDetailMeta = (req, overrides = {}) => {
   if (protocolBridge) {
     meta.protocolBridge = String(protocolBridge)
   }
+  if (overrides.clientInterrupted) {
+    meta.clientInterrupted = true
+  }
   if (overrides.tokenCountEstimate === true) {
     meta.tokenCountEstimate = true
   }
   if (overrides.tokenCountEstimateMethod) {
     meta.tokenCountEstimateMethod = String(overrides.tokenCountEstimateMethod)
   }
-  // 上游请求标识（按账户配置头名解析；未配置时读常见头）
-  const upstreamRequestId =
-    overrides.upstreamRequestId ||
-    extractUpstreamRequestId(
-      overrides.upstreamHeaders || overrides.responseHeaders || req?._crsUpstreamHeaders || null,
-      {
-        headerName: overrides.upstreamRequestIdHeader || req?._crsUpstreamRequestIdHeader || null,
-      },
-    )
-  if (upstreamRequestId) {
-    meta.upstreamRequestId = upstreamRequestId
-  }
+  Object.assign(meta, upstreamTrace(req, overrides))
   if (req) {
     requestMetaRequests.set(meta, req)
   }
   return meta
+}
+
+// HTTP 请求标识和协议响应标识分别来自响应头与响应体。两者均可由上游控制。
+const traceId = (value) => {
+  if (typeof value !== 'string' || /^(?:sk-|cr_|xai-|eyJ|https?:)/i.test(value)) {
+    return null
+  }
+  return /^[a-z0-9_.:=/-]{1,200}$/i.test(value) ? value : null
+}
+
+export const upstreamTrace = (req, overrides = {}) => {
+  const requestId = traceId(
+    overrides.upstreamRequestId ||
+      extractUpstreamRequestId(overrides.upstreamHeaders || overrides.responseHeaders || req?._crsUpstreamHeaders, {
+        headerName: overrides.upstreamRequestIdHeader || req?._crsUpstreamRequestIdHeader,
+      }),
+  )
+  const responseId = traceId(overrides.upstreamResponseId || req?._crsUpstreamResponseId)
+  return {
+    ...(requestId && { upstreamRequestId: requestId }),
+    ...(responseId && { upstreamResponseId: responseId }),
+  }
 }
 
 // 从上游响应头解析 request id；headerName 非空时只读该头
@@ -651,6 +665,9 @@ export const extractUpstreamRequestId = (headers, options = {}) => {
   }
   const configured =
     typeof options.headerName === 'string' && options.headerName.trim() ? options.headerName.trim() : ''
+  if (CREDENTIAL_KEY_PATTERN.test(configured)) {
+    return null
+  }
   const candidates = configured
     ? [configured]
     : [
@@ -693,6 +710,7 @@ export const finalizeRequestDetailMeta = (requestMeta = null) => {
   requestMetaRequests.get(requestMeta)?._crsRecordRelayResult?.({
     statusCode: requestMeta.statusCode,
     errorCode: requestMeta.errorCode,
+    errorMessage: requestMeta.errorMessage,
     hasUsage: true,
   })
 
@@ -718,6 +736,10 @@ export const recordRequestUsageSummary = (requestMeta, record) => {
     accountType: record.accountType,
     protocolTerminal: record.billingAudit?.protocolTerminal ?? null,
     recordCount: (previous?.recordCount ?? 0) + 1,
+    ...(requestMeta.tokenCountEstimate && {
+      tokenCountEstimate: true,
+      tokenCountEstimateMethod: requestMeta.tokenCountEstimateMethod,
+    }),
   }
   for (const field of [
     'inputTokens',
@@ -968,10 +990,7 @@ export const buildFailedRequestDetailPayload = ({ req, statusCode, durationMs, r
     accountId: req?._crsAccountId || req?.account?.id || null,
     accountType: req?._crsAccountType || req?.account?.accountType || null,
     model: model || 'unknown',
-    // DEC_20260905_194420 失败路径也落上游请求标识
-    upstreamRequestId: extractUpstreamRequestId(req?._crsUpstreamHeaders || null, {
-      headerName: req?._crsUpstreamRequestIdHeader || null,
-    }),
+    ...upstreamTrace(req),
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
@@ -1159,7 +1178,7 @@ export const extractThinkingTokens = (usage = {}) => {
 
 // 思考是否已计入 output/completion（决定计费与 allTokens 是否再加一遍）
 // 官方口径：
-// - OpenAI Chat/Codex Responses/Azure/Grok：reasoning 是 output/completion 的子集（details 字段）
+// - OpenAI Chat/Codex Responses/Azure/Grok Responses 的 reasoning 已含在输出中，Grok Chat 在渠道入口统一口径
 // - Gemini 原生 usageMetadata：thoughtsTokenCount 与 candidatesTokenCount 分立，计费需相加
 export const isThinkingAlreadyInOutput = (usage = {}) => {
   if (!usage || typeof usage !== 'object') {
@@ -1174,7 +1193,7 @@ export const isThinkingAlreadyInOutput = (usage = {}) => {
     return false
   }
 
-  // OpenAI / Codex / Azure / Grok Responses&Chat：details.reasoning_tokens 是 output 子集
+  // 渠道归一化后，details.reasoning_tokens 是 output 子集
   if (
     usage.output_tokens_details?.thinking_tokens !== undefined &&
     usage.output_tokens_details?.thinking_tokens !== null

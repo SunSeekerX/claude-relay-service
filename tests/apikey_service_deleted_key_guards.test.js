@@ -1,76 +1,17 @@
-import { RedisKeys } from '../src/infra/redis_key.js'
+import { jest } from '@jest/globals'
 import { redis } from '../src/infra/redis.js'
 import { apiKeyService } from '../src/modules/apikey/apikey_service.js'
-// 安全回归：已删除 API Key 的认证/更新边界。
-// 1) validateApiKey 必须拒绝已删除 Key（即便 hash_map 仍指向它）——认证边界兜底。
-// 2) updateApiKey 必须拒绝更新已删除 Key，且绝不把它写回 hash_map（否则等于绕过 restore 接口复活）。
 
-jest.mock('../config/config', () => ({ security: { apiKeyPrefix: 'cr_' } }), { virtual: true })
-
-// 捕获挂到 MULTI 上的命令；任何写操作都会被记录，用于断言"守卫触发时没有任何写入"
-const mockMultiCalls = []
-const mockMulti = new Proxy(
-  {},
-  {
-    get(_target, prop) {
-      if (typeof prop !== 'string') {
-        return undefined
-      }
-      if (prop === 'exec') {
-        return () => Promise.resolve([])
-      }
-      return (...args) => {
-        mockMultiCalls.push([prop, ...args])
-        return mockMulti
-      }
-    }
-  }
-)
-
-jest.mock('../src/infra/redis.js', () => ({
-  getApiKey: jest.fn(),
-  findApiKeyByHash: jest.fn(),
-  getClientSafe: jest.fn(() => ({ multi: () => mockMulti })),
-  deleteApiKeyHash: jest.fn(() => Promise.resolve())
-}))
-
-jest.mock('../src/modules/pricing/pricing_cost_rank_service.js', () => ({
-  addKeyToIndexes: jest.fn(),
-  removeKeyFromIndexes: jest.fn()
-}))
-jest.mock('../src/modules/apikey/apikey_index_service.js', () => {
-  return {
-    INDEX_KEYS: { TAGS_ALL: RedisKeys.apiKey.tagsAll },
-    addToIndex: jest.fn(),
-    updateIndex: jest.fn(() => []),
-    removeFromIndex: jest.fn()
-  }
-})
-jest.mock('../src/common/logger.js', () => ({
-  success: jest.fn(),
-  warn: jest.fn(),
-  error: jest.fn(),
-  info: jest.fn(),
-  debug: jest.fn(),
-  database: jest.fn()
-}))
-jest.mock('../src/modules/payment/payment_service_rates_service.js', () => ({
-  getService: jest.fn(),
-  getServiceRate: jest.fn()
-}))
-jest.mock('../src/modules/relay/relay_request_detail_service.js', () => ({ captureRequestDetail: jest.fn() }))
-jest.mock('../src/modules/payment/payment_billing_event_publisher.js', () => ({ publishBillingEvent: jest.fn() }))
-jest.mock('../src/modules/pricing/pricing_cost_calculator.js', () => ({ calculateCost: jest.fn() }))
-jest.mock('../src/modules/relay/relay_model_helper.js', () => ({ isClaudeFamilyModel: jest.fn(() => false) }))
-jest.mock('../src/modules/relay/relay_request_detail_helper.js', () => ({
-  finalizeRequestDetailMeta: jest.fn((value) => value)
-}))
-
+jest.spyOn(redis, 'getApiKey')
+jest.spyOn(redis, 'findApiKeyByHash')
+const multi = jest.fn()
+const watched = { connect: jest.fn(), watch: jest.fn(), disconnect: jest.fn(), hgetall: redis.getApiKey, multi }
+jest.spyOn(redis, 'getClientSafe').mockReturnValue({ duplicate: () => watched })
+afterAll(() => jest.restoreAllMocks())
 
 describe('已删除 API Key 的认证/更新安全边界', () => {
   beforeEach(() => {
     jest.clearAllMocks()
-    mockMultiCalls.length = 0
   })
 
   test('validateApiKey 拒绝已删除 Key，且按"不存在"而非"disabled"返回（isDeleted 先于 isActive，不泄漏状态）', async () => {
@@ -116,8 +57,7 @@ describe('已删除 API Key 的认证/更新安全边界', () => {
       'Cannot update a deleted API key'
     )
 
-    // 守卫在事务之前抛出：没有打开事务、没有任何写入（尤其没有写回 hash_map）
-    expect(redis.getClientSafe).not.toHaveBeenCalled()
-    expect(mockMultiCalls).toEqual([])
+    expect(watched.hgetall).toHaveBeenCalledWith('apikey:k1')
+    expect(multi).not.toHaveBeenCalled()
   })
 })

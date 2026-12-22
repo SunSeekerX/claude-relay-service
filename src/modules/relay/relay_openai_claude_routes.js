@@ -4,6 +4,7 @@ import { relayResponsesViaProvider } from './relay_responses_gateway.js'
 import { getLegacyProviderModels } from './relay_routing_service.js'
 import { modelAccessErrorBody } from './relay_model_access.js'
 import { logger } from '../../common/logger.js'
+import { buildGatewayClientError } from '../../common/client_error_builder.js'
 import { authenticateApiKey } from '../../infra/middleware_auth.js'
 import { claudeRelayService } from './relay_claude_relay_service.js'
 import { claudeConsoleRelayService } from './relay_claude_console_relay_service.js'
@@ -18,7 +19,6 @@ import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { pricingService } from '../pricing/pricing_service.js'
 import { getEffectiveModel } from './relay_model_helper.js'
 import { createRequestDetailMeta } from './relay_request_detail_helper.js'
-import { onClientDisconnect } from '../../common/client_disconnect.js'
 /**
  * OpenAI 兼容的 Claude API 路由
  * 提供 OpenAI 格式的 API 接口，内部转发到 Claude
@@ -182,7 +182,6 @@ openaiClaudeRoutes.get('/v1/models/:model', authenticateApiKey, async (req, res)
 // 处理聊天完成请求的核心函数
 export const handleChatCompletion = async (req, res, apiKeyData) => {
   const startTime = Date.now()
-  let abortController = null
 
   try {
     // 检查权限
@@ -257,7 +256,48 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
       userAgent: claudeCodeHeaders['user-agent'],
     })
 
-    // 处理流式请求
+    const usageCallback = async (usage, result = {}) => {
+      const model = usage.model ?? claudeRequest.model
+      const cache = usage.cache_creation
+      const summary = {
+        inputTokens: usage.input_tokens,
+        outputTokens: usage.output_tokens,
+        cacheCreateTokens: cache
+          ? (cache.ephemeral_5m_input_tokens ?? 0) + (cache.ephemeral_1h_input_tokens ?? 0)
+          : (usage.cache_creation_input_tokens ?? 0),
+        cacheReadTokens: usage.cache_read_input_tokens ?? 0,
+      }
+      const requestUsage = { ...usage }
+      if (req.headers['anthropic-beta']) {
+        requestUsage.request_anthropic_beta = req.headers['anthropic-beta']
+      }
+      if (claudeRequest.speed) {
+        requestUsage.request_speed = claudeRequest.speed.trim().toLowerCase()
+      }
+      let costs
+      try {
+        costs = await apiKeyService.recordUsageWithDetails(
+          apiKeyData.id,
+          requestUsage,
+          model,
+          accountId,
+          accountType,
+          createRequestDetailMeta(req, { stream: claudeRequest.stream, statusCode: res.statusCode, ...result }),
+        )
+      } catch (error) {
+        logger.error('Failed to record Claude usage', { error, requestId: req.requestId, accountId, model })
+      }
+      queueRateLimitUpdate(
+        req.rateLimitInfo,
+        summary,
+        model,
+        `openai-${accountType}-${claudeRequest.stream ? 'stream' : 'non-stream'}`,
+        apiKeyData.id,
+        accountType,
+        costs,
+      )
+    }
+
     if (claudeRequest.stream) {
       logger.info(`Processing OpenAI stream request for model: ${req.body.model}`)
 
@@ -267,96 +307,13 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
       res.setHeader('Connection', 'keep-alive')
       res.setHeader('X-Accel-Buffering', 'no')
 
-      // 创建中止控制器
-      abortController = new AbortController()
-
-      // 处理客户端断开（判据收口在 utils/clientDisconnect；此 abortController 未传入下方 relay 调用，
-      // 故 abort 目前只置信号位、不真正中止上游——留着是为了不把错判据留在原地被再次抄走）
-      onClientDisconnect(
-        res,
-        () => {
-          if (abortController && !abortController.signal.aborted) {
-            abortController.abort()
-          }
-        },
-        'Claude request',
-      )
-
-      // 使用转换后的响应流 (根据账户类型选择转发服务)
-      // 创建 usage 回调函数
-      const usageCallback = (usage, result = {}) => {
-        // 记录使用统计
-        if (usage && usage.input_tokens !== undefined && usage.output_tokens !== undefined) {
-          const model = usage.model || claudeRequest.model
-          const cacheCreateTokens =
-            (usage.cache_creation && typeof usage.cache_creation === 'object'
-              ? (usage.cache_creation.ephemeral_5m_input_tokens || 0) +
-                (usage.cache_creation.ephemeral_1h_input_tokens || 0)
-              : usage.cache_creation_input_tokens || 0) || 0
-          const cacheReadTokens = usage.cache_read_input_tokens || 0
-          const usageWithRequestMeta = { ...usage }
-          const requestBetaHeader =
-            req.headers['anthropic-beta'] || req.headers['Anthropic-Beta'] || req.headers['ANTHROPIC-BETA']
-          if (requestBetaHeader) {
-            usageWithRequestMeta.request_anthropic_beta = requestBetaHeader
-          }
-          if (typeof claudeRequest?.speed === 'string' && claudeRequest.speed.trim()) {
-            usageWithRequestMeta.request_speed = claudeRequest.speed.trim().toLowerCase()
-          }
-
-          // 使用新的 recordUsageWithDetails 方法来支持详细的缓存数据
-          return apiKeyService
-            .recordUsageWithDetails(
-              apiKeyData.id,
-              usageWithRequestMeta, // 传递 usage + 请求模式元信息（beta/speed）
-              model,
-              accountId,
-              accountType,
-              createRequestDetailMeta(req, {
-                requestBody: req.body,
-                stream: true,
-                statusCode: res.statusCode,
-                ...result,
-              }),
-            )
-            .then((costs) => {
-              queueRateLimitUpdate(
-                req.rateLimitInfo,
-                {
-                  inputTokens: usage.input_tokens || 0,
-                  outputTokens: usage.output_tokens || 0,
-                  cacheCreateTokens,
-                  cacheReadTokens,
-                },
-                model,
-                `openai-${accountType}-stream`,
-                req.apiKey?.id,
-                accountType,
-                costs,
-              )
-            })
-            .catch((error) => {
-              logger.error('Failed to record usage:', error)
-              queueRateLimitUpdate(
-                req.rateLimitInfo,
-                {
-                  inputTokens: usage.input_tokens || 0,
-                  outputTokens: usage.output_tokens || 0,
-                  cacheCreateTokens,
-                  cacheReadTokens,
-                },
-                model,
-                `openai-${accountType}-stream`,
-                req.apiKey?.id,
-                accountType,
-              )
-            })
-        }
-      }
-
       // 创建流转换器
       const sessionId = `chatcmpl-${Math.random().toString(36).substring(2, 15)}${Math.random().toString(36).substring(2, 15)}`
-      const streamTransformer = (chunk) => openaiToClaude.convertStreamChunk(chunk, req.body.model, sessionId)
+      const options = {
+        includeUsage: req.body.stream_options?.include_usage === true,
+        guardTools: Boolean(claudeRequest.output_config?.format || claudeRequest.tools?.some((tool) => tool.strict)),
+      }
+      const streamTransformer = (chunk) => openaiToClaude.convertStreamChunk(chunk, req.body.model, sessionId, options)
 
       try {
         // 根据账户类型选择转发服务
@@ -451,83 +408,36 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
         })
       }
 
-      // 转换为 OpenAI 格式
+      req._crsUpstreamResponseId = claudeData.id
       const openaiResponse = openaiToClaude.convertResponse(claudeData, req.body.model)
-
-      // 记录使用统计
-      if (claudeData.usage) {
-        const { usage } = claudeData
-        const cacheCreateTokens =
-          (usage.cache_creation && typeof usage.cache_creation === 'object'
-            ? (usage.cache_creation.ephemeral_5m_input_tokens || 0) +
-              (usage.cache_creation.ephemeral_1h_input_tokens || 0)
-            : usage.cache_creation_input_tokens || 0) || 0
-        const cacheReadTokens = usage.cache_read_input_tokens || 0
-        const usageWithRequestMeta = { ...usage }
-        const requestBetaHeader =
-          req.headers['anthropic-beta'] || req.headers['Anthropic-Beta'] || req.headers['ANTHROPIC-BETA']
-        if (requestBetaHeader) {
-          usageWithRequestMeta.request_anthropic_beta = requestBetaHeader
-        }
-        if (typeof claudeRequest?.speed === 'string' && claudeRequest.speed.trim()) {
-          usageWithRequestMeta.request_speed = claudeRequest.speed.trim().toLowerCase()
-        }
-        // 使用新的 recordUsageWithDetails 方法来支持详细的缓存数据
-        apiKeyService
-          .recordUsageWithDetails(
-            apiKeyData.id,
-            usageWithRequestMeta, // 传递 usage + 请求模式元信息（beta/speed）
-            claudeRequest.model,
-            accountId,
-            accountType,
-            createRequestDetailMeta(req, {
-              requestBody: req.body,
-              stream: false,
-              statusCode: res.statusCode,
-            }),
-          )
-          .then((costs) => {
-            queueRateLimitUpdate(
-              req.rateLimitInfo,
-              {
-                inputTokens: usage.input_tokens || 0,
-                outputTokens: usage.output_tokens || 0,
-                cacheCreateTokens,
-                cacheReadTokens,
-              },
-              claudeRequest.model,
-              `openai-${accountType}-non-stream`,
-              req.apiKey?.id,
-              accountType,
-              costs,
-            )
-          })
-          .catch((error) => {
-            logger.error('Failed to record usage:', error)
-            queueRateLimitUpdate(
-              req.rateLimitInfo,
-              {
-                inputTokens: usage.input_tokens || 0,
-                outputTokens: usage.output_tokens || 0,
-                cacheCreateTokens,
-                cacheReadTokens,
-              },
-              claudeRequest.model,
-              `openai-${accountType}-non-stream`,
-              req.apiKey?.id,
-              accountType,
-            )
-          })
+      req._crsProtocolTerminal = openaiResponse.error ? 'error' : 'message'
+      if (openaiResponse.error) {
+        res.status(502)
       }
-
-      // 返回 OpenAI 格式响应
+      if (claudeData.usage) {
+        req._crsUsageDetailHandled = true
+        await usageCallback(claudeData.usage, {
+          errorCode: openaiResponse.error?.code,
+          errorMessage: openaiResponse.error?.message,
+        })
+      }
       res.json(openaiResponse)
     }
 
     const duration = Date.now() - startTime
     logger.info(`OpenAI-Claude request completed in ${duration}ms`)
   } catch (error) {
-    // 客户端主动断开连接是正常情况，使用 INFO 级别
+    if (error.param === 'tool_choice' && !res.headersSent) {
+      return res.status(400).json(
+        buildGatewayClientError({
+          protocol: 'openai',
+          statusCode: 400,
+          code: error.code,
+          param: error.param,
+          message: error.message,
+        }).body,
+      )
+    }
     if (error.message === 'Client disconnected') {
       logger.info('OpenAI-Claude stream ended: Client disconnected')
     } else {
@@ -552,11 +462,6 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
           },
         })
       }
-    }
-  } finally {
-    // 清理资源
-    if (abortController) {
-      abortController = null
     }
   }
   return undefined

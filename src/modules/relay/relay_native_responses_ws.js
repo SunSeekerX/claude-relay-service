@@ -8,8 +8,8 @@ import { createWsFrameSniffer, parseWsClientMessage } from '../../common/gateway
 import { connectWebSocketUpstream } from '../../common/gateway_ws_upstream.js'
 import { authenticateApiKeyForUpgrade } from '../../common/gateway_ws_api_key_auth.js'
 import {
-  buildClientError,
   buildWebSocketClientError,
+  rewriteUpstreamWebSocketText,
   summarizeErrorForLog,
   writeHttpUpgradeError,
 } from '../../common/client_error_builder.js'
@@ -29,6 +29,7 @@ export const handleNativeResponsesWebSocket = async (
     selectAccount,
     validateAccount,
     buildConnection,
+    gatewayMessage,
     onTerminal = null,
     mapMessage = (message) => message,
     maxActiveTurns = 64,
@@ -69,7 +70,7 @@ export const handleNativeResponsesWebSocket = async (
     onTerminal: (event) => onTerminal?.(event, account),
   })
   const sendError = (error) => {
-    endpoint.sendText(JSON.stringify(buildWebSocketClientError(error)))
+    endpoint.sendText(JSON.stringify(buildWebSocketClientError(error, gatewayMessage?.(error))))
   }
   const close = async (error = null, clientDisconnected = false) => {
     if (closed) {
@@ -132,23 +133,8 @@ export const handleNativeResponsesWebSocket = async (
     const sniffer = createWsFrameSniffer({
       onTextMessage: (text) => {
         billing.ingestUpstreamText(text)
-        const event = JSON.parse(text)
-        const error = event.response?.error ?? event.error
-        if (error) {
-          const result = buildClientError({
-            statusCode:
-              event.status ??
-              (['rate_limit_error', 'rate_limit_exceeded'].includes(error.code ?? error.type) ? 429 : 502),
-            protocol: 'openai',
-            upstreamBody: { error },
-          })
-          text = JSON.stringify(
-            event.response
-              ? { ...event, response: { ...event.response, error: result.body.error } }
-              : { ...event, status: result.statusCode, ...result.body },
-          )
-        }
-        if (!endpoint.sendText(text)) {
+        const clientText = rewriteUpstreamWebSocketText(text, req.requestId ?? connection.headers['x-request-id'])
+        if (!endpoint.sendText(clientText)) {
           upstream.pause()
         }
       },
@@ -198,6 +184,7 @@ export const handleNativeResponsesWebSocket = async (
           if (message.type !== 'response.create' || !model) {
             throw Object.assign(new Error('This endpoint requires response.create with model'), {
               statusCode: 400,
+              code: 'invalid_request_error',
             })
           }
           assertModelAccess(auth.keyData, model)

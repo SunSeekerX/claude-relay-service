@@ -46,6 +46,7 @@ const mocks = {
       ensureFreshToken: jest.fn().mockResolvedValue({ id: 'account', authType: 'apikey', apiKey: 'fixture' }),
       getUpstreamBaseUrl: () => baseUrl,
       updateAccountUsage: jest.fn().mockResolvedValue(),
+      markAccountRateLimited: jest.fn().mockResolvedValue(),
     },
   },
   '../src/modules/relay/relay_grok_scheduler.js': {
@@ -189,6 +190,63 @@ it('relays native Grok rounds, settles before disconnect and gates the next requ
   expect(leases.every((release) => release.mock.calls.length === 1)).toBe(true)
 })
 
+it('keeps flat Grok WS rate limits actionable and applies the upstream reset to the account', async () => {
+  const observed = []
+  const { markAccountRateLimited } = mocks['../src/modules/account/account_grok_service.js'].grokAccountService
+  baseUrl = await listen((req, socket, head) => {
+    const peer = acceptWebSocketEndpoint(req, socket, head, {
+      onTextMessage: () =>
+        peer.sendText(
+          JSON.stringify({
+            type: 'error',
+            code: 'rate_limit_exceeded',
+            message: 'limit for private org',
+            resets_in_seconds: 90,
+          }),
+        ),
+    })
+  })
+  const relay = await listen(handleGrokResponsesWebSocket)
+  const client = await connectWebSocketUpstream({ targetUrl: `${relay}/grok/v1/responses`, headers: {} })
+  try {
+    const sniffer = createWsFrameSniffer({ onTextMessage: (text) => observed.push(JSON.parse(text)) })
+    client.socket.on('data', sniffer.push)
+    client.socket.write(encodeWsClientText(JSON.stringify({ type: 'response.create', model: 'grok-test', input: [] })))
+    await waitFor(() => observed.length > 0 && slots === 0)
+    expect(observed[0]).toMatchObject({
+      type: 'error',
+      code: 'rate_limit_exceeded',
+      resets_in_seconds: 90,
+      message: expect.stringContaining(' / '),
+    })
+    expect(observed[0].message).not.toContain('private')
+    expect(markAccountRateLimited).toHaveBeenCalledWith('account', 2)
+  } finally {
+    client.socket.destroy()
+  }
+})
+
+it('sends a single Grok speech failure when the upstream closes after an error', async () => {
+  const { handleGrokSpeechWebSocket } = await import('../src/modules/relay/relay_grok_stt.js')
+  const observed = []
+  baseUrl = await listen((req, socket, head) => {
+    const peer = acceptWebSocketEndpoint(req, socket, head, {
+      onTextMessage: () => {
+        peer.sendText(JSON.stringify({ type: 'error', message: 'internal account', request_id: 'req_speech' }))
+        peer.close(1011)
+      },
+    })
+  })
+  const relay = await listen(handleGrokSpeechWebSocket)
+  const client = await connectWebSocketUpstream({ targetUrl: `${relay}/grok/v1/stt`, headers: {} })
+  const sniffer = createWsFrameSniffer({ onTextMessage: (text) => observed.push(JSON.parse(text)) })
+  client.socket.on('data', sniffer.push)
+  client.socket.write(encodeWsClientText('{"type":"audio.done"}'))
+  await waitFor(() => client.socket.destroyed)
+  expect(observed).toHaveLength(1)
+  expect(observed[0]).toMatchObject({ request_id: 'req_speech', message: expect.stringContaining(' / ') })
+  expect(observed[0].message).not.toContain('internal account')
+})
 
 it('forwards Grok STT binary audio and charges only upstream-reported duration', async () => {
   recordUsage.mockClear()

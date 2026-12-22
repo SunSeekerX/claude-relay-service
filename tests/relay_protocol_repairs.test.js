@@ -11,11 +11,7 @@ import {
   getClaudeThinkingCapabilities,
   normalizeClaudeRequestForModel,
 } from '../src/modules/relay/translator/relay_translator_thinking.js'
-import {
-  buildTokenUsagePayload,
-  normalizeOpenAITokenUsage,
-  resolveOpenAIServiceTier,
-} from '../src/modules/relay/relay_request_detail_helper.js'
+import { buildTokenUsagePayload, normalizeOpenAITokenUsage } from '../src/modules/relay/relay_request_detail_helper.js'
 import { buildAzureOpenAIRequest, assertAzureModelAccess } from '../src/modules/relay/relay_azure_openai_request.js'
 import { buildBillingAudit } from '../src/modules/pricing/pricing_billing_audit.js'
 import { CodexToOpenAIConverter } from '../src/modules/relay/relay_codex_to_openai.js'
@@ -66,6 +62,120 @@ test('parallel PDF tool results retain call ownership, error markers and user te
     { type: 'input_file', file_url: 'https://example.invalid/b.pdf' },
   ] })
   expect(result.input[2].content).toEqual([{ type: 'input_text', text: 'Compare the two tool results' }])
+})
+
+test.each(['claude-opus-5-6', 'global.anthropic.claude-sonnet-5-6'])(
+  'normalizes adaptive-only settings for %s',
+  (model) => {
+    const request = normalizeClaudeRequestForModel({
+      model,
+      thinking: { type: 'enabled', budget_tokens: 32768 },
+      temperature: 1,
+      top_p: 0.8,
+      top_k: 3,
+      output_config: { format: { type: 'json_schema' } },
+    })
+    expect(request).toEqual({
+      model,
+      thinking: { type: 'adaptive' },
+      output_config: { format: { type: 'json_schema' }, effort: 'xhigh' },
+    })
+    expect(normalizeClaudeRequestForModel({ model, thinking: { type: 'between_tools' } })).toMatchObject({
+      thinking: { type: 'adaptive' },
+      output_config: { effort: 'low' },
+    })
+  },
+)
+
+test.each([
+  ['gemini-4-hydrogen', 'minimal', 'LOW'],
+  ['gemini-4-neon', 'xhigh', 'XHIGH'],
+  ['gemini-helium', 'minimal', 'MINIMAL'],
+  ['gemini-helium', 'xhigh', 'XHIGH'],
+  ['gemini-4-carbon', 'xhigh', 'HIGH'],
+  ['gemini-3.1-pro-preview', 'minimal', 'LOW'],
+])('maps %s effort %s to its supported level', (model, effort, level) => {
+  const { request } = buildResponsesProviderRequest({ model, input: 'hi', reasoning: { effort } }, 'gemini')
+  expect(request.generationConfig.thinkingConfig).toEqual({ thinkingLevel: level })
+})
+
+test('retains custom tool definitions, raw Unicode input and original call IDs across both Chat translations', () => {
+  const converter = new CodexToOpenAIConverter()
+  const name = `edit_${'long'.repeat(20)}`
+  const input = 'raw + 你好'
+  const format = { type: 'text' }
+  const request = converter.buildRequestFromOpenAI({
+    messages: [
+      { role: 'assistant', tool_calls: [{ id: 'call-a', type: 'custom', custom: { name, input } }] },
+      { role: 'tool', tool_call_id: 'call-a', content: 'ok' },
+    ],
+    tools: [{ type: 'custom', custom: { name, format } }],
+    tool_choice: { type: 'custom', custom: { name } },
+    max_completion_tokens: 55,
+    response_format: { type: 'json_object' },
+  })
+  const short = request.tools[0].name
+  expect(short).toHaveLength(64)
+  expect(request).toMatchObject({
+    text: { format: { type: 'json_object' } },
+    max_output_tokens: 55,
+    tools: [{ type: 'custom', name: short, format }],
+    tool_choice: { type: 'custom', name: short },
+    input: [
+      { type: 'custom_tool_call', name: short, input, call_id: 'call-a' },
+      { type: 'custom_tool_call_output', call_id: 'call-a', output: 'ok' },
+    ],
+  })
+  const chat = converter.buildChatRequestFromResponses(request)
+  expect(chat.messages[0].tool_calls[0]).toMatchObject({ id: 'call-a', type: 'custom', custom: { name: short, input } })
+  expect(chat.messages[1]).toMatchObject({ role: 'tool', tool_call_id: 'call-a' })
+  const converted = converter.convertResponse({ output: [request.input[0]] })
+  expect(converted.choices[0].message.tool_calls[0].custom).toEqual({ name, input })
+})
+
+test.each([false, true])('interleaves custom and function tools and honors Chat include_usage=%s', (include) => {
+  const converter = new CodexToOpenAIConverter()
+  const state = converter.createStreamState(include)
+  const events = [
+    { type: 'response.created', response: { id: 'resp_1', created_at: 100 } },
+    {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { type: 'custom_tool_call', id: 'ctc', call_id: 'tool', name: 'paste' },
+    },
+    {
+      type: 'response.output_item.added',
+      output_index: 1,
+      item: { type: 'function_call', id: 'fc', call_id: 'func', name: 'read' },
+    },
+    { type: 'response.custom_tool_call_input.delta', item_id: 'ctc', delta: 'a' },
+    { type: 'response.function_call_arguments.delta', item_id: 'fc', delta: '{}' },
+    { type: 'response.custom_tool_call_input.done', item_id: 'ctc', input: 'abc' },
+    { type: 'response.completed', response: { id: 'resp_1', usage: { input_tokens: 2, output_tokens: 3 } } },
+  ]
+  const chunks = events
+    .flatMap((event) => converter.convertStreamChunk(event, 'gpt-test', state))
+    .map((s) => JSON.parse(s.slice(6)))
+  expect(chunks[0].choices[0].delta.tool_calls[0]).toMatchObject({
+    id: 'tool',
+    type: 'custom',
+    custom: { name: 'paste' },
+  })
+  expect(chunks[2].choices[0].delta.tool_calls).toEqual([{ index: 0, custom: { input: 'a' } }])
+  expect(chunks[3].choices[0].delta.tool_calls).toEqual([{ index: 1, function: { arguments: '{}' } }])
+  expect(chunks[4].choices[0].delta.tool_calls).toEqual([{ index: 0, custom: { input: 'bc' } }])
+  expect(chunks[5].choices[0].finish_reason).toBe('tool_calls')
+  if (include) {
+    expect(chunks.slice(0, -1).every((chunk) => chunk.usage === null)).toBe(true)
+    expect(chunks.at(-1)).toMatchObject({
+      id: 'resp_1',
+      choices: [],
+      usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
+    })
+  } else {
+    expect(chunks).toHaveLength(6)
+    expect(chunks.every((chunk) => !('usage' in chunk))).toBe(true)
+  }
 })
 
 describe('parallel tool turns', () => {
@@ -370,6 +480,21 @@ test.each(['gemini-3.8-pro', 'gemini-2.5-pro'])('Claude tool images remain model
   }
 })
 
+test.each([
+  ['deployment', '2024-02-01', false],
+  ['deployment', '2024-08-01-preview', false],
+  ['deployment', '2024-09-01-preview', true],
+  ['deployment', '2024-10-21', true],
+  ['v1', '2024-02-01', true],
+])('matches Azure Chat usage support for %s %s', (apiMode, apiVersion, enabled) => {
+  const account = { azureEndpoint: 'https://fixture.invalid', deploymentName: 'd', apiMode, apiVersion }
+  const input = { model: 'm', stream: true }
+  const { body } = buildAzureOpenAIRequest(account, 'chat/completions', input)
+  expect(body.stream_options).toEqual(enabled ? { include_usage: true } : undefined)
+  expect(input.stream_options).toBeUndefined()
+  expect(buildAzureOpenAIRequest(account, 'responses', input).body.stream_options).toBeUndefined()
+})
+
 test('Azure denies a Claude-only key before account selection', () => {
   const source = fs.readFileSync(new URL('../src/modules/relay/relay_azure_openai_routes.js', import.meta.url), 'utf8')
   const authorize = new vm.Script(
@@ -390,53 +515,6 @@ test('Azure denies a Claude-only key before account selection', () => {
   })
   expect(res.code).toBe(403)
   expect(called).toBe(false)
-})
-
-test('Azure reports disjoint cache buckets, original usage, tier and one correct account total', async () => {
-  let recorded
-  let accountTotal
-  const reporter = sourceMethod(
-    '../src/modules/relay/relay_azure_openai_routes.js',
-    '  async _performReport(',
-    '\n}\n\nconst usageReporter',
-    {
-      buildTokenUsagePayload,
-      normalizeOpenAITokenUsage,
-      resolveOpenAIServiceTier,
-      apiKeyService: {
-        recordUsage: async (...args) => {
-          recorded = args
-        },
-      },
-      azureOpenaiAccountService: {
-        updateAccountUsage: async (_id, total) => {
-          accountTotal = total
-        },
-      },
-      logger: new Proxy({}, { get: () => () => {} }),
-    },
-  )
-  const usage = {
-    prompt_tokens: 10000,
-    completion_tokens: 100,
-    service_tier: 'priority',
-    prompt_tokens_details: {
-      cached_tokens: 8000,
-      cache_write_tokens: 1000,
-      cache_write_tokens_details: { ttl_30m_tokens: 600, ttl_12h_tokens: 400 },
-    },
-  }
-  expect(await reporter._performReport('fixture', usage, 'key', 'gpt-test', 'account')).toBe(true)
-  expect(recorded[1]).toMatchObject({
-    input_tokens: 1000,
-    output_tokens: 100,
-    cache_read_input_tokens: 8000,
-    cache_creation_input_tokens: 1000,
-    cache_write_tokens_details: { ttl_30m_tokens: 600, ttl_12h_tokens: 400 },
-    _upstreamUsage: { prompt_tokens: 10000 },
-  })
-  expect(recorded[5]).toBe('priority')
-  expect(accountTotal).toBe(10100)
 })
 
 test('Azure hard gates apply to bound, shared and session candidates regardless of auto protection', async () => {

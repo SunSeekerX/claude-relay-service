@@ -157,6 +157,7 @@ describe('openai responses payload toggles', () => {
       body: {
         model: 'gpt-5-2025-08-07',
         temperature: 0.2,
+        max_output_tokens: 83,
         service_tier: 'priority',
         prompt_cache_key: 'session-b'
       }
@@ -169,6 +170,7 @@ describe('openai responses payload toggles', () => {
     // DEC_20260904_170000 / DEC_20260905_155232
     expect(req.body.instructions).toBeUndefined()
     expect(req.body.temperature).toBeUndefined()
+    expect(req.body.max_output_tokens).toBe(83)
     expect(req.body.service_tier).toBe('priority')
     expect(unifiedOpenAIScheduler.selectAccountForApiKey).toHaveBeenCalledWith(
       req.apiKey,
@@ -268,13 +270,14 @@ describe('openai responses payload toggles', () => {
           total_tokens: 14
         }
       },
-      headers: {}
+      headers: { 'x-codex-turn-state': 'turn-a' },
     })
 
     const req = createReq({
       body: {
         model: 'gpt-5-2025-08-07',
         service_tier: 'priority',
+        max_output_tokens: 51,
         prompt_cache_key: 'compat-key',
         stream: false
       },
@@ -284,8 +287,10 @@ describe('openai responses payload toggles', () => {
       }
     })
 
-    await openaiRoutes.handleResponses(req, createRes())
+    const res = createRes()
+    await openaiRoutes.handleResponses(req, res)
 
+    expect(res.headers['x-codex-turn-state']).toBe('turn-a')
     expect(unifiedOpenAIScheduler.selectAccountForApiKey).toHaveBeenCalledWith(
       req.apiKey,
       createHash('compat-key'),
@@ -297,6 +302,7 @@ describe('openai responses payload toggles', () => {
     expect(axios.post.mock.calls[0][1]).toMatchObject({
       model: 'gpt-5',
       service_tier: 'priority',
+      max_output_tokens: 51,
       store: false
     })
   })

@@ -1,6 +1,7 @@
 import { LIMITS } from '../../infra/redis_key.js'
 import { normalizeRequestTimings } from '../../common/request_timing.js'
 import { observedTier } from './relay_request_detail_helper.js'
+import { isUnmeteredStreamFailure } from '../../common/http_request_stats.js'
 
 const limits = LIMITS.relayOps
 export const defaultOpsSettings = { webhook: false, minRequests: 10, minSuccess: 95, firstP95: 15000 }
@@ -68,7 +69,9 @@ const percentile = (counters, kind, ratio) => {
 }
 const failedTerminal = /(?:failed|error|cancelled|canceled|incomplete|aborted)$/i
 const isDisconnected = (entry) => entry.disconnected || entry.status === 499
-const protocolFailed = (entry) => failedTerminal.test(entry.terminal) || entry.code === 'response_incomplete'
+const protocolFailed = (entry) =>
+  !(entry.interrupted && entry.terminal === 'response.incomplete') &&
+  (failedTerminal.test(entry.terminal) || entry.code === 'response_incomplete')
 const upstreamFailed = (entry) => protocolFailed(entry) || (entry.relayStatus >= 400 && entry.relayStatus !== 499)
 
 // 只提取可检索的分类，错误消息和响应正文均不进入监控记录。
@@ -103,7 +106,7 @@ export const classifyOutcome = (entry) => {
   if (upstreamFailed(entry)) {
     return 'failed'
   }
-  if (isDisconnected(entry)) {
+  if (entry.interrupted || isDisconnected(entry)) {
     return 'cancelled'
   }
   if (entry.status >= 400) {
@@ -117,8 +120,18 @@ export const classifyOutcome = (entry) => {
 export const diagnoseRequest = (entry) => {
   const { status, relayStatus, code, disconnected, timings = {} } = entry
   if (entry.broken) {
-    const reason = code === 'first_response_budget' ? '上游等待有效输出超时' : '流内失败，检查协议终态与上游返回'
-    return disconnected ? `${reason}，客户端也已断开` : reason
+    const reason =
+      code === 'first_response_budget'
+        ? '上游等待有效输出超时'
+        : code === 'stream_timeout'
+          ? '上游流式响应超时'
+          : '流内失败'
+    return [reason, entry.unmeteredFailure && '已有输出但未返回用量，未扣费', disconnected && '客户端也已断开']
+      .filter(Boolean)
+      .join('，')
+  }
+  if (entry.interrupted) {
+    return entry.hasUsage ? '客户端主动中断，已收到上游用量' : '客户端主动中断，上游未返回用量'
   }
   if (code === 'no_available_channel') {
     return '上游没有可用渠道，请检查模型与渠道容量'
@@ -199,13 +212,17 @@ export const requestSample = (raw) => {
     route: safeId(raw.route, 80),
     keyId: safeId(raw.keyId),
     requestId: safeId(raw.requestId),
+    upstreamRequestId: safeId(raw.upstreamRequestId, 200),
+    upstreamResponseId: safeId(raw.upstreamResponseId, 200),
     status: num(raw.status),
     relayStatus: num(raw.relayStatus),
     code: requestCode(raw),
     terminal: safeId(raw.terminal, 64),
     stream: raw.stream === true,
     disconnected: Boolean(raw.disconnected),
+    interrupted: raw.interrupted === true,
     hasUsage: Boolean(raw.hasUsage),
+    tokenCountEstimate: raw.tokenCountEstimate === true,
     transport: raw.transport === 'ws' ? 'ws' : 'http',
     durationMs: num(raw.durationMs),
     firstTokenMs: Number.isFinite(raw.firstTokenMs) ? raw.firstTokenMs : null,
@@ -230,7 +247,7 @@ export const requestSample = (raw) => {
     [400, 404, 422].includes(status) &&
     (parameterErrors.has(entry.code) ||
       (entry.code === 'invalid_request_error' && Boolean(raw.errorBody?.error?.param)))
-  const cancelled = entry.disconnected && !upstreamFailed(entry) && !entry.terminal
+  const cancelled = !upstreamFailed(entry) && (entry.interrupted || (entry.disconnected && !entry.terminal))
   // DEC_20261212_210056 上游健康排除本地拒绝、纯客户端取消和明确参数错误，保留上游限流、无渠道及协议失败。
   entry.eligible = entry.forwarded && !cancelled && !invalid
   entry.broken =
@@ -238,6 +255,7 @@ export const requestSample = (raw) => {
     entry.eligible &&
     (entry.status < 400 || entry.transport === 'ws' || entry.disconnected) &&
     (protocolFailed(entry) || (entry.transport === 'http' && upstreamFailed(entry)))
+  entry.unmeteredFailure = entry.broken && !entry.hasUsage && isUnmeteredStreamFailure(status, entry.firstTokenMs)
   entry.reason = diagnoseRequest(entry)
   return entry
 }
@@ -264,6 +282,7 @@ const updateCounters = (c, entry, firstLimit) => {
     Number(entry.stream && entry.eligible && (entry.status < 400 || entry.broken || entry.transport === 'ws')),
   )
   count(c, 'broken', Number(entry.broken))
+  count(c, 'unmeteredFailures', Number(entry.unmeteredFailure))
   count(c, 'slow', Number(entry.firstTokenMs >= 5000))
   count(c, 'slowUpload', Number(entry.timings.bodyReadMs >= 5000))
   count(c, 'output', entry.outputTokens)
@@ -329,6 +348,7 @@ const summary = (c, settings) => {
     afterBodyP95: percentile(c, 'B', 0.95),
     slowUpload: c.slowUpload ?? 0,
     broken: c.broken ?? 0,
+    unmeteredFailures: c.unmeteredFailures ?? 0,
     unconfirmed: c.unconfirmed ?? 0,
     slow: c.slow ?? 0,
     streams: c.streams ?? 0,

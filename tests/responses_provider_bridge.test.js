@@ -67,6 +67,28 @@ const makeState = (provider = 'claude', tools = []) =>
   new ProviderResponsesState(provider, 'model', adaptResponsesTools({ tools }))
 
 describe('reverse Responses HTTP contracts', () => {
+  test.each(['required', { type: 'function', name: 'read' }])(
+    'rejects a forced Claude 5.6 tool (%j)',
+    async (choice) => {
+      const response = await request(app)
+        .post('/claude/v1/responses')
+        .send({
+          model: 'claude-opus-5-6',
+          input: 'hello',
+          stream: true,
+          tools: [{ type: 'function', name: 'read' }],
+          tool_choice: choice,
+        })
+        .expect(400)
+      expect(response.body.error).toMatchObject({
+        type: 'invalid_request_error',
+        code: 'unsupported_parameter',
+        param: 'tool_choice',
+      })
+      expect(handler).not.toHaveBeenCalled()
+      expect(save).not.toHaveBeenCalled()
+    },
+  )
   test.each([false, true])(
     'filtered Gemini content stays incomplete and replayable without losing its text (stream=%s)',
     async (stream) => {
@@ -405,6 +427,60 @@ describe('reverse Responses HTTP contracts', () => {
     expect(response.text).toContain('response.failed')
     expect(response.text).not.toContain('response.completed')
     expect(save).not.toHaveBeenCalled()
+  })
+})
+
+test.each([false, true])('rejects Claude schema failure before exposing a strict tool, stream=%s', async (stream) => {
+  const tool = { type: 'tool_use', id: 'call-1', name: 'write', input: { content: 'discard' } }
+  handler = jest.fn(async (_req, res) => {
+    if (!stream) {
+      return res.json({ ...claude, content: [tool], stop_reason: 'schema_enforcement_failed' })
+    }
+    res.set('content-type', 'text/event-stream')
+    for (const event of [
+      { type: 'message_start', message: { usage: claude.usage } },
+      { type: 'content_block_start', index: 0, content_block: tool },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'content_block_start', index: 1, content_block: { ...tool, id: 'call-2' } },
+      { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"unfinished":' } },
+      { type: 'message_delta', delta: { stop_reason: 'schema_enforcement_failed' }, usage: { output_tokens: 12 } },
+      { type: 'message_stop' },
+    ]) {
+      res.write(`data: ${JSON.stringify(event)}\n\n`)
+    }
+    res.end()
+  })
+  const result = await request(app)
+    .post('/claude/v1/responses')
+    .send({
+      model: 'claude-sonnet-5-6',
+      input: 'hi',
+      stream,
+      tools: [{ type: 'function', name: 'write', strict: true, parameters: { type: 'object', properties: {} } }],
+    })
+  expect(result.text).not.toContain('call-1')
+  expect(result.text).not.toContain('function_call_arguments')
+  const response = stream
+    ? JSON.parse(
+        result.text
+          .split('\n')
+          .filter((line) => line.startsWith('data: '))
+          .at(-1)
+          .slice(6),
+      ).response
+    : result.body
+  expect(response).toMatchObject({ status: 'failed', output: [], error: { code: 'schema_enforcement_failed' } })
+  expect(response.usage.output_tokens).toBe(stream ? 12 : 7)
+  expect(save).not.toHaveBeenCalled()
+  expect(handler).toHaveBeenCalledTimes(1)
+})
+
+test('maps the Claude context-window stop to an incomplete response', () => {
+  const state = makeState()
+  state.fromMessage({ ...claude, stop_reason: 'model_context_window_exceeded' })
+  expect(state.finish().response).toMatchObject({
+    status: 'incomplete',
+    incomplete_details: { reason: 'max_output_tokens' },
   })
 })
 

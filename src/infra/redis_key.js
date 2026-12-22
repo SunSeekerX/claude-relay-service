@@ -490,8 +490,6 @@ export const RedisKeys = {
     providersAll: 'payment:providers:all',
   },
 
-  // === 计费事件流 ===
-  billingEvents: 'billing:events', // Stream
   relayConfig: 'claude_relay_config', // String(JSON): Claude relay 全局配置
   relayRequestResources: {
     config: 'relay:request_resources:config', // Hash: 实例转发容量配置和递增版本
@@ -749,8 +747,6 @@ export const LIMITS = {
   balanceTx: 1000,
   waitTimesPerKey: 500,
   waitTimesGlobal: 2000,
-  // DEC_20261217_123148 计费事件流默认关闭且容量上限收紧为 10000 条
-  billingEventsStream: 10000,
   apiKeyChangeHistory: 200,
   apiKeyChangeHistoryAll: 5000,
   adminAudit: 10000,

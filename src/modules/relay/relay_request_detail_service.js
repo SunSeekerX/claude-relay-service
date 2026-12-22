@@ -1,4 +1,5 @@
 import { redis } from '../../infra/redis.js'
+import { isUnmeteredStreamFailure } from '../../common/http_request_stats.js'
 import { logger } from '../../common/logger.js'
 import { normalizeRequestTimings } from '../../common/request_timing.js'
 import { claudeRelayConfigService } from './relay_claude_relay_config_service.js'
@@ -761,6 +762,9 @@ class RequestDetailService {
         typeof detail.upstreamRequestId === 'string' && detail.upstreamRequestId.trim()
           ? detail.upstreamRequestId.trim().slice(0, 200)
           : null,
+      upstreamResponseId: detail.upstreamResponseId || null,
+      unmeteredFailure: detail.unmeteredFailure === true,
+      clientInterrupted: detail.clientInterrupted === true,
       videoTaskId: detail.videoTaskId || null,
     }
 
@@ -793,6 +797,7 @@ class RequestDetailService {
     })
     return this.captureRequestDetail({
       ...meta,
+      unmeteredFailure: meta.stream && isUnmeteredStreamFailure(meta.statusCode, meta.firstTokenMs),
       apiKeyId,
       accountId,
       accountType,
@@ -1167,6 +1172,8 @@ class RequestDetailService {
 
     const haystacks = [
       record.requestId,
+      record.upstreamRequestId,
+      record.upstreamResponseId,
       record.apiKeyId,
       record.apiKeyName,
       record.accountId,

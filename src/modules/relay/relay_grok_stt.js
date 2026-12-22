@@ -13,6 +13,7 @@ import { authenticateApiKeyForUpgrade } from '../../common/gateway_ws_api_key_au
 import {
   buildClientError,
   buildWebSocketClientError,
+  toClientWebSocketEvent,
   writeHttpUpgradeError,
   writeUpstreamHttpUpgradeError,
 } from '../../common/client_error_builder.js'
@@ -20,6 +21,7 @@ import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { logger } from '../../common/logger.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { grokScheduler } from './relay_grok_scheduler.js'
+import { getGrokGatewayMessage } from './relay_grok_protocol.js'
 import { grokAccountService } from '../account/account_grok_service.js'
 import { assertModelAccess } from './relay_model_access.js'
 import { recordGrokSpeechUsage } from './relay_grok_stt_billing.js'
@@ -94,6 +96,9 @@ export const handleGrokSpeechWebSocket = async (req, socket, head) => {
     }
   }
   const fail = (error) => {
+    if (closed) {
+      return
+    }
     endpoint?.sendText(JSON.stringify(buildWebSocketClientError(error)))
     void finish(error)
     endpoint?.close(1011, 'upstream speech stream failed')
@@ -160,7 +165,10 @@ export const handleGrokSpeechWebSocket = async (req, socket, head) => {
         }
         if (event.type === 'error' || event.error) {
           terminal = 'error'
-          text = JSON.stringify(buildWebSocketClientError({ response: { status: 502, data: event } }))
+          endpoint.sendText(JSON.stringify(toClientWebSocketEvent(event, req.requestId)))
+          void finish()
+          endpoint.close(1011, 'upstream speech stream failed')
+          return
         }
         if (!endpoint.sendText(text)) {
           upstream.pause()
@@ -205,7 +213,7 @@ export const handleGrokSpeechWebSocket = async (req, socket, head) => {
           req,
           statusCode: error.statusCode ?? 502,
           code: error.code ?? 'upstream_error',
-          message: error.statusCode && error.statusCode < 500 ? error.message : '',
+          message: getGrokGatewayMessage(error),
         })
       }
     }

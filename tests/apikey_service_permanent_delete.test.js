@@ -1,10 +1,8 @@
-import { RedisKeys } from '../src/infra/redis_key.js'
+import { jest } from '@jest/globals'
 import { redis } from '../src/infra/redis.js'
 import { apiKeyService } from '../src/modules/apikey/apikey_service.js'
-// permanentDeleteApiKey 的回归测试：锁死"删干净所有 usage/cost 键形态 + 清理索引集合残留成员"，
-// 防止历史上反复出现的删不干净（精确总用量键、索引集合成员）问题再次回归。
-
-jest.mock('../config/config', () => ({ security: { apiKeyPrefix: 'cr_' } }), { virtual: true })
+import { apiKeyIndexService } from '../src/modules/apikey/apikey_index_service.js'
+import { costRankService } from '../src/modules/pricing/pricing_cost_rank_service.js'
 
 const mockSremCalls = []
 const mockPipeline = {
@@ -12,6 +10,8 @@ const mockPipeline = {
   exec: jest.fn(() => Promise.resolve([]))
 }
 const mockMulti = {
+  incr: jest.fn(() => mockMulti),
+  eval: jest.fn(() => mockMulti),
   hdel: jest.fn(() => mockMulti),
   del: jest.fn(() => mockMulti),
   zrem: jest.fn(() => mockMulti),
@@ -23,56 +23,19 @@ const mockMulti = {
   exec: jest.fn(() => Promise.resolve([]))
 }
 
-jest.mock('../src/infra/redis.js', () => ({
-  getApiKey: jest.fn(),
-  scanKeys: jest.fn(() => Promise.resolve([])),
-  batchDelChunked: jest.fn(() => Promise.resolve()),
-  getDateStringInTimezone: jest.fn(() => '2026-06-02'),
-  getClientSafe: jest.fn(() => ({ multi: () => mockMulti })),
-  client: { pipeline: () => mockPipeline }
-}))
-
-jest.mock('../src/modules/pricing/pricing_cost_rank_service.js', () => ({
-  addKeyToIndexes: jest.fn(),
-  removeKeyFromIndexes: jest.fn()
-}))
-
-jest.mock('../src/modules/apikey/apikey_index_service.js', () => {
-  return {
-    removeFromIndex: jest.fn(() => Promise.resolve()),
-    INDEX_KEYS: { DELETED_AT: RedisKeys.apiKey.idx.deletedAt }
-  }
+jest.spyOn(redis, 'getApiKey')
+jest.spyOn(redis, 'scanKeys').mockResolvedValue([])
+jest.spyOn(redis, 'batchDelChunked').mockResolvedValue()
+jest.spyOn(redis, 'getDateStringInTimezone').mockReturnValue('2026-06-02')
+jest.spyOn(redis, 'getClientSafe').mockReturnValue({ multi: () => mockMulti })
+jest.spyOn(apiKeyIndexService, 'removeFromIndex').mockResolvedValue()
+jest.spyOn(costRankService, 'removeKeyFromIndexes').mockResolvedValue()
+const previousClient = redis.client
+redis.client = { pipeline: () => mockPipeline }
+afterAll(() => {
+  redis.client = previousClient
+  jest.restoreAllMocks()
 })
-
-jest.mock('../src/common/logger.js', () => ({
-  success: jest.fn(),
-  warn: jest.fn(),
-  error: jest.fn(),
-  info: jest.fn(),
-  debug: jest.fn(),
-  database: jest.fn()
-}))
-
-jest.mock('../src/modules/payment/payment_service_rates_service.js', () => ({
-  getService: jest.fn(),
-  getServiceRate: jest.fn()
-}))
-jest.mock('../src/modules/relay/relay_request_detail_service.js', () => ({
-  captureRequestDetail: jest.fn()
-}))
-jest.mock('../src/modules/payment/payment_billing_event_publisher.js', () => ({
-  publishBillingEvent: jest.fn()
-}))
-jest.mock('../src/modules/pricing/pricing_cost_calculator.js', () => ({
-  calculateCost: jest.fn()
-}))
-jest.mock('../src/modules/relay/relay_model_helper.js', () => ({
-  isClaudeFamilyModel: jest.fn(() => false)
-}))
-jest.mock('../src/modules/relay/relay_request_detail_helper.js', () => ({
-  finalizeRequestDetailMeta: jest.fn((value) => value)
-}))
-
 
 describe('apiKeyService.permanentDeleteApiKey', () => {
   beforeEach(() => {

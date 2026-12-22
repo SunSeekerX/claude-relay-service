@@ -38,12 +38,14 @@ describe('upstream Grok 4.7 integration', () => {
         messages: [{ role: 'user', content: 'fixture' }],
         tools: [{ type: 'function', function: { name: 'read' } }],
         reasoning_effort: 'x-high',
+        prompt_cache_key: 'chat-cache-key',
         stream: true,
         stream_options: { fixture: true },
       }
       const result = normalizeChatCompletionsBody(body, true)
       expect(result).toMatchObject({
         reasoning_effort: 'xhigh',
+        prompt_cache_key: 'chat-cache-key',
         stream_options: { fixture: true, include_usage: true },
       })
       expect(result.messages).toBe(body.messages)

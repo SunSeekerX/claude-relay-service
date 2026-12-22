@@ -1,5 +1,12 @@
 import crypto from 'node:crypto'
-import { buildClientError, extractSafeMessage, extractUpstreamErrorCode } from '../../common/client_error_builder.js'
+import { ChatOutput } from './relay_chat_usage.js'
+import {
+  buildClientError,
+  extractSafeMessage,
+  extractUpstreamErrorCode,
+  isResponsesRateLimitError,
+} from '../../common/client_error_builder.js'
+export { isResponsesRateLimitError }
 
 const TERMINAL_EVENTS = new Set([
   'response.completed',
@@ -11,10 +18,6 @@ const TERMINAL_EVENTS = new Set([
   'error',
 ])
 export const isResponsesTerminalEvent = (type) => TERMINAL_EVENTS.has(type)
-const RATE_LIMIT_CODES = new Set(['rate_limit_error', 'rate_limit_exceeded', 'usage_limit_reached', 'slow_down'])
-
-export const isResponsesRateLimitError = (error) =>
-  Boolean(error && (RATE_LIMIT_CODES.has(error.code) || RATE_LIMIT_CODES.has(error.type)))
 
 export const hasReportedTokenUsage = (usage) =>
   Boolean(
@@ -43,7 +46,7 @@ export const getResponsesTerminalType = (data) => {
 
 // 每个 HTTP 请求独立观察原始事件；出站转换不能改变计费和失败判定。
 export class ResponsesStreamState {
-  constructor({ model = null, protocol = 'responses' } = {}) {
+  constructor({ model = null, protocol = 'responses', choices = 1 } = {}) {
     this.model = model
     this.protocol = protocol
     this.responseId = null
@@ -54,7 +57,9 @@ export class ResponsesStreamState {
     this.terminalType = null
     this.error = null
     this.incompleteReason = null
-    this.chatFinished = false
+    this.chatOutput = protocol === 'chat' ? new ChatOutput() : null
+    this.expectedChoices = choices
+    this.finishedChoices = protocol === 'chat' ? new Set() : null
     this.sawDone = false
   }
 
@@ -66,8 +71,9 @@ export class ResponsesStreamState {
       this.sequenceNumber = event.sequence_number
     }
     const response = event.response ?? event
-    if (typeof response.id === 'string' && response.id) {
-      this.responseId = response.id
+    const id = event.response?.id ?? event.response_id ?? (Array.isArray(event.choices) ? event.id : null)
+    if (typeof id === 'string' && id) {
+      this.responseId = id
     }
     if (Number.isInteger(response.created_at) && response.created_at > 0) {
       this.createdAt = response.created_at
@@ -80,11 +86,16 @@ export class ResponsesStreamState {
     }
     if (hasReportedTokenUsage(response.usage)) {
       this.usage = response.usage
+      this.chatOutput = null
     }
-    if (Array.isArray(event.choices)) {
-      this.chatFinished ||= event.choices.some(
-        (choice) => choice.finish_reason !== null && choice.finish_reason !== undefined,
-      )
+    if (this.protocol === 'chat' && Array.isArray(event.choices)) {
+      this.chatOutput?.observe(event)
+      for (const choice of event.choices) {
+        const index = choice?.index ?? 0
+        if (choice?.finish_reason && Number.isInteger(index) && index >= 0 && index < this.expectedChoices) {
+          this.finishedChoices.add(index)
+        }
+      }
     }
     const upstreamError = event.response?.error ?? event.error ?? (event.type === 'error' ? event : null)
     if (upstreamError) {
@@ -97,9 +108,16 @@ export class ResponsesStreamState {
     }
   }
 
+  estimateChatUsage(req) {
+    return this.terminalType === 'response.completed' && !this.error ? this.chatOutput?.estimate(req, this.model) : null
+  }
+
   finish(transportError = null) {
     if (!this.terminalType) {
-      if (this.protocol === 'chat' && !transportError && (this.chatFinished || this.sawDone)) {
+      const chatFinished =
+        this.protocol === 'chat' &&
+        (this.finishedChoices.size === this.expectedChoices || (this.expectedChoices === 1 && this.sawDone))
+      if (chatFinished && !transportError) {
         this.terminalType = 'response.completed'
       } else {
         this.terminalType = 'response.failed'

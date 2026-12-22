@@ -13,11 +13,9 @@ import { redis } from '../../infra/redis.js'
 import crypto from 'node:crypto'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
-import { IncrementalSSEParser, parseSSEEvent, writeParsedSSEFrame } from './relay_sse_parser.js'
-import { createStreamBackpressure } from '../../common/stream_helper.js'
+import { forwardOpenAIStream, readOpenAIJson, recordOpenAIUsage } from './relay_openai_response.js'
 import { getHttpsAgentForStream, getHttpsAgentForNonStream } from '../../common/performance_optimizer.js'
-import { ResponsesStreamState, isResponsesRateLimitError } from './relay_responses_stream_state.js'
-import { requestDetailService } from './relay_request_detail_service.js'
+import { isResponsesRateLimitError } from './relay_responses_stream_state.js'
 import { getSafeMessage } from '../../common/error_sanitizer.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import * as requestBodyRuleService from './relay_request_body_rule_service.js'
@@ -28,13 +26,11 @@ import {
   buildTokenUsagePayload,
   createRequestDetailMeta,
   extractOpenAICacheReadTokens,
-  normalizeOpenAITokenUsage,
-  resolveOpenAIServiceTier,
 } from './relay_request_detail_helper.js'
 import * as codexModelsManifest from './relay_codex_models_manifest.js'
 import * as codexRealtime from './relay_codex_realtime.js'
 import { CODEX_CLI_VERSION, CODEX_ORIGINATOR, CODEX_USER_AGENT } from './relay_codex_responses_ws.js'
-import { sanitizeOpenAICapacityShedForClient, rewriteCapacityShedSseFrame } from './relay_openai_capacity_shed.js'
+import { sanitizeOpenAICapacityShedForClient } from './relay_openai_capacity_shed.js'
 import {
   applyOpenAIServiceTierAlias,
   hasCompactionTrigger,
@@ -43,7 +39,7 @@ import {
 } from './relay_openai_compact_v2.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
 import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
-import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
+import { applyOpenAIPublicModelAlias, getCodexCompatibleModel } from './relay_openai_model_alias.js'
 import { rejectResponsesBackground } from './relay_responses_configuration.js'
 import { admitHttpModel } from './relay_pricing_admission.js'
 import { isNonProtocolUpstreamBody, extractBodyPreview } from './relay_upstream_protocol_guard.js'
@@ -54,7 +50,6 @@ import {
   buildGatewayClientError,
   extractSafeMessage,
   summarizeErrorForLog,
-  bilingualizeResponsesSseFrame,
 } from '../../common/client_error_builder.js'
 import { CodexToOpenAIConverter } from './relay_codex_to_openai.js'
 import { attachResponsesToChatBridge } from './relay_openai_chat_bridge.js'
@@ -153,16 +148,6 @@ const isCodexRealtimeRoute = (req) => {
   return codexRealtime.isRealtimeHttpCreatePath(full) || codexRealtime.isRealtimeHttpCreatePath(req.path || '')
 }
 
-const getCodexCompatibleModel = (requestedModel = null) => {
-  const isCodexModel = typeof requestedModel === 'string' && requestedModel.toLowerCase().includes('codex')
-
-  if (requestedModel && requestedModel.startsWith('gpt-5-') && !isCodexModel) {
-    return 'gpt-5'
-  }
-
-  return requestedModel
-}
-
 const normalizeGpt5ModelForCodex = (body = {}) => {
   const requestedModel = body?.model || null
   const compatibleModel = getCodexCompatibleModel(requestedModel)
@@ -182,7 +167,6 @@ const applyCodexCliAdaptation = (body = {}, options = {}) => {
   const fieldsToRemove = [
     'temperature',
     'top_p',
-    'max_output_tokens',
     'user',
     'text_formatting',
     'truncation',
@@ -361,7 +345,7 @@ export const handleOpenAIChatRequest = async (req, res) => {
       originalBody.conversation_id ??
       originalBody.prompt_cache_key ??
       null
-    const modelHint = getCodexCompatibleModel(originalBody.model) ?? originalBody.model
+    const modelHint = getCodexCompatibleModel(originalBody.model)
     const target = await getOpenAIAuthToken(req.apiKey, sessionId, modelHint, req)
     if (target.accountType === 'openai-responses' && target.account.providerEndpoint === 'auto') {
       req._crsProtocolBridge = 'openai-chat->openai-chat'
@@ -379,7 +363,14 @@ export const handleOpenAIChatRequest = async (req, res) => {
     req._fromUnifiedEndpoint = true
     req._crsProtocolBridge = 'openai-chat->openai-responses'
     req.url = '/v1/responses'
-    restoreResponse = attachResponsesToChatBridge(req, res, converter, originalBody.model, originalBody.stream === true)
+    restoreResponse = attachResponsesToChatBridge(
+      req,
+      res,
+      converter,
+      originalBody.model,
+      originalBody.stream === true,
+      originalBody.stream_options?.include_usage === true,
+    )
     return await handleResponses(req, res)
   } catch (error) {
     restoreResponse()
@@ -585,7 +576,7 @@ export const handleResponses = async (req, res) => {
     const requestedModel = req.body?.model || null
     // 选号用客户端原始 model，避免公开别名归一破坏账户映射键（gpt-6 → deployment-x）
     // 公开别名由调度白名单候选 + 出站 applyOpenAIPublicModelAlias 处理
-    const schedulerModel = getCodexCompatibleModel(requestedModel) || requestedModel
+    const schedulerModel = getCodexCompatibleModel(requestedModel)
     const searchRoute = isCodexSearchRoute(req)
     const realtimeRoute = isCodexRealtimeRoute(req)
     // compact/search/realtime 返回完整对象，不使用 Responses SSE 终态判定
@@ -689,14 +680,14 @@ export const handleResponses = async (req, res) => {
       headers['content-type'] = 'application/json'
     }
 
-    // store 仅对 responses 有意义
     if (!searchRoute && !realtimeRoute) {
-      if (!compactRoute) {
-        if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
-          req.body['store'] = false
-        }
-      } else if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'store')) {
-        delete req.body['store']
+      if (compactRoute || req.body.max_output_tokens === null) {
+        delete req.body.max_output_tokens
+      }
+      if (compactRoute) {
+        delete req.body.store
+      } else {
+        req.body.store = false
       }
     }
 
@@ -719,12 +710,11 @@ export const handleResponses = async (req, res) => {
     upstreamAbort = new AbortController()
     // 流式：断连不 abort，继续 drain 收 response.completed.usage（对齐 openai-responses / sub2api）
     // 非流式：断连立即 abort 上游
-    let streamClientGone = false
     detachUpstreamAbort = onClientDisconnect(
       res,
       () => {
         if (isStream) {
-          streamClientGone = true
+          req._crsClientGone = true
           logger.info('Codex client disconnected during stream; draining upstream for usage')
           return
         }
@@ -790,7 +780,7 @@ export const handleResponses = async (req, res) => {
       body: outboundBody,
       signal: axiosConfig.signal,
       timeoutMs: axiosConfig.timeout,
-      isClientGone: () => streamClientGone,
+      isClientGone: () => req._crsClientGone === true,
       send: (body, timeout) => {
         outboundBody = body
         return timedUpstreamRequest(req, () =>
@@ -890,6 +880,9 @@ export const handleResponses = async (req, res) => {
 
     // 透传关键诊断头
     const passThroughHeaderKeys = ['openai-version', 'x-request-id', 'openai-processing-ms']
+    if (!searchRoute && !realtimeRoute) {
+      passThroughHeaderKeys.push('x-codex-turn-state')
+    }
     for (const key of passThroughHeaderKeys) {
       const val = upstream.headers?.[key]
       if (val !== undefined) {
@@ -904,13 +897,23 @@ export const handleResponses = async (req, res) => {
       }
     }
 
-    // 处理响应并捕获 usage 数据和真实的 model
-    let usageData = null
-    let actualModel = null
-    let usageReported = false
-    let rateLimitDetected = false
-    let rateLimitResetsInSeconds = null
-    let rateLimitErrorData = null
+    const settle = async (observation) => {
+      try {
+        const recorded = await recordOpenAIUsage(req, apiKeyData.id, accountId, 'openai', observation)
+        if (recorded) {
+          await applyRateLimitTracking(
+            req,
+            recorded.tokens,
+            observation.model,
+            observation.stream ? 'openai-stream' : 'openai-non-stream',
+            'openai',
+            recorded.settlement,
+          )
+        }
+      } catch (error) {
+        logger.error('Failed to record Codex usage', { error, accountId, requestId: req.requestId })
+      }
+    }
 
     if (!isStream) {
       // 非流式响应处理（含 Codex search JSON、realtime SDP）
@@ -946,64 +949,7 @@ export const handleResponses = async (req, res) => {
           return
         }
 
-        logger.debug(`Processing OpenAI non-stream response for model: ${upstreamRequestedModel}`)
-
-        // 从响应中获取实际的 model 和 usage（仅 responses 类 JSON）
-        actualModel =
-          (responseData && typeof responseData === 'object' && responseData.model) || upstreamRequestedModel || 'gpt-4'
-        usageData = responseData && typeof responseData === 'object' ? responseData.usage : null
-        req._crsUpstreamServiceTier = responseData?.service_tier ?? responseData?.response?.service_tier
-
-        logger.debug(`Non-stream response - Model: ${actualModel}, Usage:`, usageData)
-
-        // 记录使用统计
-        if (usageData) {
-          const normalizedUsage = normalizeOpenAITokenUsage(usageData)
-          const {
-            totalInputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheCreateTokens,
-            inputTokens: actualInputTokens,
-          } = normalizedUsage
-
-          // 实际生效档以上游回包为准（请求 auto 时上游才定档），请求体兜底
-          const nonStreamServiceTier = resolveOpenAIServiceTier(req._crsUpstreamServiceTier, req._serviceTier)
-          const nonStreamCosts = await apiKeyService.recordUsage(
-            apiKeyData.id,
-            buildTokenUsagePayload({
-              ...normalizedUsage,
-              rawUsage: usageData,
-            }),
-            actualModel,
-            accountId,
-            'openai',
-            nonStreamServiceTier,
-            createRequestDetailMeta(req, {
-              requestBody: req.body,
-              stream: false,
-              statusCode: upstream.status,
-            }),
-          )
-
-          logger.debug(
-            `Recorded OpenAI non-stream usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${actualModel}`,
-          )
-
-          await applyRateLimitTracking(
-            req,
-            {
-              inputTokens: actualInputTokens,
-              outputTokens,
-              cacheCreateTokens,
-              cacheReadTokens,
-            },
-            actualModel,
-            'openai-non-stream',
-            'openai',
-            nonStreamCosts,
-          )
-        }
+        await settle(await readOpenAIJson(req, upstream, upstreamRequestedModel, 'responses'))
 
         // 返回响应（search/realtime 已在上方 early-return）
         detachUpstreamAbort()
@@ -1025,161 +971,15 @@ export const handleResponses = async (req, res) => {
       }
     }
 
-    // 使用增量 SSE 解析器
-    const sseParser = new IncrementalSSEParser()
-    const responsesStreamState = new ResponsesStreamState({ model: upstreamRequestedModel })
-
-    // 处理解析出的事件
-    const processSSEEvent = (eventData) => {
-      responsesStreamState.observe(eventData)
-      usageData = responsesStreamState.usage
-      actualModel = responsesStreamState.model
-      rateLimitErrorData = responsesStreamState.error
-      rateLimitDetected = isResponsesRateLimitError(rateLimitErrorData)
-      const resetSeconds = Number(rateLimitErrorData?.resets_in_seconds)
-      rateLimitResetsInSeconds = Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds : null
-    }
-
-    // 单次 SSE 分帧：复用同一解析器完成 usage 观察、capacity shed 改写与背压控制（省去重复 SSE 缓冲解析）
-    const backpressure = createStreamBackpressure(upstream.data, res)
-    const forwardFrameSync = (frame) => {
-      const item = parseSSEEvent(frame)
-      if (item.type === 'invalid' && !responsesStreamState.terminalType) {
-        throw new Error('Invalid JSON in an upstream SSE event')
-      }
-      if (item.type === 'data') {
-        processSSEEvent(item.data)
-      }
-      if (!streamClientGone && !res.destroyed && !res.writableEnded) {
-        let rewritten = frame
-        try {
-          rewritten = bilingualizeResponsesSseFrame(rewriteCapacityShedSseFrame(frame))
-        } catch (e) {
-          console.error(e)
-        }
-        if (rewritten) {
-          const writable = writeParsedSSEFrame(req, res, rewritten, item)
-          if (rewritten.includes('"error"') || rewritten.includes('server_error')) {
-            res._responseBody = res._responseBody || rewritten.slice(0, 2000)
-          }
-          return !writable
-        }
-      }
-      return false
-    }
-
-    let streamError = null
     try {
-      for await (const chunk of upstream.data) {
-        for (const frame of sseParser.feedFrames(chunk)) {
-          if (forwardFrameSync(frame)) {
-            streamClientGone ||= !(await backpressure.waitForDrain())
-          }
-          if (responsesStreamState.terminalType) {
-            break
-          }
-        }
-        if (responsesStreamState.terminalType) {
-          break
-        }
-      }
-      if (!responsesStreamState.terminalType) {
-        for (const frame of sseParser.finishFrames()) {
-          if (forwardFrameSync(frame)) {
-            streamClientGone ||= !(await backpressure.waitForDrain())
-          }
-          if (responsesStreamState.terminalType) {
-            break
-          }
-        }
-      }
-    } catch (error) {
-      streamError = error
-      logger.error('OpenAI upstream stream failed:', summarizeErrorForLog(error))
-    } finally {
-      backpressure.dispose()
-    }
-    const hadTerminal = Boolean(responsesStreamState.terminalType)
-    const streamResult = responsesStreamState.finish(streamError)
-    req._crsProtocolTerminal = responsesStreamState.terminalType
-    req._crsUpstreamServiceTier = responsesStreamState.serviceTier
-    try {
-      if (req._crsBridgeFailure) {
-        Object.assign(streamResult, req._crsBridgeFailure, { statusCode: 502 })
-      }
-      if (!hadTerminal && streamResult.clientError && !streamClientGone && !res.destroyed) {
-        const prefix = streamResult.clientError.type === 'response.failed' ? 'event: response.failed\n' : ''
-        res.write(`${prefix}data: ${JSON.stringify(streamResult.clientError)}\n\n`)
-      }
-      req._crsUsageDetailHandled = true
-
-      // 记录使用统计
-      if (!usageReported && usageData) {
-        try {
-          const {
-            totalInputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheCreateTokens,
-            inputTokens: actualInputTokens,
-          } = normalizeOpenAITokenUsage(usageData)
-
-          // 使用响应中的真实 model，如果没有则使用请求中的 model，最后回退到默认值
-          const modelToRecord = actualModel || upstreamRequestedModel || 'gpt-4'
-
-          const streamServiceTier = resolveOpenAIServiceTier(req._crsUpstreamServiceTier, req._serviceTier)
-          const streamCosts = await apiKeyService.recordUsage(
-            apiKeyData.id,
-            buildTokenUsagePayload({
-              inputTokens: actualInputTokens, // 实际输入（不含缓存）
-              outputTokens,
-              cacheReadTokens,
-              cacheCreateTokens,
-              rawUsage: usageData,
-            }),
-            modelToRecord,
-            accountId,
-            'openai',
-            streamServiceTier,
-            createRequestDetailMeta(req, {
-              requestBody: req.body,
-              stream: true,
-              ...streamResult,
-            }),
-          )
-
-          logger.debug(
-            `Recorded OpenAI usage - Input: ${totalInputTokens}(actual:${actualInputTokens}+cached:${cacheReadTokens}), Output: ${outputTokens}, Total: ${usageData.total_tokens || totalInputTokens + outputTokens}, Model: ${modelToRecord} (actual: ${actualModel}, requested: ${upstreamRequestedModel})`,
-          )
-          usageReported = true
-
-          await applyRateLimitTracking(
-            req,
-            {
-              inputTokens: actualInputTokens,
-              outputTokens,
-              cacheCreateTokens,
-              cacheReadTokens,
-            },
-            modelToRecord,
-            'openai-stream',
-            'openai',
-            streamCosts,
-          )
-        } catch (error) {
-          logger.error('Failed to record OpenAI usage:', error)
-        }
-      } else if (!usageData) {
-        await requestDetailService.captureUnmeteredRequest(req, {
-          apiKeyId: apiKeyData.id,
-          accountId,
-          accountType: 'openai',
-          result: streamResult,
-        })
-      }
+      const observation = await forwardOpenAIStream(req, res, upstream, upstreamRequestedModel, 'responses')
+      await settle(observation)
+      const { error: rateLimitErrorData } = observation
 
       // 如果在流式响应中检测到限流
-      if (rateLimitDetected) {
+      if (isResponsesRateLimitError(rateLimitErrorData)) {
+        const resetSeconds = Number(rateLimitErrorData.resets_in_seconds)
+        const rateLimitResetsInSeconds = Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds : null
         logger.warn(`Processing rate limit for OpenAI account ${accountId} from stream`)
         await unifiedOpenAIScheduler
           .markAccountRateLimited(accountId, 'openai', sessionHash, rateLimitResetsInSeconds)
@@ -1203,7 +1003,7 @@ export const handleResponses = async (req, res) => {
             }),
           )
           .catch(() => {})
-      } else if (responsesStreamState.terminalType === 'response.completed' && !req._crsBridgeFailure) {
+      } else if (req._crsProtocolTerminal === 'response.completed' && !req._crsBridgeFailure) {
         // 流式请求成功，检查并移除限流状态
         const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
         if (isRateLimited) {
@@ -1213,7 +1013,7 @@ export const handleResponses = async (req, res) => {
       }
     } finally {
       detachUpstreamAbort()
-      if (!streamClientGone && !res.destroyed && !res.writableEnded) {
+      if (!req._crsClientGone && !res.destroyed && !res.writableEnded) {
         res.end()
       }
     }

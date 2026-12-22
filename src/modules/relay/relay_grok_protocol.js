@@ -1,4 +1,37 @@
 import crypto from 'node:crypto'
+import { extractSafeMessage } from '../../common/client_error_builder.js'
+
+const GROK_GATEWAY_MESSAGES = {
+  grok_binding_group_unavailable:
+    '绑定的 Grok 分组暂无可用资源，请联系管理员 / No resources are available in the bound Grok group. Please contact the administrator.',
+  grok_binding_dedicated_unavailable:
+    '绑定的 Grok 专属账号不可用，请联系管理员 / The dedicated Grok account is unavailable. Please contact the administrator.',
+  grok_binding_unavailable:
+    '绑定的 Grok 服务不可用，请联系管理员 / The bound Grok service is unavailable. Please contact the administrator.',
+  grok_pool_exhausted: 'Grok 暂无可用资源，请稍后重试 / No Grok resources are available. Please retry later.',
+  grok_video_task_not_found:
+    '视频任务不存在、已过期或不属于当前 API Key / The video task was not found, expired, or belongs to another API key.',
+  invalid_image_size:
+    '图片尺寸不受支持，请使用 aspect_ratio 和 resolution / Unsupported image size. Use aspect_ratio and resolution.',
+  reservation_unavailable:
+    '暂时无法预留费用，请稍后重试 / Cost reservation is temporarily unavailable. Please retry later.',
+  prepaid_balance_reserved:
+    '可用预付费余额不足，请等待正在执行的请求结算或充值 / Insufficient available prepaid balance. Wait for pending requests to settle or recharge.',
+  cost_reservation_limit_exceeded: '预留费用将超出额度限制 / The cost reservation would exceed your spending limit.',
+  400: 'Grok 请求或模型不符合当前分组配置 / The Grok request or model is not supported by the current group.',
+  402: '当前可用额度不足，请稍后重试或联系管理员 / Insufficient available quota. Retry later or contact the administrator.',
+  403: '当前 Grok 服务访问受限，请联系管理员 / Access to Grok is restricted. Please contact the administrator.',
+  404: 'Grok 绑定配置不可用，请联系管理员 / The Grok binding is unavailable. Please contact the administrator.',
+  429: 'Grok 请求频率受限，请稍后重试 / Grok rate limit reached. Please retry later.',
+}
+
+export const getGrokGatewayMessage = (error) => {
+  const { statusCode, code } = error
+  if (Object.hasOwn(GROK_GATEWAY_MESSAGES, code)) {
+    return GROK_GATEWAY_MESSAGES[code]
+  }
+  return code && statusCode < 500 ? extractSafeMessage(error.message) : GROK_GATEWAY_MESSAGES[statusCode]
+}
 
 const IMAGE_SIZE_ALIASES = {
   '256x256': '1:1',
@@ -103,8 +136,8 @@ export const isChatBridgeEligible = (body) => {
       return { ok: false, reason: `unsupported_${field}` }
     }
   }
-  if (body.functions) {
-    return { ok: false, reason: 'legacy_functions' }
+  if (body.stream_options && Object.keys(body.stream_options).some((key) => key !== 'include_usage')) {
+    return { ok: false, reason: 'unsupported_stream_options' }
   }
   if (body.tools) {
     if (!Array.isArray(body.tools)) {
@@ -386,7 +419,7 @@ export const chatToResponsesBody = (body) => {
   if (body.prompt_cache_key) {
     mapped.prompt_cache_key = body.prompt_cache_key
   }
-  for (const field of ['parallel_tool_calls', 'service_tier', 'stream_options']) {
+  for (const field of ['parallel_tool_calls', 'service_tier']) {
     if (body[field] !== undefined) {
       mapped[field] = body[field]
     }

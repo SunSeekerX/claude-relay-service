@@ -40,6 +40,31 @@ export const responsesContextScope = (req, provider) =>
     )
     .digest('hex')
 
+export const assertResponsesContextBudget = (source) => {
+  if (source.store !== false && Buffer.byteLength(JSON.stringify(source)) > LIMITS.responsesContextBytes) {
+    throw Object.assign(new Error('Responses context exceeds the storage budget; use store:false with full input'), {
+      statusCode: 413,
+    })
+  }
+}
+
+export const persistProviderResponse = async (scope, source, response) => {
+  if (source.store === false || response.status === 'failed') {
+    return
+  }
+  const { requestDetailService } = await import('./relay_request_detail_service.js')
+  const settings = await requestDetailService.getSettings()
+  await redis.saveResponsesContext(
+    scope,
+    response.id,
+    {
+      input: [...source.input, ...response.output],
+      ...(source.tools ? { tools: source.tools } : {}),
+    },
+    settings.retentionHours,
+  )
+}
+
 export const relayResponsesViaProvider = async (req, res, { provider, handle }) => {
   const originalBody = req.body
   const originalParams = req.params
@@ -101,6 +126,7 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
       statusCode: status,
       type: status < 500 ? 'invalid_request_error' : 'api_error',
       code: error.code ?? 'provider_bridge_error',
+      param: error.param,
       message:
         status < 500 && error?.message
           ? error.message
@@ -151,11 +177,7 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
     if (source.tools === undefined && parent?.tools) {
       source.tools = parent.tools
     }
-    if (source.store !== false && Buffer.byteLength(JSON.stringify(source)) > LIMITS.responsesContextBytes) {
-      throw Object.assign(new Error('Responses context exceeds the storage budget; use store:false with full input'), {
-        statusCode: 413,
-      })
-    }
+    assertResponsesContextBudget(source)
     const compact = /\/responses\/compact\/?$/.test(req.path)
     if (compact) {
       source.input.push({ role: 'user', content: compactPrompt })
@@ -164,7 +186,10 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
       delete source.tool_choice
     }
     const { request, adapter } = buildResponsesProviderRequest(source, provider)
-    const state = new ProviderResponsesState(provider, source.model, adapter)
+    // Claude 到 message_delta 才报告 schema 失败，校验前不向客户端交付可执行的工具调用。
+    const guardTools =
+      provider === 'claude' && Boolean(request.output_config?.format || request.tools?.some((tool) => tool.strict))
+    const state = new ProviderResponsesState(provider, source.model, adapter, guardTools)
     activeState = state
     const recordResult = (response) => {
       const incompleteReason = response.incomplete_details?.reason
@@ -213,22 +238,6 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
     req._crsResponsesProvider = provider
     req.params = { ...req.params, ...(provider === 'gemini' ? { modelName: source.model } : {}) }
     req._crsProtocolBridge = `openai-responses->${provider === 'claude' ? 'claude-messages' : 'gemini-generate'}`
-    const persist = async (response) => {
-      if (compact || source.store === false || response.status === 'failed') {
-        return
-      }
-      const { requestDetailService } = await import('./relay_request_detail_service.js')
-      const settings = await requestDetailService.getSettings()
-      await redis.saveResponsesContext(
-        scope,
-        state.id,
-        {
-          input: [...source.input, ...response.output],
-          ...(source.tools ? { tools: source.tools } : {}),
-        },
-        settings.retentionHours,
-      )
-    }
     const renderCompact = (response) => {
       if (response.status !== 'completed') {
         throw Object.assign(new Error('Compaction did not complete'), { statusCode: 502 })
@@ -294,7 +303,9 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
           throw nonStreamError
         }
         const { response } = nonStreamResult
-        await persist(response)
+        if (!compact) {
+          await persistProviderResponse(scope, source, response)
+        }
         restore()
         return originalJson(compact ? renderCompact(response) : response)
       }
@@ -350,7 +361,7 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
           originalWrite(sse(consume(parser.finish())))
           const { response, events } = state.finish()
           recordResult(response)
-          await persist(response)
+          await persistProviderResponse(scope, source, response)
           restore()
           return originalEnd(sse(events), 'utf8', done)
         }

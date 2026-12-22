@@ -4,6 +4,7 @@ import { logger } from '../../common/logger.js'
 import { parseWsClientMessage } from '../../common/gateway_ws_frame_sniffer.js'
 import { validateWsApiKey, acquireWsTurnConcurrency } from '../../common/gateway_ws_api_key_auth.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
+import { hasGrokChargeDetails } from '../pricing/pricing_grok_tool_pricing.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
 import { createRealtimeUsageAccumulator } from './relay_codex_realtime.js'
 import { assertModelAccess } from './relay_model_access.js'
@@ -134,6 +135,9 @@ export const createResponsesWsBilling = ({
     const meta = createRequestDetailMeta(req, {
       ...result,
       requestId,
+      upstreamResponseId: entry.responseId,
+      protocolTerminal: state.terminalType,
+      clientInterrupted: state.incompleteReason === 'interrupted',
       requestStartedAt: started,
       [PROMO_SNAPSHOT]: turn?.[PROMO_SNAPSHOT],
       firstTokenMs: turn?.firstTokenMs,
@@ -167,13 +171,7 @@ export const createResponsesWsBilling = ({
         return
       }
       const reportedTokens = hasReportedTokenUsage(entry.rawUsage)
-      const reportedGrokCost =
-        accountType === 'grok' &&
-        Boolean(
-          entry.rawUsage &&
-          ((entry.rawUsage.cost_in_usd_ticks !== undefined && entry.rawUsage.cost_in_usd_ticks !== null) ||
-            entry.rawUsage.server_side_tool_usage_details),
-        )
+      const reportedGrokCost = accountType === 'grok' && hasGrokChargeDetails(entry.rawUsage)
       if (!reportedTokens && !reportedGrokCost) {
         await requestDetailService.captureUnmeteredRequest(req, {
           apiKeyId: apiKeyData.id,
@@ -235,6 +233,9 @@ export const createResponsesWsBilling = ({
           platform: accountType,
           account: accountId,
           requestId,
+          upstreamRequestId: meta.upstreamRequestId,
+          upstreamResponseId: meta.upstreamResponseId,
+          interrupted: meta.clientInterrupted,
           keyId: apiKeyData.id,
           route: apiKeyData._relayRoute?.code ?? '默认',
           status: result.statusCode,
@@ -525,6 +526,7 @@ export const createResponsesWsBilling = ({
                 model: turn.model,
                 keyId: apiKeyData.id,
                 requestId,
+                upstreamResponseId: turn.responseId,
                 route: apiKeyData._relayRoute?.code ?? '默认',
                 durationMs: Date.now() - turn.startedAt,
                 firstTokenMs: turn.firstTokenMs,
@@ -541,6 +543,7 @@ export const createResponsesWsBilling = ({
                 accountType,
                 result: {
                   requestId,
+                  upstreamResponseId: turn.responseId,
                   requestStartedAt: turn.startedAt,
                   firstTokenMs: turn.firstTokenMs,
                   timings: { afterBodyFirstTokenMs: turn.firstTokenMs },

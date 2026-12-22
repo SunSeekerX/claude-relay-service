@@ -11,7 +11,6 @@ import bcrypt from 'bcryptjs'
 import { config } from '../config/config.js'
 import { requestResourcesConfig } from '../config/request_resources.js'
 import { relayRequestResourcesService } from './modules/relay/relay_request_resources_service.js'
-import packageJson from '../package.json' with { type: 'json' }
 import { logger } from './common/logger.js'
 import { redis } from './infra/redis.js'
 import { RedisKeys } from './infra/redis_key.js'
@@ -19,7 +18,7 @@ import { RedisLua } from './infra/redis_lua.js'
 import { pricingService } from './modules/pricing/pricing_service.js'
 import { modelPromoService, PROMO_SNAPSHOT } from './modules/pricing/pricing_model_promo_service.js'
 import { cacheMonitor } from './common/cache_monitor.js'
-import { getSafeMessage } from './common/error_sanitizer.js'
+import { getAppVersion } from './common/common_helper.js'
 import { buildGatewayClientError, writeHttpUpgradeError } from './common/client_error_builder.js'
 import * as migrations from './infra/migration_runner.js'
 import { apiRoutes } from './modules/relay/relay_api_routes.js'
@@ -91,7 +90,7 @@ import { initTranslatorRegistry } from './modules/relay/translator/relay_transla
 import { extractMultipartFormField } from './modules/relay/relay_multipart_form_field.js'
 import { registerGracefulRestartHandler } from './modules/system_update/system_update_lifecycle.js'
 
-const pkgVersion = packageJson.version
+const appVersion = getAppVersion()
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -272,11 +271,6 @@ export class Application {
         }),
       )
 
-      // 全局速率限制（仅在生产环境启用）
-      if (env.NODE_ENV === 'production') {
-        this.app.use(authMod.globalRateLimit)
-      }
-
       // 请求大小限制
       this.app.use(authMod.requestSizeLimit)
 
@@ -376,16 +370,6 @@ export class Application {
       })
       this.app.use(authMod.securityMiddleware)
 
-      // 请求明细在启用时保存完整 JSON 响应快照；敏感字段由 request_detail_helper 统一脱敏。
-      this.app.use((req, res, next) => {
-        const originalJson = res.json.bind(res)
-        res.json = (body) => {
-          req._crsResponseBody = body
-          return originalJson(body)
-        }
-        next()
-      })
-
       // 信任代理
       if (config.server.trustProxy) {
         this.app.set('trust proxy', 1)
@@ -453,6 +437,7 @@ export class Application {
       }
 
       // 路由
+      this._setupHttpMonitoringRoutes()
       this.app.use('/r/:routeCode', namedRoutes)
       this.app.use('/api', apiRoutes)
       this.app.use('/api', unifiedRoutes) //统一智能路由（支持 /v1/chat/completions 等）
@@ -507,91 +492,6 @@ export class Application {
         res.redirect('/admin-next/api-stats')
       })
 
-      // 增强的健康检查端点
-      this.app.get('/health', async (req, res) => {
-        try {
-          const timer = logger.timer('health-check')
-
-          // 检查各个组件健康状态
-          const [redisHealth, loggerHealth] = await Promise.all([this.checkRedisHealth(), this.checkLoggerHealth()])
-
-          const memory = process.memoryUsage()
-
-          // 获取版本号：优先使用环境变量，其次VERSION文件，再次package.json，最后使用默认值
-          let version = env.APP_VERSION || env.VERSION
-          if (!version) {
-            try {
-              const versionFile = path.join(__dirname, '..', 'VERSION')
-              if (fs.existsSync(versionFile)) {
-                version = fs.readFileSync(versionFile, 'utf8').trim()
-              }
-            } catch (error) {
-              // 忽略错误，继续尝试其他方式
-            }
-          }
-          if (!version) {
-            try {
-              version = pkgVersion
-            } catch (error) {
-              version = '1.0.0'
-            }
-          }
-
-          const health = {
-            status: 'healthy',
-            service: 'claude-relay-service',
-            version,
-            runtime: {
-              source: selfUpdateConfig.activeSource,
-              version,
-              imageVersion: selfUpdateConfig.imageVersion,
-              managed: selfUpdateConfig.supervisorManaged,
-            },
-            timestamp: new Date().toISOString(),
-            uptime: process.uptime(),
-            requestResources: this.requestResources.status(),
-            memory: {
-              used: `${Math.round(memory.heapUsed / 1024 / 1024)}MB`,
-              total: `${Math.round(memory.heapTotal / 1024 / 1024)}MB`,
-              external: `${Math.round(memory.external / 1024 / 1024)}MB`,
-            },
-            components: {
-              redis: redisHealth,
-              logger: loggerHealth,
-            },
-            stats: logger.getStats(),
-          }
-
-          timer.end('completed')
-          res.json(health)
-        } catch (error) {
-          logger.error('Health check failed:', { error: error.message, stack: error.stack })
-          res.status(503).json({
-            status: 'unhealthy',
-            error: getSafeMessage(error),
-            timestamp: new Date().toISOString(),
-          })
-        }
-      })
-
-      // 指标端点
-      this.app.get('/metrics', async (req, res) => {
-        try {
-          const stats = await redis.getSystemStats()
-          const metrics = {
-            ...stats,
-            uptime: process.uptime(),
-            memory: process.memoryUsage(),
-            timestamp: new Date().toISOString(),
-          }
-
-          res.json(metrics)
-        } catch (error) {
-          logger.error('Metrics collection failed:', error)
-          res.status(500).json({ error: 'Failed to collect metrics' })
-        }
-      })
-
       // 404：管理面 code/msg；中转/其它面输出标准协议 error 信封，禁止给协议客户端套管理信封
       this.app.use('/{*splat}', (req, res) => {
         const requestPath = (req.originalUrl || '').split('?')[0]
@@ -629,6 +529,41 @@ export class Application {
       logger.error('Application initialization failed:', error)
       throw error
     }
+  }
+
+  _setupHttpMonitoringRoutes() {
+    // DEC_20261222_200927 健康检查公开存活和升级信息，详细指标仅管理员可读。
+    this.app.get(
+      ['/health', '/api/health', '/claude/health', '/antigravity/api/health', '/gemini-cli/api/health'],
+      async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store')
+        try {
+          await redis.getClientSafe().ping()
+          res.json({ status: 'healthy', version: appVersion, uptime: process.uptime() })
+        } catch (error) {
+          logger.error('Health check failed', { error, requestId: req.requestId })
+          res.status(503).json({ status: 'unhealthy' })
+        }
+      },
+    )
+
+    this.app.get('/metrics', authMod.authenticateAdmin, async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store')
+      try {
+        const stats = await redis.getSystemStats()
+        res.json({
+          ...stats,
+          uptime: process.uptime(),
+          memory: process.memoryUsage(),
+          requestResources: this.requestResources.status(),
+          stats: logger.getStats(),
+          timestamp: new Date().toISOString(),
+        })
+      } catch (error) {
+        logger.error('Metrics collection failed', { error, requestId: req.requestId })
+        res.status(500).json({ error: 'Failed to collect metrics' })
+      }
+    })
   }
 
   // 初始化管理员凭据（总是从 init.json 加载，确保数据一致性）
@@ -713,43 +648,6 @@ export class Application {
     } catch (error) {
       // 清理失败不应阻止服务启动
       logger.error('Failed to cleanup invalid sessions:', error.message)
-    }
-  }
-
-  // Redis健康检查
-  async checkRedisHealth() {
-    try {
-      const start = Date.now()
-      await redis.getClient().ping()
-      const latency = Date.now() - start
-
-      return {
-        status: 'healthy',
-        connected: redis.isConnected,
-        latency: `${latency}ms`,
-      }
-    } catch (error) {
-      return {
-        status: 'unhealthy',
-        connected: false,
-        error: error.message,
-      }
-    }
-  }
-
-  // Logger健康检查
-  async checkLoggerHealth() {
-    try {
-      const health = logger.healthCheck()
-      return {
-        status: health.healthy ? 'healthy' : 'unhealthy',
-        ...health,
-      }
-    } catch (error) {
-      return {
-        status: 'unhealthy',
-        error: error.message,
-      }
     }
   }
 
@@ -1371,7 +1269,7 @@ export class Application {
         formatStartupSummary({
           bindHost: config.server.host,
           port: this.server.address().port,
-          version: pkgVersion,
+          version: appVersion,
           pid: process.pid,
           environment: config.server.nodeEnv,
           durationMs,

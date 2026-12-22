@@ -15,6 +15,8 @@ import {
   writeUpstreamHttpUpgradeError,
   bilingualizeResponsesErrorEvent,
   bilingualizeResponsesSseFrame,
+  toClientWebSocketEvent,
+  rewriteUpstreamWebSocketText,
 } from '../src/common/client_error_builder.js'
 import { ResponsesStreamState } from '../src/modules/relay/relay_responses_stream_state.js'
 
@@ -267,6 +269,123 @@ describe('clientErrorBuilder 纯函数', () => {
   })
 
   describe('buildGatewayClientError & WebSocket / Responses SSE 双语协议契约', () => {
+    it.each(['context_length_exceeded', 'previous_response_not_found', 'invalid_image', 'cyber_policy'])(
+      'WS 与响应失败事件缺少 HTTP 状态时仍保留 %s，计费观察的事件保持不变',
+      (code) => {
+        const error = { code, message: 'Invalid request [account/a1] https://channel.example Bearer abcdef1234567890' }
+        const event = {
+          type: 'response.failed',
+          sequence_number: 3,
+          stream_id: 's',
+          response: { id: 'r', status: 'failed', error },
+        }
+        const result = toClientWebSocketEvent(event)
+        expect(result).toMatchObject({
+          type: 'response.failed',
+          sequence_number: 3,
+          stream_id: 's',
+          response: { id: 'r', status: 'failed', error: { code } },
+        })
+        expect(isBilingualMessage(result.response.error.message)).toBe(true)
+        expect(JSON.stringify(result)).not.toMatch(/account\/a1|channel\.example|abcdef1234567890/)
+        expect(event.response.error.message).toContain('channel.example')
+      },
+    )
+
+    it('WS 隐藏未知故障原文和凭证，保留请求 ID、事件关联与退避信息', () => {
+      const event = {
+        type: 'error',
+        stream_id: 's1',
+        message: 'internal raw',
+        msg: 'internal alias',
+        headers: { 'X-Request-Id': 'req_1', Authorization: 'secret' },
+        error: {
+          code: 'private_account_1',
+          msg: 'raw detail',
+          event_id: 'evt_1',
+          headers: { 'Retry-After': '15', cookie: 'secret' },
+        },
+      }
+      const result = JSON.parse(rewriteUpstreamWebSocketText(JSON.stringify(event)))
+      expect(result).toMatchObject({
+        type: 'error',
+        status: 502,
+        request_id: 'req_1',
+        stream_id: 's1',
+        headers: { 'retry-after': '15' },
+        error: { code: 'upstream_error', event_id: 'evt_1' },
+      })
+      expect(isBilingualMessage(result.error.message)).toBe(true)
+      expect(JSON.stringify(result)).not.toMatch(/internal|private_account|raw detail|secret/)
+      const flat = toClientWebSocketEvent({ type: 'error', message: 'private billing info' }, 'req_2')
+      expect(flat).toMatchObject({ type: 'error', code: 'upstream_error', request_id: 'req_2' })
+      expect(flat.message).toBe(result.error.message)
+      const normal = '{ "type": "response.output_text.delta", "delta": "error" }'
+      expect(rewriteUpstreamWebSocketText(normal)).toBe(normal)
+    })
+
+    it('Realtime 保留 response.done 失败位置、用量和转写片段索引', () => {
+      const failure = {
+        type: 'response.done',
+        event_id: 'evt_1',
+        response: {
+          id: 'resp_1',
+          status: 'failed',
+          status_details: { type: 'failed', error: { type: 'server_error', message: 'private channel' } },
+          usage: { total_tokens: 12 },
+        },
+      }
+      const result = JSON.parse(rewriteUpstreamWebSocketText(JSON.stringify(failure)))
+      expect(result).toMatchObject({
+        type: 'response.done',
+        event_id: 'evt_1',
+        response: {
+          status: 'failed',
+          status_details: { type: 'failed', error: { message: expect.stringContaining(' / ') } },
+          usage: failure.response.usage,
+        },
+      })
+      expect(result.response.error).toBeUndefined()
+      expect(JSON.stringify(result)).not.toContain('private channel')
+      const transcription = toClientWebSocketEvent({
+        type: 'conversation.item.input_audio_transcription.failed',
+        item_id: 'item_2',
+        content_index: 0,
+        error: { code: 'invalid_value', message: 'Unsupported input xai-abcdefghijklmnop' },
+      })
+      expect(transcription).toMatchObject({ item_id: 'item_2', content_index: 0, error: { code: 'invalid_value' } })
+      expect(transcription.error.message).not.toContain('xai-')
+    })
+
+    it('WS 保留限流冷却、重连和会话策略语义，隐藏上游凭据拒绝', () => {
+      expect(
+        toClientWebSocketEvent({
+          type: 'error',
+          error: { code: 'rate_limit_exceeded', resets_in_seconds: 20 },
+        }),
+      ).toMatchObject({ status: 429, error: { code: 'rate_limit_exceeded', resets_in_seconds: 20 } })
+      expect(
+        toClientWebSocketEvent({
+          type: 'error',
+          error: { code: 'websocket_connection_limit_reached' },
+        }).error.code,
+      ).toBe('websocket_connection_limit_reached')
+      expect(
+        toClientWebSocketEvent({
+          type: 'error',
+          status_code: 403,
+          error: { code: 'session_blocked_by_cyber_policy' },
+        }),
+      ).toMatchObject({ status: 403, error: { code: 'session_blocked_by_cyber_policy' } })
+      const denied = toClientWebSocketEvent({
+        type: 'error',
+        status_code: 403,
+        error: { code: 'invalid_api_key', message: 'account locked' },
+      })
+      expect(denied.status).toBe(502)
+      expect(JSON.stringify(denied)).not.toMatch(/invalid_api_key|account locked/)
+    })
+
     it('保留网关真实 HTTP 401/403/503 状态码（绝不转换成 502），按路径输出 OpenAI / Claude / Gemini 标准信封', () => {
       expect(resolveClientProtocol({ originalUrl: '/openai/responses' })).toBe('openai')
       expect(resolveClientProtocol({ originalUrl: '/gemini/v1/responses' })).toBe('openai')

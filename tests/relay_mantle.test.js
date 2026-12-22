@@ -10,6 +10,36 @@ jest.unstable_mockModule('../src/modules/proxy/proxy_resolver.js', () => ({
 const { buildMantleRequest, relayBedrockMantle } = await import('../src/modules/relay/relay_bedrock_mantle.js')
 
 const account = { region: 'us-east-1', credentialType: 'bearer_token', bearerToken: 'fixture' }
+test.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+  'Bedrock uses the global profile and preserves effort for %s',
+  async (model) => {
+    const { bedrockRelayService } = await import('../src/modules/relay/relay_bedrock_relay_service.js')
+    const id = bedrockRelayService._mapToBedrockModel(model)
+    expect(id).toBe(`global.anthropic.${model}`)
+    const payload = bedrockRelayService._convertToBedrockFormat(
+      {
+        model,
+        messages: [],
+        temperature: 0,
+        top_p: 0.5,
+        top_k: 2,
+        thinking: { type: 'enabled', budget_tokens: 8192 },
+        output_config: { effort: 'xhigh' },
+      },
+      id,
+    )
+    expect(payload.thinking).toEqual({ type: 'adaptive' })
+    expect(payload.output_config).toEqual({ effort: 'xhigh' })
+    for (const field of ['temperature', 'top_p', 'top_k']) {
+      expect(payload).not.toHaveProperty(field)
+    }
+    await expect(
+      bedrockRelayService._assertModelAccess({ tool_choice: { type: 'any' } }, { defaultModel: id }, {}),
+    ).rejects.toMatchObject({ statusCode: 400, param: 'tool_choice' })
+    expect(axios).not.toHaveBeenCalled()
+  },
+)
+
 test('Mantle uses the Messages body and header without InvokeModel mutations', async () => {
   const input = {
     model: 'anthropic.claude-fable-5-2',

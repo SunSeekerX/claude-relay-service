@@ -233,6 +233,7 @@
                     class="whitespace-nowrap px-4 py-3 text-sm text-yellow-600 dark:text-yellow-400"
                   >
                     {{ record.costFormatted || formatCost(record.cost) }}
+                    <span v-if="record.tokenCountEstimate" title="按可见内容估算，未计缓存折扣">估算</span>
                   </td>
                 </tr></VirtualTableRows>
             </table>
@@ -274,6 +275,7 @@
                 <div>总 Token：{{ formatNumber(record.totalTokens) }}</div>
                 <div class="text-yellow-600 dark:text-yellow-400">
                   费用：{{ record.costFormatted || formatCost(record.cost) }}
+                  <span v-if="record.tokenCountEstimate" title="按可见内容估算，未计缓存折扣">估算</span>
                 </div>
               </div>
             </div>
@@ -607,7 +609,8 @@ const exportCsv = async () => {
       '缓存创建Token',
       '缓存读取Token',
       '总Token',
-      '费用'
+      '费用',
+      '用量估算'
     )
 
     const csvRows = [headers.join(',')]
@@ -623,7 +626,8 @@ const exportCsv = async () => {
         record.cacheCreateTokens || 0,
         record.cacheReadTokens || 0,
         record.totalTokens || 0,
-        record.costFormatted || formatCost(record.cost)
+        record.costFormatted || formatCost(record.cost),
+        record.tokenCountEstimate ? '是' : ''
       )
       csvRows.push(row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
     })

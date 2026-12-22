@@ -69,7 +69,7 @@ jest.unstable_mockModule('../src/modules/proxy/proxy_resolver.js', () => ({
 const catalog = await import('../src/modules/relay/relay_ops_catalog.js')
 const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
 const { simulateRelayRoute } = await import('../src/modules/relay/relay_ops_simulation.js')
-const { evaluateHealth } = await import('../src/modules/relay/relay_ops_service.js')
+const { evaluateHealth, loadOpsFeed } = await import('../src/modules/relay/relay_ops_service.js')
 const args = { type: 'openai-responses', id: 'fixture' }
 beforeEach(() => {
   account = {
@@ -92,6 +92,37 @@ beforeEach(() => {
   pricingService.pricingData = { example: { ...price } }
   jest.clearAllMocks()
   opsBuffer.drain()
+})
+
+test('separates post-output unmetered failures without duplicating incidents or polluting other models', async () => {
+  const buf = createOpsBuffer()
+  const base = {
+    model: 'sol',
+    platform: 'openai-responses',
+    status: 200,
+    relayStatus: 502,
+    stream: true,
+    terminal: 'response.failed',
+    code: 'stream_timeout',
+    firstTokenMs: 0,
+    hasUsage: false,
+  }
+  buf.observe({ ...base, requestId: 'req-a', upstreamRequestId: 'http-a', upstreamResponseId: 'resp_a' })
+  buf.observe({ ...base, firstTokenMs: null })
+  buf.observe({ ...base, model: 'other', hasUsage: true })
+  const { buckets, feeds } = buf.drain()
+  expect(feeds.incidents).toHaveLength(3)
+  const rows = [...buckets.values()].flatMap((row) => [...row])
+  const health = aggregateHealth([{ slot: 0, rows }], 60000, { group: 'model' })
+  expect(health.total).toMatchObject({ broken: 3, unmeteredFailures: 1 })
+  expect(health.rows.find((row) => row.model === 'sol')).toMatchObject({ broken: 2, unmeteredFailures: 1 })
+  redis.getRelayOpsFeed = async () => feeds.incidents
+  redis.getRelayOpsDetailIds = async () => new Set(['req-a'])
+  for (const search of ['resp_a', 'http-a']) {
+    const feed = await loadOpsFeed({ category: 'unmetered', search })
+    expect(feed.total).toBe(1)
+    expect(feed.rows[0]).toMatchObject({ requestId: 'req-a', hasDetail: true, unmeteredFailure: true })
+  }
 })
 afterEach(() => jest.restoreAllMocks())
 

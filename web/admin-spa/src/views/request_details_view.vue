@@ -150,7 +150,7 @@
                       <input
                         v-model="filters.keyword"
                         class="toolbar-search-input pr-8"
-                        placeholder="搜索 Request ID / API Key / 账户 / 模型 / 接口"
+                        placeholder="请求或响应 ID、Key、账户、模型"
                         type="text"
                       />
                       <button
@@ -391,12 +391,13 @@
                       {{ shortId(record.requestId) }}
                     </div>
                     <div
-                      v-if="record.upstreamRequestId"
+                      v-for="[label, id] in upstreamIds(record)"
+                      :key="label"
                       class="cursor-pointer whitespace-nowrap text-sm text-gray-400 hover:text-blue-500"
-                      :title="`点击复制上游ID：${record.upstreamRequestId}`"
-                      @click="copyField(record.upstreamRequestId, '上游ID')"
+                      :title="`点击复制${label} ${id}`"
+                      @click="copyField(id, label)"
                     >
-                      上游 {{ shortId(record.upstreamRequestId) }}
+                      {{ label }} {{ shortId(id) }}
                     </div>
                     <div
                       v-if="record.errorMessage"
@@ -497,7 +498,7 @@
                   </td>
                   <td class="table-cell align-top">
                     <div class="font-semibold text-amber-600 dark:text-amber-400">
-                      {{ formatCost(record.cost) }}
+                      {{ formatCost(record.cost) }} {{ meteringLabel(record) }}
                       <span
                         v-if="tierChange(record) || formatServiceTier(record.serviceTier)"
                         class="ml-1 inline-flex rounded-full px-1.5 py-0.5 text-sm font-medium"
@@ -551,12 +552,6 @@
                       >· {{ formatReasoning(record.reasoningDisplay) }}</span
                     >
                   </p>
-                  <p
-                    class="cursor-pointer text-sm text-gray-500 dark:text-gray-400"
-                    @click="copyText(record.requestId, 'Request ID')"
-                  >
-                    {{ formatDate(record.timestamp) }} · {{ shortId(record.requestId) }}
-                  </p>
                 </div>
                 <div class="flex shrink-0 flex-col items-end gap-1">
                   <span
@@ -567,7 +562,7 @@
                     {{ formatStatusCode(record.statusCode) }}
                   </span>
                   <p class="text-sm font-semibold text-amber-600 dark:text-amber-400">
-                    {{ formatCost(record.cost) }}
+                    {{ formatCost(record.cost) }} {{ meteringLabel(record) }}
                     <span
                       v-if="tierChange(record) || formatServiceTier(record.serviceTier)"
                       class="ml-1 inline-flex rounded-full px-1.5 py-0.5 text-sm font-medium"
@@ -602,6 +597,20 @@
                   </button>
                 </div>
               </div>
+              <p
+                class="mt-1 cursor-pointer whitespace-nowrap text-sm text-gray-500 dark:text-gray-400"
+                @click="copyText(record.requestId, 'Request ID')"
+              >
+                {{ formatDate(record.timestamp) }} · {{ shortId(record.requestId) }}
+              </p>
+              <p
+                v-for="[label, id] in upstreamIds(record)"
+                :key="label"
+                class="cursor-pointer whitespace-nowrap text-sm text-gray-500 dark:text-gray-400"
+                @click="copyText(id, label)"
+              >
+                {{ label }} {{ shortId(id) }}
+              </p>
               <p
                 class="mt-1 cursor-pointer truncate text-sm text-gray-600 hover:text-blue-600 dark:text-gray-300"
                 @click="copyText(record.apiKeyName || record.apiKeyId, 'API Key')"
@@ -657,6 +666,8 @@ import dayjs from 'dayjs'
 import { useRouter } from 'vue-router'
 import {
   formatServiceTier,
+  meteringLabel,
+  upstreamIds,
   serviceTierClass,
   tierChange,
   timingFields
@@ -1045,7 +1056,9 @@ const exportCsv = async () => {
     const headers = [
       '统计时间',
       'Request ID',
-      '上游ID',
+      '上游请求 ID',
+      '上游响应 ID',
+      '计量说明',
       '状态码',
       '结果',
       '错误码',
@@ -1090,6 +1103,8 @@ const exportCsv = async () => {
         formatDate(record.timestamp),
         record.requestId || '',
         record.upstreamRequestId || '',
+        record.upstreamResponseId || '',
+        meteringLabel(record),
         statusCode,
         resultLabel,
         record.errorCode || '',

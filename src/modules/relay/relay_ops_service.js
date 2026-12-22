@@ -188,7 +188,9 @@ export const loadOpsFeed = async (query) => {
       if (!matchesOps(item, filters)) {
         continue
       }
-      if (query.category && item.category !== query.category) {
+      if (
+        query.category === 'unmetered' ? !item.unmeteredFailure : query.category && item.category !== query.category
+      ) {
         continue
       }
       if (
@@ -196,6 +198,8 @@ export const loadOpsFeed = async (query) => {
         ![
           item.model,
           item.requestId,
+          item.upstreamRequestId,
+          item.upstreamResponseId,
           item.reason,
           item.platform,
           item.account,
@@ -271,6 +275,8 @@ export const evaluateHealth = async (rows, settings) => {
       firstChecked: row.firstChecked,
       firstOver: row.firstOver,
       total: row.total,
+      broken: row.broken,
+      unmeteredFailures: row.unmeteredFailures,
       recovered: !degraded,
     }
     opsBuffer.enqueue('incidents', event)
@@ -283,7 +289,10 @@ export const evaluateHealth = async (rows, settings) => {
         recovered ? 'recovery' : 'health',
         changes
           .slice(0, 8)
-          .map((row) => `${row.model} · ${row.reason}`)
+          .map((row) => {
+            const detail = row.broken ? `，流内失败 ${row.broken} 次，其中输出后未计量 ${row.unmeteredFailures} 次` : ''
+            return `${row.model} · ${row.reason}${detail}`
+          })
           .join('，'),
         settings,
       )

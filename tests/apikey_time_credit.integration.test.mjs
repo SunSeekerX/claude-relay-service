@@ -80,6 +80,46 @@ describe('时间卡累计、首次激活与撤销：隔离 Redis 事务', { skip
   }
   const redeem = (card, key) => quotaCardService.redeemCard(card.code, key.id, null, 'fixture')
 
+  test('过期 Key 并发自助续期只生效一次，额度卡核销、撤销和回收站恢复不截短长期有效期', async () => {
+    const { selfRenewApiKey } = await import('../src/modules/apikey/apikey_self_renewal_service.js')
+    const { apiKeySelfRenewalSettingsService: settings } =
+      await import('../src/modules/apikey/apikey_self_renewal_settings_service.js')
+    const key = await seedKey({
+      expirationMode: 'fixed', isActivated: 'true', expiresAt: new Date(Date.now() - DAY_MS).toISOString(),
+    })
+    const renew = () => selfRenewApiKey({ apiKey: key.secret, actor: { kind: 'key', ip: '127.0.0.1' } })
+    await assert.rejects(renew(), { statusCode: 403 })
+    const policy = { enabled: true, renewalDays: 400, cooldownDays: 7, maxExpiryDays: 1000 }
+    await settings.saveSettings(policy, 'fixture')
+    const attempts = await Promise.allSettled(Array.from({ length: 6 }, renew))
+    const wins = attempts.filter((item) => item.status === 'fulfilled')
+    assert.equal(wins.length, 1)
+    assert.equal(attempts.filter((item) => item.reason?.statusCode === 429).length, 5)
+    const { expireAfter, lastSelfRenewalAt } = wins[0].value
+    assert.equal(Date.parse(expireAfter) - Date.parse(lastSelfRenewalAt), 400 * DAY_MS)
+    const checkExpiry = async () => {
+      assert.equal((await redis.getApiKey(key.id)).expiresAt, expireAfter)
+      const ttl = await client.ttl(RedisKeys.apiKey.byId(key.id))
+      assert.ok(Math.abs(ttl - 430 * 86400) < 10, 'expected a 30-day retention period after expiry')
+    }
+    await checkExpiry()
+    const card = await seedCard({ type: 'quota', quotaAmount: '10', timeAmount: '0' })
+    const redemption = await redeem(card, key)
+    await checkExpiry()
+    await quotaCardService.revokeRedemption(redemption.redemptionId, 'admin')
+    await checkExpiry()
+    await apiKeyService.deleteApiKey(key.id)
+    await apiKeyService.restoreApiKey(key.id)
+    await checkExpiry()
+    assert.equal((await apiKeyService.validateApiKey(key.secret)).valid, true)
+    await assert.rejects(renew(), { statusCode: 429 })
+    await settings.saveSettings({ ...policy, cooldownDays: 0, maxExpiryDays: 450 }, 'fixture')
+    const second = await renew()
+    assert.equal(second.truncated, true)
+    assert.equal(Date.parse(second.expireAfter) - Date.parse(second.lastSelfRenewalAt), 450 * DAY_MS)
+    assert.equal(await client.exists(RedisKeys.apiKey.selfRenewalCooldown(key.id)), 0)
+  })
+
   test('30 天未激活 Key 加 7 天得到 37 天；撤销和重复撤销不损失原时长', async () => {
     const key = await seedKey(), card = await seedCard()
     const result = await redeem(card, key)

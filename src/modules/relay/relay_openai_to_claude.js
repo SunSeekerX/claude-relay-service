@@ -1,6 +1,9 @@
 import { parseLosslessJson } from '../../common/lossless_json.js'
 import { logger } from '../../common/logger.js'
 import { parseSSEEvent } from './relay_sse_parser.js'
+import { claudeSchemaFailure } from './relay_claude_stream_state.js'
+import { responsesTextToClaudeOutputConfig } from './translator/relay_translator_response_format.js'
+import { LIMITS } from '../../infra/redis_key.js'
 import * as thinkingMap from './translator/relay_translator_thinking.js'
 /**
  * OpenAI 到 Claude 格式转换服务
@@ -14,6 +17,8 @@ class OpenAIToClaudeConverter {
     this.stopReasonMapping = {
       end_turn: 'stop',
       max_tokens: 'length',
+      model_context_window_exceeded: 'length',
+      refusal: 'content_filter',
       stop_sequence: 'stop',
       tool_use: 'tool_calls',
     }
@@ -44,7 +49,6 @@ class OpenAIToClaudeConverter {
       // Xcode 系统提示词
       claudeRequest.system = systemMessage
       logger.info(`Xcode request detected, using Xcode system prompt (${systemMessage.length} chars)`)
-      logger.debug(`System prompt preview: ${systemMessage.substring(0, 150)}...`)
     } else {
       // 使用 Claude Code 默认系统提示词
       claudeRequest.system = claudeCodeSystemMessage
@@ -64,8 +68,18 @@ class OpenAIToClaudeConverter {
       }
     }
 
+    const format = openaiRequest.response_format
+    const output = responsesTextToClaudeOutputConfig({
+      format: format?.type === 'json_schema' ? { type: format.type, schema: format.json_schema?.schema } : format,
+    })
+    if (output) {
+      claudeRequest.output_config = output
+    }
+
     // reasoning_effort / 模型后缀 → Claude thinking + output_config.effort
     this._applyThinkingFromOpenAI(claudeRequest, openaiRequest)
+    thinkingMap.rejectForcedClaudeToolChoice(claudeRequest.model, openaiRequest.tool_choice)
+    thinkingMap.normalizeClaudeRequestForModel(claudeRequest, claudeRequest.model)
 
     // thinking 开启时采样参数冲突处理；forced tool_choice 时剥离 thinking
     if (thinkingMap.isThinkingEnabled(claudeRequest.thinking)) {
@@ -120,7 +134,6 @@ class OpenAIToClaudeConverter {
     }
     if (suffix.forceOff) {
       claudeRequest.thinking = { type: 'disabled' }
-      thinkingMap.normalizeClaudeThinkingForModel(claudeRequest, claudeRequest.model)
       return
     }
 
@@ -152,7 +165,6 @@ class OpenAIToClaudeConverter {
     if (Number.isFinite(suffix.budget) && claudeRequest.thinking?.type === 'enabled') {
       claudeRequest.thinking.budget_tokens = suffix.budget
     }
-    thinkingMap.normalizeClaudeThinkingForModel(claudeRequest, claudeRequest.model)
   }
 
   /**
@@ -162,6 +174,9 @@ class OpenAIToClaudeConverter {
    * @returns {Object} OpenAI 格式的响应
    */
   convertResponse(claudeResponse, requestModel) {
+    if (claudeResponse.stop_reason === 'schema_enforcement_failed') {
+      return { error: claudeSchemaFailure }
+    }
     const timestamp = Math.floor(Date.now() / 1000)
 
     const openaiResponse = {
@@ -195,43 +210,65 @@ class OpenAIToClaudeConverter {
    * @param {String} sessionId - 会话ID
    * @returns {String} OpenAI 格式的 SSE 数据块
    */
-  convertStreamChunk(chunk, requestModel, sessionId) {
-    if (!chunk || chunk.trim() === '') {
-      return ''
-    }
-
+  convertStreamChunk(chunk, requestModel, sessionId, { includeUsage = false, guardTools = false } = {}) {
     const frames = chunk.split(/\r\n\r\n|\r\n\n|\n\r\n|\n\n|\r\r/)
-    const convertedChunks = []
-    let hasMessageStop = false
-    const streamState = this.streamUsage.get(sessionId) ?? { input: 0, cacheRead: 0, cacheCreate: 0 }
-    this.streamUsage.set(sessionId, streamState)
-
+    const chunks = []
+    const state = this.streamUsage.get(sessionId) ?? { input: 0, cacheRead: 0, cacheCreate: 0 }
+    this.streamUsage.set(sessionId, state)
     for (const frame of frames) {
       const event = parseSSEEvent(frame)
-      if (event.type === 'done') {
-        convertedChunks.push('data: [DONE]\n\n')
+      if (event.type === 'done' || event.data?.type === 'message_stop') {
+        if (!state.failed) {
+          if (state.usageChunk) {
+            chunks.push(`data: ${JSON.stringify(state.usageChunk)}\n\n`)
+          }
+          chunks.push('data: [DONE]\n\n')
+        }
+        this.streamUsage.delete(sessionId)
+        break
+      }
+      if (event.type !== 'data' || state.failed) {
         continue
       }
-      if (event.type !== 'data') {
+      const { data } = event
+      const converted = this._convertStreamEvent(data, requestModel, sessionId, state)
+      if (!converted) {
         continue
       }
-      const claudeEvent = event.data
-      if (claudeEvent.type === 'message_stop') {
-        hasMessageStop = true
+      if (converted.error) {
+        state.failed = true
+      } else {
+        const choice = converted.choices[0]
+        if (guardTools && choice.delta.tool_calls) {
+          const [call] = choice.delta.tool_calls
+          state.tools ??= new Map()
+          if (call.id) {
+            state.tools.set(call.index, call)
+          } else {
+            const args = call.function.arguments
+            state.toolBytes = (state.toolBytes ?? 0) + Buffer.byteLength(args)
+            if (state.toolBytes > LIMITS.responsesContextBytes) {
+              throw new Error('Tool arguments exceed the bridge resource budget')
+            }
+            state.tools.get(call.index).function.arguments += args
+          }
+          continue
+        }
+        if (choice.finish_reason === 'tool_calls' && state.tools) {
+          choice.delta.tool_calls = [...state.tools.values()]
+        }
+        if (includeUsage) {
+          if (converted.usage) {
+            state.usageChunk = { ...converted, choices: [] }
+          }
+          converted.usage = null
+        } else {
+          delete converted.usage
+        }
       }
-      const openaiChunk = this._convertStreamEvent(claudeEvent, requestModel, sessionId, streamState)
-      if (openaiChunk) {
-        convertedChunks.push(`data: ${JSON.stringify(openaiChunk)}\n\n`)
-      }
+      chunks.push(`data: ${JSON.stringify(converted)}\n\n`)
     }
-
-    // 如果收到 message_stop 事件，添加 [DONE] 标记
-    if (hasMessageStop) {
-      convertedChunks.push('data: [DONE]\n\n')
-      this.streamUsage.delete(sessionId)
-    }
-
-    return convertedChunks.join('')
+    return chunks.join('')
   }
 
   /**
@@ -410,6 +447,7 @@ class OpenAIToClaudeConverter {
           name: tool.function.name,
           description: tool.function.description,
           input_schema: tool.function.parameters,
+          ...(tool.function.strict === true && { strict: true }),
         }
       }
       return tool
@@ -636,6 +674,9 @@ class OpenAIToClaudeConverter {
         ]
       }
     } else if (event.type === 'message_delta' && event.delta) {
+      if (event.delta.stop_reason === 'schema_enforcement_failed') {
+        return { error: claudeSchemaFailure }
+      }
       if (event.delta.stop_reason) {
         baseChunk.choices[0].finish_reason = this._mapStopReason(event.delta.stop_reason)
       }
@@ -649,9 +690,6 @@ class OpenAIToClaudeConverter {
           cache_creation_input_tokens: streamState.cacheCreate,
         })
       }
-    } else if (event.type === 'message_stop') {
-      // message_stop 事件不需要返回 chunk，[DONE] 标记会在 convertStreamChunk 中添加
-      return null
     } else if (event.type === 'error') {
       return { error: event.error || { type: 'server_error', message: 'Upstream stream error' } }
     } else {

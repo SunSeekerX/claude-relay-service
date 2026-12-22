@@ -3645,28 +3645,6 @@ class ClaudeRelayService {
     }
   }
 
-  // 健康检查
-  async healthCheck() {
-    try {
-      const accounts = await claudeAccountService.getAllAccounts()
-      const activeAccounts = accounts.filter((acc) => acc.isActive && acc.status === 'active')
-
-      return {
-        healthy: activeAccounts.length > 0,
-        activeAccounts: activeAccounts.length,
-        totalAccounts: accounts.length,
-        timestamp: new Date().toISOString(),
-      }
-    } catch (error) {
-      logger.error('Health check failed:', error)
-      return {
-        healthy: false,
-        error: error.message,
-        timestamp: new Date().toISOString(),
-      }
-    }
-  }
-
   // 判断账户是否应该在 403 错误时进行重试
   // 仅 claude-official 类型账户（OAuth 或 Setup Token 授权）需要重试
   // 上游错误脱敏：客户端 SSE / 错误历史共用，禁止 URL/账户/凭证原文

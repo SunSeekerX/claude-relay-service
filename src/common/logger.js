@@ -648,17 +648,6 @@ logger.resetStats = () => {
   logger.stats.warnings = 0
 }
 
-// 健康检查
-logger.healthCheck = () => {
-  try {
-    const testMessage = 'Logger health check'
-    logger.debug(testMessage)
-    return { healthy: true, timestamp: new Date().toISOString() }
-  } catch (error) {
-    return { healthy: false, error: error.message, timestamp: new Date().toISOString() }
-  }
-}
-
 // 记录认证详细信息的方法
 logger.authDetail = (message, data = {}) => {
   try {

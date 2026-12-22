@@ -405,11 +405,24 @@ describe('failed request detail helpers', () => {
     expect(payload.cost).toBe(0)
   })
 
+  test('never puts a credential or private URL into trace identifiers', () => {
+    const meta = createRequestDetailMeta({
+      _crsUpstreamHeaders: { 'x-api-key': 'private-token' },
+      _crsUpstreamRequestIdHeader: 'x-api-key',
+      _crsUpstreamResponseId: 'https://private.example/api',
+    })
+    expect(meta.upstreamRequestId).toBeUndefined()
+    expect(meta.upstreamResponseId).toBeUndefined()
+  })
+
   test('extractUpstreamRequestId reads common and configured headers', () => {
     expect(extractUpstreamRequestId({ 'x-request-id': 'abc-123', 'content-type': 'application/json' })).toBe('abc-123')
     expect(
       extractUpstreamRequestId({ 'x-custom-id': 'custom-1', 'x-request-id': 'abc' }, { headerName: 'x-custom-id' }),
     ).toBe('custom-1')
+    expect(extractUpstreamRequestId({ 'x-proxy-request-id': 'trace' }, { headerName: 'x-proxy-request-id' })).toBe(
+      'trace',
+    )
   })
 
   test('createRequestDetailMeta picks upstream id from req._crsUpstreamHeaders', () => {

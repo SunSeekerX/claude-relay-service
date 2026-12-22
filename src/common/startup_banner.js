@@ -165,7 +165,7 @@ export const formatStartupSummary = ({
     `用量查询: ${base}/admin-next/api-stats`,
     `API: ${base}/api/v1/messages`,
     `官方路径: /v1/*  /backend-api/codex/*  /v1beta/*`,
-    `健康检查: ${base}/health | 指标: ${base}/metrics`,
+    `健康检查: ${base}/health | 管理员指标: ${base}/metrics`,
     ...(networks.length ? [`局域网: ${networks.map((host) => `http://${host}:${port}`).join('  ')}`] : []),
     diagnosticLine,
     `日志目录: ${logDirectory}`,

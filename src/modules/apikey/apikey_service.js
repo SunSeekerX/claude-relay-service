@@ -38,7 +38,6 @@ import { withRedisTransaction } from '../../infra/redis_transaction.js'
 import { costRankService } from '../pricing/pricing_cost_rank_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { buildBillingAudit } from '../pricing/pricing_billing_audit.js'
-import { billingEventPublisher } from '../payment/payment_billing_event_publisher.js'
 import { balanceLedger } from '../payment/payment_balance_ledger.js'
 import { badRequest, conflict, notFound } from '../../common/http_result.js'
 import { grokMediaPricingOverlayService } from '../pricing/pricing_grok_media_overlay_service.js'
@@ -2221,7 +2220,7 @@ class ApiKeyService {
       // [人工决策-2026-08-24 11:33:43] 曾在此写死「模型名含 [1m] 且总输入 > 200K」，
       // 与 pricingService 的真实判定漂移：OpenAI 侧阈值由定价字段推导（gpt-5.4/5.5/5.6 是 272K，
       // 且不带 [1m] 后缀），于是这些请求按长上下文价扣了费，却以 false 写进
-      // API Key/账户的长上下文计数、usage record、请求详情与 billing event ——
+      // API Key/账户的长上下文计数、usage record 与请求详情 ——
       // 金额对、账目不对。判定唯一真相在 pricingService.calculateCost，此处只消费结果。
       const isLongContextRequest = costInfo.debug?.isLongContextRequest === true
 
@@ -2369,6 +2368,7 @@ class ApiKeyService {
         toolCost: toolCost?.total ?? 0,
         upstreamCostTicks: upstreamCost?.ticks ?? null,
         realCostSource: upstreamCost ? 'upstream' : pendingPrice ? 'unpriced' : 'price_table',
+        ...(finalizedRequestMeta?.tokenCountEstimate && { tokenCountEstimate: true }),
         ...(cacheWriteDetails
           ? {
               cacheWrite30mTokens: cacheWriteDetails.ttl_30m_tokens,
@@ -2384,6 +2384,7 @@ class ApiKeyService {
         model,
         serviceTier,
         usage: usageExtras,
+        tokenCountEstimateMethod: finalizedRequestMeta?.tokenCountEstimateMethod,
         pricing: pendingPrice ? null : costInfo.pricing,
         toolPricing: auditToolPricing,
         pricingSource: costInfo.debug?.pricingSource,
@@ -2397,11 +2398,9 @@ class ApiKeyService {
       reportBilling(keyId, finalizedRequestMeta, usageRecord)
       await redis.addUsageRecord(keyId, usageRecord)
       recordRequestUsageSummary(requestMeta, usageRecord)
-      this._captureRequestDetail(keyId, { ...usageRecord, billingAudit }, finalizedRequestMeta).catch(
-        (captureError) => {
-          logger.warn(`Failed to schedule request detail capture: ${captureError.message}`)
-        },
-      )
+      this._captureRequestDetail(keyId, usageRecord, finalizedRequestMeta).catch((captureError) => {
+        logger.warn(`Failed to schedule request detail capture: ${captureError.message}`)
+      })
       await this._recordBoundGroupCost(
         keyId,
         ratedCost,
@@ -2426,10 +2425,6 @@ class ApiKeyService {
       logParts.push(`Total: ${totalTokens} tokens`)
 
       logger.database(`Recorded usage: ${keyId} - ${logParts.join(', ')}`)
-
-      this._publishUsageRecordEvent(keyId, keyData, usageRecord).catch((error) => {
-        logger.warn('Failed to publish billing event:', error)
-      })
       return { realCost, ratedCost }
     } catch (error) {
       // 计费关键写已在 incrementDailyCost 内幂等化+重试；至此失败二分：
@@ -2738,6 +2733,7 @@ class ApiKeyService {
         cost: Number(ratedCostWithDetails.toFixed(6)),
         realCost: Number(realCostWithDetails.toFixed(6)),
         ...(pendingPrice ? { realCostSource: 'unpriced' } : {}),
+        ...(finalizedRequestMeta?.tokenCountEstimate && { tokenCountEstimate: true }),
         costBreakdown: {
           input: costInfo.inputCost || 0,
           output: costInfo.outputCost || 0,
@@ -2774,6 +2770,7 @@ class ApiKeyService {
         model,
         serviceTier,
         usage: usageObject,
+        tokenCountEstimateMethod: finalizedRequestMeta?.tokenCountEstimateMethod,
         pricing: pendingPrice ? null : pricingSnapshot,
         pricingSource: costInfo.pricingSource,
         baseCost: realCostWithDetails,
@@ -2785,11 +2782,9 @@ class ApiKeyService {
       reportBilling(keyId, finalizedRequestMeta, usageRecord)
       await redis.addUsageRecord(keyId, usageRecord)
       recordRequestUsageSummary(requestMeta, usageRecord)
-      this._captureRequestDetail(keyId, { ...usageRecord, billingAudit }, finalizedRequestMeta).catch(
-        (captureError) => {
-          logger.warn(`Failed to schedule request detail capture: ${captureError.message}`)
-        },
-      )
+      this._captureRequestDetail(keyId, usageRecord, finalizedRequestMeta).catch((captureError) => {
+        logger.warn(`Failed to schedule request detail capture: ${captureError.message}`)
+      })
       await this._recordBoundGroupCost(
         keyId,
         ratedCostWithDetails,
@@ -2820,10 +2815,6 @@ class ApiKeyService {
       logParts.push(`Total: ${totalTokens} tokens`)
 
       logger.database(`Recorded usage: ${keyId} - ${logParts.join(', ')}`)
-
-      this._publishUsageRecordEvent(keyId, keyData, usageRecord).catch((error) => {
-        logger.warn('Failed to publish billing event:', error)
-      })
 
       return { realCost: realCostWithDetails, ratedCost: ratedCostWithDetails }
     } catch (error) {
@@ -2874,6 +2865,8 @@ class ApiKeyService {
       upstreamServiceTier: requestMeta?.upstreamServiceTier ?? null,
       // DEC_20260905_194420 上游请求标识必须从 requestMeta 落到 detail
       upstreamRequestId: requestMeta?.upstreamRequestId || usageRecord.upstreamRequestId || null,
+      upstreamResponseId: requestMeta?.upstreamResponseId ?? null,
+      clientInterrupted: requestMeta?.clientInterrupted === true,
       protocolBridge: requestMeta?.protocolBridge || usageRecord.protocolBridge || null,
       relayRoute: requestMeta?.relayRoute ?? null,
       tokenCountEstimate: requestMeta?.tokenCountEstimate === true,
@@ -3066,33 +3059,6 @@ class ApiKeyService {
 
   async _resolveLastUsageAccount(apiKey, usageRecord, cache, client) {
     return await this._resolveAccountByUsageRecord(usageRecord, cache, client)
-  }
-
-  // 发布计费事件（内部方法）
-  async _publishUsageRecordEvent(keyId, keyData, record) {
-    return this._publishBillingEvent({
-      ...record,
-      keyId,
-      keyName: keyData?.name ?? null,
-      userId: keyData?.userId ?? null,
-      cost: record.realCost,
-      realCost: record.realCost,
-      ratedCost: record.cost,
-      baseCost: record.baseCost ?? record.realCost,
-      costBreakdown: record.realCostBreakdown ?? record.costBreakdown,
-      baseCostBreakdown: record.costBreakdown,
-      isLongContext: record.isLongContext === true,
-      requestTimestamp: record.timestamp,
-    })
-  }
-
-  async _publishBillingEvent(eventData) {
-    try {
-      await billingEventPublisher.publishBillingEvent(eventData)
-    } catch (error) {
-      // 静默失败，不影响主流程
-      logger.debug('Failed to publish billing event:', error.message)
-    }
   }
 
   // 生成密钥

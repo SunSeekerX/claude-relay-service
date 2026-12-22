@@ -1,24 +1,51 @@
 import { jest } from '@jest/globals'
+import { PassThrough } from 'node:stream'
 import { repairResponsesToolCallsInBody } from '../src/modules/relay/relay_codex_responses_ws_tool_repair.js'
+const post = jest.fn()
+const recordUsage = jest.fn().mockResolvedValue({ ratedCost: 1 })
+const captureRequestDetail = jest.fn().mockResolvedValue({ captured: true })
+const captureUnmeteredRequest = jest.fn()
+const release = jest.fn()
+const keyData = { id: 'fixture-key' }
+const endpoint = { sendText: jest.fn() }
+const accept = jest.fn(() => endpoint)
 const mocks = {
+  axios: { default: { post } },
+  '../src/common/gateway_ws_endpoint.js': {
+    acceptWebSocketEndpoint: accept,
+    encodeWsClientText: jest.fn(),
+    encodeWsClientPong: jest.fn(),
+    encodeWsClientClose: jest.fn(),
+  },
+  '../src/modules/relay/relay_pricing_admission.js': { admitHttpModel: jest.fn() },
+  '../src/modules/proxy/proxy_resolver.js': { proxyResolver: { resolveAgent: () => ({}), report: jest.fn() } },
   '../config/config.js': { config: {} },
   '../config/env.js': { env: {} },
   '../src/common/logger.js': { logger: new Proxy({}, { get: () => jest.fn() }) },
   '../src/infra/redis.js': { redis: {} },
-  '../src/modules/account/account_openai_service.js': {},
-  '../src/modules/relay/relay_unified_openai_scheduler.js': { unifiedOpenAIScheduler: {} },
-  '../src/modules/apikey/apikey_service.js': { apiKeyService: {} },
-  '../src/modules/relay/relay_request_detail_service.js': { requestDetailService: {} },
+  '../src/modules/account/account_openai_service.js': { getAccount: async () => ({}), isTokenExpired: () => false },
+  '../src/modules/relay/relay_unified_openai_scheduler.js': {
+    unifiedOpenAIScheduler: {
+      assertAccountForWebSocket: jest.fn(),
+      selectAccountForApiKey: async () => ({ accountType: 'openai', accountId: 'a', accessToken: 'fixture' }),
+    },
+  },
+  '../src/modules/apikey/apikey_service.js': { apiKeyService: { recordUsage } },
+  '../src/modules/relay/relay_request_detail_service.js': {
+    requestDetailService: { captureRequestDetail, captureUnmeteredRequest },
+  },
   '../src/common/gateway_ws_api_key_auth.js': {
-    validateWsApiKey: jest.fn(),
-    acquireWsTurnConcurrency: jest.fn()
+    validateWsApiKey: async () => ({ ok: true, keyData }),
+    acquireWsTurnConcurrency: async () => ({ ok: true, release }),
   }
 }
 for (const [name, exports] of Object.entries(mocks)) {
   jest.unstable_mockModule(name, () => exports)
 }
-const { createHttpBridgeLanes } =
+const { createHttpBridgeLanes, handleResponsesWebSocketHttpBridge } =
   await import('../src/modules/relay/relay_codex_responses_ws_bridge.js')
+
+const { opsBuffer } = await import('../src/modules/relay/relay_ops_metrics.js')
 
 describe('HTTP bridge WebSocket lanes', () => {
   it('lets reverse-provider lanes resolve a persisted parent outside the current connection', async () => {
@@ -82,6 +109,139 @@ describe('HTTP bridge WebSocket lanes', () => {
     await Promise.all([a2, b1, lanes.drain()])
     expect(run.mock.calls.every(([body]) => body.stream_id === undefined)).toBe(true)
   })
+
+  it('keeps upstream failures isolated per turn and never bills them', async () => {
+    jest.clearAllMocks()
+    post
+      .mockResolvedValueOnce({
+        status: 400,
+        headers: { 'x-request-id': 'first-turn' },
+        data: { error: { code: 'invalid_request_error', message: 'invalid input' } },
+      })
+      .mockRejectedValueOnce(new Error('upstream closed Bearer private-credential'))
+    const closed = Promise.withResolvers()
+    await handleResponsesWebSocketHttpBridge({ url: '/openai/v1/responses', headers: {} }, {}, null, {
+      apiKeyData: keyData,
+      releaseAuth: closed.resolve,
+    })
+    const { onTextMessage, onClose } = accept.mock.calls[0][3]
+    const request = JSON.stringify({ type: 'response.create', model: 'gpt-test', input: [] })
+    onTextMessage(request)
+    onTextMessage(request)
+    await new Promise((resolve) => setImmediate(resolve))
+    onClose()
+    await closed.promise
+    const [[http], [network]] = captureRequestDetail.mock.calls
+    expect(http).toMatchObject({ statusCode: 400, upstreamRequestId: 'first-turn', accountId: 'a', stream: true })
+    expect(network).toMatchObject({ statusCode: 502, apiKeyId: keyData.id, model: 'gpt-test', accountId: 'a' })
+    expect(network.requestId).not.toBe(http.requestId)
+    expect(network.upstreamRequestId).toBeUndefined()
+    expect(network.errorMessage).not.toContain('private-credential')
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(release).toHaveBeenCalledTimes(2)
+    expect(recordUsage).not.toHaveBeenCalled()
+  })
+
+  it('records a plain client disconnect after output as 499 in both views', async () => {
+    jest.clearAllMocks()
+    opsBuffer.drain()
+    const stream = new PassThrough()
+    post.mockResolvedValueOnce({ status: 200, headers: {}, data: stream })
+    const closed = Promise.withResolvers()
+    await handleResponsesWebSocketHttpBridge({ url: '/openai/v1/responses', headers: {} }, {}, null, {
+      apiKeyData: keyData,
+      releaseAuth: closed.resolve,
+    })
+    const { onTextMessage, onClose } = accept.mock.calls[0][3]
+    onTextMessage(JSON.stringify({ type: 'response.create', model: 'gpt-test', input: [] }))
+    stream.write('data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+    await new Promise((resolve) => setImmediate(resolve))
+    onClose()
+    stream.end()
+    await closed.promise
+    expect(post.mock.calls[0][2].signal.aborted).toBe(true)
+    const [[request, detail]] = captureUnmeteredRequest.mock.calls
+    expect(request.firstTokenMs).toBeGreaterThanOrEqual(0)
+    expect(detail.result).toMatchObject({ statusCode: 499, errorCode: 'client_disconnected' })
+    expect(opsBuffer.drain().feeds.samples).toMatchObject([
+      { status: 499, outcome: 'cancelled', unmeteredFailure: false },
+    ])
+    expect(recordUsage).not.toHaveBeenCalled()
+    expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([true, false])(
+    'acknowledges an interrupt immediately and settles the drained usage once, close=%s',
+    async (close) => {
+      jest.clearAllMocks()
+      const stream = new PassThrough()
+      post.mockResolvedValueOnce({ status: 200, headers: { 'x-request-id': 'up-http' }, data: stream })
+      const closed = Promise.withResolvers()
+      await handleResponsesWebSocketHttpBridge({ url: '/openai/v1/responses', headers: {} }, {}, null, {
+        apiKeyData: keyData,
+        releaseAuth: closed.resolve,
+      })
+      const { onTextMessage, onClose } = accept.mock.calls[0][3]
+      const send = (body) => onTextMessage(JSON.stringify(body))
+      const replies = () => endpoint.sendText.mock.calls.map(([text]) => JSON.parse(text))
+      const frame = (event) => `data: ${JSON.stringify(event)}\n\n`
+      send({ type: 'response.create', stream_id: 'a', model: 'gpt-test', input: [], max_output_tokens: 42 })
+      stream.write(frame({ type: 'response.created', sequence_number: 0, response: { id: 'resp_a' } }))
+      stream.write(frame({ type: 'response.output_text.delta', sequence_number: 1, delta: 'partial' }))
+      await new Promise((resolve) => setImmediate(resolve))
+      const command = { type: 'response.interrupt', mode: 'discard_partial_items', response_id: 'resp_a' }
+      send({ ...command, stream_id: 'b' })
+      expect(replies().at(-1).type).toBe('response.interrupt.failed')
+      send(command)
+      expect(replies().slice(-2)).toMatchObject([
+        { type: 'response.interrupt.accepted', response_id: 'resp_a', stream_id: 'a' },
+        {
+          type: 'response.incomplete',
+          stream_id: 'a',
+          sequence_number: 2,
+          response: { id: 'resp_a', status: 'incomplete', output: [], incomplete_details: { reason: 'interrupted' } },
+        },
+      ])
+      expect(recordUsage).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
+      expect(post.mock.calls[0][1].max_output_tokens).toBe(42)
+      const delivered = replies().length
+      if (close) {
+        onClose()
+      } else {
+        send({ type: 'response.append', stream_id: 'a', model: 'gpt-test', input: [] })
+      }
+      expect(post.mock.calls[0][2].signal.aborted).toBe(false)
+      stream.write(frame({ type: 'response.output_text.delta', delta: 'do not send' }))
+      stream.end(
+        frame({
+          type: 'response.completed',
+          response: {
+            id: 'resp_a',
+            output: [{ type: 'message', content: 'discarded' }],
+            usage: { input_tokens: 7, output_tokens: 11 },
+          },
+        }),
+      )
+      if (!close) {
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(replies().at(-1)).toMatchObject({ type: 'error', status: 400 })
+        onClose()
+      }
+      await closed.promise
+      expect(replies()).toHaveLength(delivered + (close ? 0 : 1))
+      expect(post).toHaveBeenCalledTimes(1)
+      expect(recordUsage).toHaveBeenCalledTimes(1)
+      expect(recordUsage.mock.calls[0][1]).toMatchObject({ input_tokens: 7, output_tokens: 11 })
+      expect(recordUsage.mock.calls[0][6]).toMatchObject({
+        clientInterrupted: true,
+        protocolTerminal: 'response.completed',
+        upstreamRequestId: 'up-http',
+        upstreamResponseId: 'resp_a',
+      })
+      expect(release).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('forks the latest response context without mutating the source lane and tags outputs', async () => {
     const bodies = []

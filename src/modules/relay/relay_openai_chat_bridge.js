@@ -1,7 +1,9 @@
+import { buildGatewayClientError, buildResponsesEventError } from '../../common/client_error_builder.js'
+import { getResponsesTerminalType } from './relay_responses_stream_state.js'
 import { IncrementalSSEParser } from './relay_sse_parser.js'
 
 // 上游允许固定使用 SSE；客户端仍按自己的 stream 参数接收 Chat JSON 或 SSE
-export const attachResponsesToChatBridge = (req, res, converter, model, stream) => {
+export const attachResponsesToChatBridge = (req, res, converter, model, stream, includeUsage = false) => {
   const original = {
     write: res.write.bind(res),
     end: res.end.bind(res),
@@ -10,11 +12,12 @@ export const attachResponsesToChatBridge = (req, res, converter, model, stream) 
     flushHeaders: res.flushHeaders?.bind(res),
   }
   const parser = new IncrementalSSEParser()
-  const state = converter.createStreamState()
+  const state = converter.createStreamState(includeUsage)
   let completedResponse = null
   let failure = null
-  let terminal = false
+  let terminal = null
   let restored = false
+  let writable = true
   const restore = () => {
     if (restored) {
       return
@@ -22,51 +25,75 @@ export const attachResponsesToChatBridge = (req, res, converter, model, stream) 
     restored = true
     Object.assign(res, original)
   }
-  const fail = (message) => {
-    if (failure) {
-      return
-    }
-    failure = { error: { type: 'server_error', code: 'protocol_conversion_failed', message } }
-    req._crsBridgeFailure = { errorCode: failure.error.code, errorMessage: message }
+  const conversionFailure = (message) => {
+    const code = 'protocol_conversion_failed'
+    req._crsBridgeFailure = { errorCode: code, errorMessage: message }
+    return buildGatewayClientError({ statusCode: 502, code, message })
+  }
+  const fail = (result) => {
+    failure = result
     if (stream) {
-      original.write(`data: ${JSON.stringify(failure)}\n\n`)
+      writable = original.write(`data: ${JSON.stringify(result.body)}\n\n`)
     }
   }
   const consume = (events) => {
     for (const event of events) {
-      if (failure) {
+      if (failure || terminal) {
         return
       }
-      if (event.type === 'invalid') {
-        fail('Invalid upstream Responses event')
+      if (event.type === 'invalid' || (event.type === 'data' && (!event.data || typeof event.data !== 'object'))) {
+        fail(conversionFailure('上游 Responses 事件格式无效 / Invalid upstream Responses event.'))
         return
       }
       if (event.type !== 'data') {
         continue
       }
       const { data } = event
-      if (['response.completed', 'response.done', 'response.incomplete', 'response.failed'].includes(data.type)) {
+      terminal = getResponsesTerminalType(data)
+      if (terminal === 'response.failed' || event.name === 'error' || event.name === 'response.failed') {
+        fail(buildResponsesEventError(data))
+        return
+      }
+      if (terminal) {
         completedResponse = data.response
-        terminal = true
-      }
-      if (data.error || data.response?.error) {
-        failure = { error: data.error ?? data.response.error }
-        terminal = true
-        if (stream) {
-          original.write(`data: ${JSON.stringify(failure)}\n\n`)
+        if (!completedResponse || terminal === 'response.cancelled' || terminal === 'response.canceled') {
+          fail(conversionFailure('上游响应未完整结束 / Upstream response was incomplete.'))
+          return
         }
-        continue
       }
-      try {
-        if (stream) {
-          for (const chunk of converter.convertStreamChunk(data, model, state)) {
-            original.write(chunk)
+      if (stream) {
+        let chunks
+        try {
+          chunks = converter.convertStreamChunk(data, model, state)
+        } catch {
+          fail(conversionFailure('无法转换上游 Responses 事件 / Unable to convert upstream Responses events.'))
+          return
+        }
+        for (const chunk of chunks) {
+          if (!original.write(chunk)) {
+            writable = false
           }
         }
-      } catch (_error) {
-        fail('Unable to convert upstream Responses events')
       }
     }
+  }
+  const sendJson = (data) => {
+    let converted
+    if (!failure) {
+      try {
+        converted = converter.convertResponse(data, model)
+      } catch {
+        failure = conversionFailure('无法转换上游 Responses 响应 / Unable to convert the upstream Responses result.')
+      }
+    }
+    if (converted?.error) {
+      failure = buildResponsesEventError(data)
+    }
+    if (failure) {
+      res.statusCode = failure.statusCode
+      return original.json(failure.body)
+    }
+    return original.json(converted)
   }
   if (!stream) {
     res.setHeader = (name, value) =>
@@ -78,22 +105,24 @@ export const attachResponsesToChatBridge = (req, res, converter, model, stream) 
     if (res.statusCode >= 400) {
       return original.json(data)
     }
-    const converted = converter.convertResponse(data, model)
-    if (converted.error) {
-      res.statusCode = 502
-    }
-    return original.json(converted)
+    return sendJson(data)
   }
   res.write = (chunk, encoding, callback) => {
     if (res.statusCode >= 400) {
       return original.write(chunk, encoding, callback)
     }
-    consume(parser.feed(chunk))
+    writable = true
+    const parsed = req._crsParsedFrame
+    consume(
+      parsed?.frame === chunk && !parsed.event.data?.error && !parsed.event.data?.response?.error
+        ? [parsed.event]
+        : parser.feed(chunk),
+    )
     const done = typeof encoding === 'function' ? encoding : callback
     if (typeof done === 'function') {
       done()
     }
-    return true
+    return writable
   }
   res.end = (chunk, encoding, callback) => {
     if (res.statusCode >= 400) {
@@ -105,7 +134,7 @@ export const attachResponsesToChatBridge = (req, res, converter, model, stream) 
     }
     consume(parser.finish())
     if (!terminal && !failure) {
-      fail('Upstream stream ended before a terminal response event')
+      fail(conversionFailure('上游流在返回终止事件前已断开 / Upstream stream ended before a terminal response event.'))
     }
     restore()
     if (stream) {
@@ -114,15 +143,7 @@ export const attachResponsesToChatBridge = (req, res, converter, model, stream) 
       }
       return original.end(undefined, encoding, callback)
     }
-    const result =
-      failure ??
-      (completedResponse
-        ? converter.convertResponse(completedResponse, model)
-        : { error: { type: 'server_error', code: 'upstream_incomplete', message: 'Upstream response was incomplete' } })
-    if (result.error) {
-      res.statusCode = 502
-    }
-    return original.json(result)
+    return sendJson(completedResponse)
   }
   return restore
 }

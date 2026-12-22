@@ -6,6 +6,8 @@
 export const CLAUDE_MODELS = [
   { value: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
   { value: 'claude-mythos-5-2', label: 'Claude Mythos 5.2' },
+  { value: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
+  { value: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
   { value: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
   { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
   { value: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
@@ -77,6 +79,8 @@ export const BEDROCK_MODELS = [
   { value: 'anthropic.claude-opus-5-5', label: 'Claude Opus 5.5 (Mantle)' },
   { value: 'anthropic.claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (Mantle)' },
   { value: 'anthropic.claude-haiku-5-5', label: 'Claude Haiku 5.5 (Mantle)' },
+  { value: 'global.anthropic.claude-opus-5-6', label: 'Claude Opus 5.6' },
+  { value: 'global.anthropic.claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
   { value: 'us.anthropic.claude-opus-5-5', label: 'Claude Opus 5.5' },
   { value: 'global.anthropic.claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
   { value: 'us.anthropic.claude-opus-5', label: 'Claude Opus 5' },

@@ -451,6 +451,7 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
   }
 
   const { toolChoice } = toolMap
+  thinkingMap.rejectForcedClaudeToolChoice(claude.model, toolChoice)
   if (toolChoice === 'auto') {
     claude.tool_choice = { type: 'auto' }
   } else if (toolChoice === 'required') {
@@ -479,11 +480,10 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
     if (mapped?.output_config) {
       claude.output_config = { ...claude.output_config, ...mapped.output_config }
     }
-    thinkingMap.normalizeClaudeThinkingForModel(claude, claude.model)
     thinkingMap.applyThinkingSamplingRules(claude, thinkingMap.isThinkingEnabled(claude.thinking))
   }
 
-  return claude
+  return thinkingMap.normalizeClaudeRequestForModel(claude, claude.model)
 }
 
 export const convertResponsesResultToClaudeMessage = (responseData) => {

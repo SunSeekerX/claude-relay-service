@@ -92,8 +92,8 @@
             <th>端到端首字 P50 / P95</th>
             <th>解析后首字 P95</th>
             <th>总耗时 P95</th>
-            <th>限流 / 断开</th>
-            <th>流中断</th>
+            <th>限流 / 取消</th>
+            <th>流内失败</th>
             <th>操作</th>
           </tr>
         </thead>
@@ -134,7 +134,7 @@
             <td>{{ row.limited }} / {{ row.cancelled }}</td>
             <td>
               {{ row.broken }}
-              <small>{{ percent(row.interruption) }}</small>
+              <small>{{ percent(row.interruption) }} · 未计量 {{ row.unmeteredFailures ?? 0 }}</small>
             </td>
             <td>
               <button
@@ -266,8 +266,8 @@ const stats = computed(() => [
   ['上游成功率', percent(total.value.upstreamSuccess)],
   ['客户完成率', percent(total.value.success)],
   ['解析后首字 P95', duration(total.value.afterBodyP95)],
-  ['流内失败', total.value.broken ?? 0],
-  ['客户端断开', total.value.cancelled ?? 0]
+  ['流内失败 / 输出后未计量', `${total.value.broken ?? 0} / ${total.value.unmeteredFailures ?? 0}`],
+  ['断开或中断', total.value.cancelled ?? 0]
 ])
 const status = (row) => {
   if (row.health === 'insufficient') return ['ops-muted', '样本较少']

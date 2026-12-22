@@ -8,8 +8,13 @@ const keyData = {
 const validate = jest.fn(async () => ({ ok: true, keyData }))
 const post = jest.fn()
 const getContext = jest.fn()
+const persistProviderResponse = jest.fn()
 await jest.unstable_mockModule('../src/infra/redis.js', () => ({ redis: { getResponsesContext: getContext } }))
-await jest.unstable_mockModule('../src/modules/relay/relay_responses_gateway.js', () => ({ responsesContextScope: () => 'fixture-scope' }))
+await jest.unstable_mockModule('../src/modules/relay/relay_responses_gateway.js', () => ({
+  responsesContextScope: () => 'fixture-scope',
+  assertResponsesContextBudget: jest.fn(),
+  persistProviderResponse,
+}))
 await jest.unstable_mockModule('../src/common/gateway_ws_api_key_auth.js', () => ({
   extractBearerOrQueryKey: () => 'private-fixture-key',
   validateWsApiKey: validate,
@@ -38,13 +43,38 @@ beforeEach(() => {
   post.mockReset()
   validate.mockClear()
   getContext.mockReset()
+  persistProviderResponse.mockReset()
   validate.mockResolvedValue({ ok: true, keyData })
+})
+
+test('never persists an interrupted named provider turn, including after the HTTP backend completes', async () => {
+  const state = { lastResponseId: 'resp_old', inputItems: [] }
+  const turn = { interrupted: true }
+  const event = { type: 'response.completed', response: { id: 'resp_new', output: [] } }
+  post.mockResolvedValue({ status: 200, data: Readable.from([`data: ${JSON.stringify(event)}\n\n`]) })
+  const sendText = jest.fn()
+  await relayNamedWsTurn({
+    req,
+    url: new URL('http://localhost/openai/claude/v1/responses'),
+    state,
+    turn,
+    sendText,
+    body: { model: 'alias', stream: true, store: true, input: [] },
+  })
+  expect(post.mock.calls[0][1].store).toBe(false)
+  expect(state.lastResponseId).toBe('resp_old')
+  expect(persistProviderResponse).not.toHaveBeenCalled()
+  expect(sendText).not.toHaveBeenCalled()
 })
 
 describe('named Responses WebSocket bridge', () => {
   test('a reconnected reverse-provider socket hydrates persisted history before the single HTTP turn', async () => {
-    const keyData = { id: 'key1', permissions: ['claude'], _relayRoute: { code: 'a', provider: 'claude', binding: 'account' } }
-    validate.mockResolvedValue({ ok: true, keyData })
+    const claudeKey = {
+      id: 'key1',
+      permissions: ['claude'],
+      _relayRoute: { code: 'a', provider: 'claude', binding: 'account' },
+    }
+    validate.mockResolvedValue({ ok: true, keyData: claudeKey })
     getContext.mockResolvedValue({ input: [{ role: 'user', content: 'prior history' }] })
     post.mockResolvedValue({ status: 200, data: Readable.from([`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_next', output: [] } })}\n\n`]) })
     const body = buildNamedWsRequest({ type: 'response.create', model: 'claude-test', previous_response_id: 'resp_prior', input: [{ role: 'user', content: 'next' }] }, { inputItems: [], allowExternalPreviousResponse: true })
@@ -53,6 +83,8 @@ describe('named Responses WebSocket bridge', () => {
     expect(getContext).toHaveBeenCalledWith('fixture-scope', 'resp_prior')
     expect(post.mock.calls[0][1].input).toHaveLength(2)
     expect(post.mock.calls[0][1].previous_response_id).toBeUndefined()
+    expect(post.mock.calls[0][1].store).toBe(false)
+    expect(persistProviderResponse).toHaveBeenCalledWith('fixture-scope', body, { id: 'resp_next', output: [] })
     expect(post).toHaveBeenCalledTimes(1)
   })
   test('legacy Claude Responses sockets use the same HTTP bridge without requiring an OpenAI route', async () => {

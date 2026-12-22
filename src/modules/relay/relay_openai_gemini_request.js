@@ -1,4 +1,5 @@
 import { parseLosslessJson } from '../../common/lossless_json.js'
+import { geminiThinkingConfig } from './translator/relay_translator_thinking.js'
 import { openAIContentToGeminiParts } from './translator/relay_translator_gemini_parts.js'
 import { ensureThoughtSignaturesOnContents } from './translator/relay_translator_gemini_signature.js'
 import { buildGeminiGenerateBody } from './relay_gemini_request.js'
@@ -202,6 +203,12 @@ export const buildOpenAIChatGeminiRequest = (body, { vendor = null } = {}) => {
   ]) {
     if (body[from] !== undefined) {
       generationConfig[to] = body[from]
+    }
+  }
+  if (body.reasoning_effort && !generationConfig.thinkingConfig) {
+    const thinking = geminiThinkingConfig(body.model, body.reasoning_effort)
+    if (thinking) {
+      generationConfig.thinkingConfig = thinking
     }
   }
   if (body.stop !== undefined) {

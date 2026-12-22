@@ -79,7 +79,8 @@ export const hasStreamContent = (data) => {
         nonempty(delta?.refusal) ||
         nonempty(delta?.audio?.data) ||
         nonempty(delta?.function_call?.arguments) ||
-        (Array.isArray(delta?.tool_calls) && delta.tool_calls.some((tool) => nonempty(tool?.function?.arguments)))
+        (Array.isArray(delta?.tool_calls) &&
+          delta.tool_calls.some((tool) => nonempty(tool?.function?.arguments) || nonempty(tool?.custom?.input)))
       )
     })
   }
@@ -100,7 +101,7 @@ export const hasStreamContent = (data) => {
 
 // 在实际写出时复用解析结果。协议桥改写了帧时，计时器按客户端最终收到的帧判断。
 export const writeParsedSSEFrame = (req, res, frame, event) => {
-  if (req.firstTokenAt !== null) {
+  if (req.firstTokenAt !== null && req._crsProtocolBridge !== 'openai-chat->openai-responses') {
     return res.write(frame)
   }
   req._crsParsedFrame = { frame, event }

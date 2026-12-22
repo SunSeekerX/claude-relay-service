@@ -6,6 +6,7 @@ import { createWsFrameSniffer, createWsClientTextRewriter } from './gateway_ws_f
 import { encodeWsFrame } from './gateway_ws_endpoint.js'
 import {
   buildWebSocketClientError,
+  rewriteUpstreamWebSocketText,
   writeHttpUpgradeError,
   writeUpstreamHttpUpgradeError,
 } from './client_error_builder.js'
@@ -172,39 +173,41 @@ export const proxyWebSocketUpgrade = (
       return
     }
 
-    if (upHead && upHead.length) {
-      socket.write(upHead)
+    const closeBoth = (err = null) => {
+      try {
+        upSocket.destroy()
+      } catch (_) {
+        /* ignore */
+      }
+      try {
+        socket.destroy()
+      } catch (_) {
+        /* ignore */
+      }
+      settle(err)
     }
 
-    // 上游→客户端：原样转发 + 文本帧嗅探（计费）
-    const sniffer =
-      typeof onUpstreamTextMessage === 'function'
-        ? createWsFrameSniffer({
-            onTextMessage: onUpstreamTextMessage,
-            onCloseFrame: () => {
-              closeSource ??= 'upstream'
-            },
-            onParseError: (error) => queueMicrotask(() => closeBoth(error)),
-            label: 'upstream',
-          })
-        : null
-
-    // 若 upgrade 响应带了首包，也要嗅探
-    if (sniffer && upHead && upHead.length) {
-      sniffer.push(upHead)
+    const forwardFrame = (frame) => {
+      if (!socket.destroyed && !socket.write(frame)) {
+        upSocket.pause()
+      }
     }
-
-    upSocket.on('data', (chunk) => {
-      if (sniffer) {
-        sniffer.push(chunk)
-      }
-      if (!socket.destroyed) {
-        const ok = socket.write(chunk)
-        if (!ok) {
-          upSocket.pause()
-        }
-      }
+    // 首包和后续数据使用同一个分帧器，计费始终观察改写前的完整消息。
+    const sniffer = createWsFrameSniffer({
+      label: 'upstream',
+      onTextMessage: (text, rawFrame) => {
+        onUpstreamTextMessage?.(text)
+        const output = rewriteUpstreamWebSocketText(text, req.requestId ?? upRes.headers['x-request-id'])
+        forwardFrame(rawFrame && output === text ? rawFrame : encodeWsFrame(0x1, output))
+      },
+      onNonTextFrame: forwardFrame,
+      onCloseFrame: () => {
+        closeSource ??= 'upstream'
+      },
+      onParseError: closeBoth,
     })
+    sniffer.push(upHead)
+    upSocket.on('data', sniffer.push)
     socket.on('drain', () => {
       if (!upSocket.destroyed) {
         upSocket.resume()
@@ -314,20 +317,11 @@ export const proxyWebSocketUpgrade = (
       }
     })
 
-    const closeBoth = (err = null) => {
-      try {
-        upSocket.destroy()
-      } catch (_) {
-        /* ignore */
-      }
-      try {
-        socket.destroy()
-      } catch (_) {
-        /* ignore */
-      }
-      settle(err)
-    }
-
+    // HTTP Upgrade 的服务端 socket 允许半关闭，客户端直接发 FIN 时不会自行触发 close。
+    socket.on('end', () => {
+      closeSource ??= 'client'
+      closeBoth()
+    })
     upSocket.on('error', (err) => {
       closeSource ??= 'upstream'
       logger.warn(`[WsProxy] upstream socket error: ${err.message}`)

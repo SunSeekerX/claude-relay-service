@@ -257,7 +257,7 @@ describe('ModelPromoService, CostCalculator & UI detail regressions', () => {
     ]) {
       jest.spyOn(redis, method).mockResolvedValue(true)
     }
-    for (const method of ['_captureRequestDetail', '_publishUsageRecordEvent', '_recordBoundGroupCost']) {
+    for (const method of ['_captureRequestDetail', '_recordBoundGroupCost']) {
       jest.spyOn(apiKeyService, method).mockResolvedValue(undefined)
     }
     jest.spyOn(logger, 'error')
@@ -286,7 +286,6 @@ describe('ModelPromoService, CostCalculator & UI detail regressions', () => {
       expect((await settle(path, { requestStartedAt: end })).ratedCost).toBeCloseTo(0.8, 8)
     }
     expect(redis.addUsageRecord).toHaveBeenCalledTimes(4)
-    expect(apiKeyService._publishUsageRecordEvent).toHaveBeenCalledTimes(4)
     expect(logger.error).not.toHaveBeenCalled()
   })
 

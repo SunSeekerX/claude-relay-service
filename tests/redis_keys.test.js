@@ -217,7 +217,7 @@ describe('RedisKeys 其余分区', () => {
     expect(RedisKeys.webhook.quotaWarningSent('k1', 'total', 80)).toBe('webhook:quota_warn:k1:total:80')
     expect(RedisKeys.webhook.expiryWarningSent('k1', '2026-12-08')).toBe('webhook:expiry_warn:k1:2026-12-08')
   })
-  test('payment / quotaCard / redemption / user / billingEvents', () => {
+  test('payment / quotaCard / redemption / user', () => {
     expect(RedisKeys.payment.session('t')).toBe('payment:session:t')
     expect(RedisKeys.payment.audit('o')).toBe('payment:audit:o')
     expect(RedisKeys.payment.balanceTx('k')).toBe('payment:balance:tx:k')
@@ -232,7 +232,6 @@ describe('RedisKeys 其余分区', () => {
     expect(RedisKeys.user.byId('u')).toBe('user:u')
     expect(RedisKeys.user.session('t')).toBe('user_session:t')
     expect(RedisKeys.user.byName('n')).toBe('username:n')
-    expect(RedisKeys.billingEvents).toBe('billing:events')
   })
   test('proxy(原 ProxyPoolKeys)', () => {
     expect(RedisKeys.proxy.configs).toBe('proxy:configs')
@@ -451,7 +450,6 @@ describe('LIMITS', () => {
     expect(LIMITS.balanceTx).toBe(1000)
     expect(LIMITS.waitTimesPerKey).toBe(500)
     expect(LIMITS.waitTimesGlobal).toBe(2000)
-    expect(LIMITS.billingEventsStream).toBe(10000)
     expect(LIMITS.apiKeyChangeHistory).toBe(200)
     expect(LIMITS.apiKeyChangeHistoryAll).toBe(5000)
     expect(LIMITS.adminAudit).toBe(10000)

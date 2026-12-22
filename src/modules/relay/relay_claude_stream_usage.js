@@ -12,6 +12,7 @@ export const createClaudeStreamFinalizer = ({ state, usageCallback, clientReques
     const usage = state.getUsage()
     clientRequest?._crsRecordRelayResult?.({ ...result, hasUsage: Boolean(usage), final: true })
     if (clientRequest) {
+      clientRequest._crsUpstreamResponseId = state.responseId
       clientRequest._crsUsageDetailHandled = true
       clientRequest._crsProtocolTerminal = state.terminalType
     }

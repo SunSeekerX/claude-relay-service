@@ -25,7 +25,11 @@ suite('isolated local Redis operations', () => {
     expect(await client.get('ops-temporary-instance')).toBe(process.env.CRS_OPS_TEST_MARKER)
     attach(store)
   })
-  afterAll(() => client?.disconnect())
+  afterAll(async () => {
+    const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
+    pricingService.cleanup()
+    client?.disconnect()
+  })
   test('overlapping flushes combine in minute and hour buckets with separate expiry', async () => {
     const buf = createOpsBuffer()
     buf.observe({
@@ -68,6 +72,53 @@ suite('isolated local Redis operations', () => {
       expect(remaining).toBeLessThanOrEqual(ttl + step / 1000 + 1)
     }
   })
+  test('persists post-output unmetered failures and trace IDs without duplicating incident records', async () => {
+    const buf = createOpsBuffer()
+    const requestId = randomUUID()
+    const upstreamResponseId = `resp_${randomUUID()}`
+    const model = 'sol-unmetered'
+    buf.observe({
+      model,
+      requestId,
+      upstreamRequestId: 'upstream-http',
+      upstreamResponseId,
+      stream: true,
+      status: 200,
+      relayStatus: 502,
+      terminal: 'response.failed',
+      code: 'stream_timeout',
+      firstTokenMs: 4,
+      hasUsage: false,
+    })
+    const { buckets, feeds } = buf.drain()
+    await store.writeRelayOps(buckets, feeds)
+    for (const [grain, step] of [
+      ['minute', 60000],
+      ['hour', 3600000],
+    ]) {
+      const slot = Math.floor(Date.now() / step)
+      const values = await store.getRelayOpsBuckets(grain, slot - 1, slot)
+      expect(aggregateHealth(values, step, { model }).total).toMatchObject({
+        total: 1,
+        broken: 1,
+        unmeteredFailures: 1,
+        failed: 1,
+      })
+    }
+    const { redis } = await import('../src/infra/redis.js')
+    const { loadOpsFeed } = await import('../src/modules/relay/relay_ops_service.js')
+    redis.client = client
+    redis.isConnected = true
+    try {
+      const result = await loadOpsFeed({ model, category: 'unmetered', search: upstreamResponseId })
+      expect(result.total).toBe(1)
+      expect(result.rows[0]).toMatchObject({ requestId, upstreamRequestId: 'upstream-http', unmeteredFailure: true })
+    } finally {
+      redis.client = null
+      redis.isConnected = false
+    }
+  })
+
   test('threshold changes reset only latency counters and detail links follow actual retention', async () => {
     const buf = createOpsBuffer()
     const record = { model: 'threshold', status: 200, terminal: 'response.completed', stream: true, hasUsage: true }

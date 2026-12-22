@@ -19,7 +19,12 @@ import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { env } from '../../../config/env.js'
 import { sanitizeClaudeBodyFallbacks } from './translator/relay_translator_body_sanitize.js'
-import { convertLevelToBudget, getClaudeThinkingCapabilities } from './translator/relay_translator_thinking.js'
+import {
+  convertLevelToBudget,
+  getClaudeThinkingCapabilities,
+  normalizeClaudeRequestForModel,
+  rejectForcedClaudeToolChoice,
+} from './translator/relay_translator_thinking.js'
 
 // effort 档位换算 budget_tokens（max/未知回退 maxTokens-1），且必须小于 max_tokens
 const resolveBedrockThinkingBudget = (effort, maxTokens) => {
@@ -537,6 +542,9 @@ class BedrockRelayService {
       throw Object.assign(new Error('此账号不支持所选模型'), { statusCode: 403, code: 'model_not_allowed' })
     }
     await assertOutboundModelAccess(apiKey, model, 'bedrock')
+    if (!requestBody.model) {
+      rejectForcedClaudeToolChoice(model, requestBody.tool_choice)
+    }
   }
 
   _selectModel(requestBody, bedrockAccount) {
@@ -600,13 +608,13 @@ class BedrockRelayService {
     // 标准Claude模型名到Bedrock模型名的映射表
     // DEC_20261001_114137 Bedrock ID 对齐 Claude Code 2.1.280 provider_ids.bedrock；Sonnet 5.5 仅 global profile
     const modelMapping = {
-      // Claude Opus 5.5 / 5 / 4.8 / 4.7
+      'claude-opus-5-6': 'global.anthropic.claude-opus-5-6',
       'claude-opus-5-5': 'us.anthropic.claude-opus-5-5',
       'claude-opus-5': 'us.anthropic.claude-opus-5',
       'claude-opus-4-8': 'us.anthropic.claude-opus-4-8',
       'claude-opus-4-7': 'us.anthropic.claude-opus-4-7',
 
-      // Claude Sonnet 5.5 / 5
+      'claude-sonnet-5-6': 'global.anthropic.claude-sonnet-5-6',
       'claude-sonnet-5-5': 'global.anthropic.claude-sonnet-5-5',
       'claude-sonnet-5': 'us.anthropic.claude-sonnet-5',
 
@@ -774,34 +782,24 @@ class BedrockRelayService {
       bedrockPayload.tool_choice = requestBody.tool_choice
     }
 
-    // Extended thinking：按模型能力分支（对齐 sub2api sanitizeBedrockThinking / bedrock_request 2026-09-29）
-    // DEC_20261001_114137 adaptive-only 模型（Opus 5.5 / Fable 5 / 5.1 / Sonnet 5.5）禁 budget_tokens；仅 Sonnet 5.5
-    // 保留 output_config.effort；Sonnet 5.5 disabled→between_tools；其余 adaptive->enabled，budget 按 effort 档换算
+    const bedrockModelId = modelId ?? requestBody.model
+    const capabilities = getClaudeThinkingCapabilities(bedrockModelId)
+    const effort = requestBody.output_config?.effort
     if (requestBody.thinking) {
       bedrockPayload.thinking = { ...requestBody.thinking }
-      const bedrockModelId = String(modelId || requestBody.model || '')
-      const capabilities = getClaudeThinkingCapabilities(bedrockModelId)
-      const thinkingType = String(bedrockPayload.thinking.type || '').toLowerCase()
-      const effort = requestBody.output_config?.effort
-      if (capabilities.adaptiveOnly) {
-        if (thinkingType === 'enabled' || thinkingType === 'adaptive') {
-          bedrockPayload.thinking.type = 'adaptive'
-          delete bedrockPayload.thinking.budget_tokens
-        } else if (thinkingType === 'disabled') {
-          bedrockPayload.thinking = { type: capabilities.betweenTools ? 'between_tools' : 'adaptive' }
-        }
-        // 仅 Sonnet 5.5 有 Bedrock InvokeModel 接受 output_config.effort 的证据（sub2api 8490a8186）
-        if (capabilities.betweenTools && typeof effort === 'string' && effort) {
-          bedrockPayload.output_config = { effort }
-        }
-      } else if (thinkingType === 'adaptive') {
-        bedrockPayload.thinking.type = 'enabled'
-        if (!bedrockPayload.thinking.budget_tokens) {
-          bedrockPayload.thinking.budget_tokens = resolveBedrockThinkingBudget(effort, maxTokens)
-        }
-      } else if (thinkingType === 'enabled' && !bedrockPayload.thinking.budget_tokens) {
-        bedrockPayload.thinking.budget_tokens = resolveBedrockThinkingBudget(effort, maxTokens)
+    }
+    // DEC_20261001_114137 Sonnet 5.5 关闭思考使用 between_tools，旧版 InvokeModel 按预算换算。
+    if (capabilities.adaptiveOnly) {
+      if ((capabilities.betweenTools || capabilities.claude56) && effort) {
+        bedrockPayload.output_config = { effort }
       }
+      normalizeClaudeRequestForModel(bedrockPayload, bedrockModelId)
+      if (!capabilities.betweenTools && !capabilities.claude56) {
+        delete bedrockPayload.output_config
+      }
+    } else if (['adaptive', 'enabled'].includes(bedrockPayload.thinking?.type)) {
+      bedrockPayload.thinking.type = 'enabled'
+      bedrockPayload.thinking.budget_tokens ??= resolveBedrockThinkingBudget(effort, maxTokens)
     }
 
     // metadata 透传

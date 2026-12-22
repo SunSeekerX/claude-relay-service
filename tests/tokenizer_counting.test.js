@@ -152,6 +152,47 @@ describe('ported ctok reference vectors', () => {
 })
 
 describe('bounded Node tokenizer worker pool', () => {
+  test('native Chat joins fragments before the real local BPE count and excludes media payloads', async () => {
+    jest.unstable_mockModule('../src/infra/redis.js', () => ({
+      redis: { getTokenizerSettings: async () => ({ enabled: true, rules: [] }) },
+    }))
+    jest.unstable_mockModule('../src/modules/tokenizer/tokenizer_assets.js', () => ({
+      getAppliedTokenizerAssets: async () => ({ bundles: [] }),
+      getTokenizerResourceCatalog: jest.fn(),
+      hashTokenizerFile: jest.fn(),
+      loadTokenizerAssets: jest.fn(),
+    }))
+    const { ChatOutput } = await import('../src/modules/relay/relay_chat_usage.js')
+    const output = new ChatOutput()
+    for (const content of ['he', 'llo', ' ', 'world']) {
+      output.observe({ choices: [{ delta: { content } }] })
+    }
+    const messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'hello' },
+          { type: 'image_url', image_url: { url: 'private' } },
+        ],
+      },
+    ]
+    await expect(output.estimate({ body: { messages } }, 'gpt-4o')).resolves.toMatchObject({
+      inputTokens: 1,
+      outputTokens: 2,
+      tokenCountEstimate: true,
+      tokenCountEstimateMethod: 'openai_o200k_base',
+    })
+    expect(tokenizerPoolStatus()).toMatchObject({ active: 0, queued: 0, pendingBytes: 0 })
+    await expect(
+      runLocalTokenizer({
+        texts: ['x'],
+        outputText: 'a'.repeat(poolConfig.maxTextBytes),
+        model: 'gpt-4o',
+        tokenizer: 'openai_o200k_base',
+      }),
+    ).rejects.toThrow('文本超过资源预算')
+  })
+
   test('portable BPE fingerprints match the pinned official downloaded rank files', () => {
     expect(loadBpeDefinition('o200k_base').sha256).toBe(
       '446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d',

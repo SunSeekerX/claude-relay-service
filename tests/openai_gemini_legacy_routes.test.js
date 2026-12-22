@@ -78,7 +78,7 @@ beforeEach(() => {
 })
 
 describe('OpenAI Chat to Gemini protocol conversion', () => {
-  it('preserves parallel tool identities, arguments, signatures and out-of-order tool results', () => {
+  it('matches out-of-order tool results by ID and restores the original Gemini call order', () => {
     const result = buildOpenAIChatGeminiRequest({
       messages: [
         { role: 'developer', content: 'policy' },
@@ -119,8 +119,8 @@ describe('OpenAI Chat to Gemini protocol conversion', () => {
       thoughtSignature: 'signature-one',
     })
     expect(result.contents[2].parts.map((part) => part.functionResponse)).toEqual([
-      { id: 'two', name: 'clock', response: { hour: 0 } },
       { id: 'one', name: 'weather', response: { output: 'sunny' } },
+      { id: 'two', name: 'clock', response: { hour: 0 } },
     ])
     expect(result.tools[0].functionDeclarations[0].parametersJsonSchema.required).toEqual(['city'])
     expect(result.toolConfig.functionCallingConfig).toEqual({ mode: 'ANY', allowedFunctionNames: ['weather'] })

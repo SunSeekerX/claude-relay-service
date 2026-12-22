@@ -243,7 +243,10 @@ await jest.unstable_mockModule('../src/modules/payment/payment_balance_ledger.js
 
 const { config } = await import('../config/config.js')
 const { pricingService } = await import('../src/modules/pricing/pricing_service.js')
-pricingService.pricingData = { 'gpt-5': { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 } }
+pricingService.pricingData = {
+  'gpt-5': { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 },
+  'grok-test': { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 },
+}
 const { apiKeyService } = await import('../src/modules/apikey/apikey_service.js')
 const { apiKeySelfRenewalSettingsService } =
   await import('../src/modules/apikey/apikey_self_renewal_settings_service.js')
@@ -251,6 +254,7 @@ const { authenticateApiKey, requestSizeLimit, errorHandler } = await import('../
 const { asyncRoute } = await import('../src/common/route_handler.js')
 const { env } = await import('../config/env.js')
 const { grokRelayService } = await import('../src/modules/relay/relay_grok_relay_service.js')
+const { router: grokRouter } = await import('../src/modules/relay/relay_grok_routes.js')
 const { openaiRoutes } = await import('../src/modules/relay/relay_openai_routes.js')
 const { router: apiStatsRouter } = await import('../src/modules/admin/admin_api_stats_routes.js')
 const { router: userRouter } = await import('../src/modules/user/user_routes.js')
@@ -292,6 +296,7 @@ const buildApp = () => {
   app.post('/api/v1/messages', authenticateApiKey, (_req, res) => res.json({ ok: true }))
   app.post('/v1beta/models/gemini-2.5-pro:generateContent', authenticateApiKey, (_req, res) => res.json({ ok: true }))
   app.use('/openai', openaiRoutes)
+  app.use('/grok', grokRouter)
   app.use('/apiStats', apiStatsRouter)
   app.use('/users', userRouter)
   app.use(errorHandler)
@@ -313,6 +318,38 @@ beforeEach(() => {
 })
 
 describe('bilingual gateway auth envelopes & self-service API Key renewal', () => {
+  test.each(['/grok/v1/responses', '/grok/v1/messages'])('Grok 权限不足按入站协议返回双语拒绝 %s', async (url) => {
+    const id = crypto.randomUUID()
+    const key = await createFixtureKey({ id })
+    await fakeClient.hset(RedisKeys.apiKey.byId(id), { permissions: '["openai"]' })
+    const result = await request(buildApp())
+      .post(url)
+      .set('Authorization', `Bearer ${key}`)
+      .send({ model: 'grok-test' })
+    expect(result.status).toBe(403)
+    expect(result.body.error.type).toBe('permission_error')
+    expect(result.body.error.message).toContain('Grok 权限 / ')
+    if (url.endsWith('messages')) {
+      expect(result.body.type).toBe('error')
+    } else {
+      expect(result.body.error.code).toBe('permission_denied')
+    }
+  })
+
+  test('Grok 路由参数错误保留错误码和参数名', async () => {
+    const key = await createFixtureKey({ id: crypto.randomUUID() })
+    const result = await request(buildApp())
+      .post('/grok/responses')
+      .set('Authorization', `Bearer ${key}`)
+      .send({ background: true })
+    expect(result.status).toBe(400)
+    expect(result.body.error).toMatchObject({
+      code: 'unsupported_parameter',
+      param: 'background',
+      message: expect.stringContaining(' / '),
+    })
+  })
+
   test.each(['/openai/responses?model=gpt-5', '/v1/realtime?model=gpt-realtime'])(
     'WebSocket %s 握手直接选号成功时进入上游代理',
     async (url) => {

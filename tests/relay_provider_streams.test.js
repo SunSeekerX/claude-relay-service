@@ -28,6 +28,7 @@ const requestDetailService = {
 }
 const openaiResponsesAccountService = {
   getAccount: jest.fn(),
+  recordUsage: jest.fn().mockResolvedValue(undefined),
   updateAccountUsage: jest.fn().mockResolvedValue(undefined),
   updateUsageQuota: jest.fn().mockResolvedValue(undefined),
 }
@@ -59,7 +60,24 @@ const geminiAccount = {
   apiKey: 'fixture-key',
 }
 
+const countVisibleContent = jest.fn(async ({ texts, outputText }) => ({
+  contentTokens: texts.join('').length,
+  outputTokens: outputText?.length,
+  source: 'node-vocabulary',
+  selection: { tokenizer: 'fixture-vocabulary' },
+}))
+const azureAccountService = {
+  selectAvailableAccount: jest.fn().mockResolvedValue({
+    id: 'account',
+    apiMode: 'v1',
+    azureEndpoint: 'https://fixture.invalid',
+    deploymentName: 'azure-model',
+  }),
+  updateAccountUsage: jest.fn(),
+}
 const modules = {
+  '../src/modules/account/account_azure_openai_service.js': azureAccountService,
+  '../src/modules/tokenizer/tokenizer_service.js': { countVisibleContent },
   '../src/modules/relay/relay_routing_service.js': { getLegacyProviderModels: async () => [] },
   '../src/modules/relay/relay_test_prompt_config_service.js': { testPromptConfigService: {} },
   axios: { default: axios },
@@ -155,10 +173,6 @@ const modules = {
     handleNonProtocolUpstream: jest.fn(),
   },
   '../src/modules/relay/relay_openai_compact_v2.js': { applyOpenAIServiceTierAlias: jest.fn() },
-  '../src/modules/relay/relay_openai_model_alias.js': {
-    applyOpenAIPublicModelAlias: jest.fn(),
-    normalizeKnownOpenAICodexModel: () => null,
-  },
   '../src/modules/relay/relay_codex_bootstrap_normalize.js': {
     normalizeCodexBootstrapBody: jest.fn((body) => ({ body, changed: false })),
   },
@@ -179,6 +193,7 @@ const { claudeConsoleRelayService } = await import('../src/modules/relay/relay_c
 const { grokRelayService } = await import('../src/modules/relay/relay_grok_relay_service.js')
 const { modelPromoService, PROMO_SNAPSHOT } = await import('../src/modules/pricing/pricing_model_promo_service.js')
 const { CodexToOpenAIConverter } = await import('../src/modules/relay/relay_codex_to_openai.js')
+const { attachResponsesToChatBridge } = await import('../src/modules/relay/relay_openai_chat_bridge.js')
 const { openaiResponsesRelayService } = await import('../src/modules/relay/relay_openai_responses_relay_service.js')
 const { handleMessages, handleStandardGenerateContent, handleStandardStreamGenerateContent } =
   await import('../src/modules/relay/relay_gemini_handlers_routes.js')
@@ -251,7 +266,301 @@ beforeEach(() => {
   videoDb.eval.mockReset().mockResolvedValue(1)
 })
 
+describe('native Chat usage and provider-specific settlement', () => {
+  const chat = (stream = true) => {
+    const res = makeResponse()
+    const req = makeRequest(res, {
+      model: 'gpt-test',
+      stream,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'abc' },
+            { type: 'image_url', image_url: { url: 'private' } },
+          ],
+        },
+      ],
+    })
+    req.path = '/v1/chat/completions'
+    return { req, res }
+  }
+  const first = { id: 'chatcmpl-a', choices: [{ delta: { content: 'he' }, finish_reason: null }] }
+  const last = { id: 'chatcmpl-a', choices: [{ delta: { content: 'llo' }, finish_reason: 'stop' }] }
+  const run = (req, res, events) =>
+    openaiResponsesRelayService._handleStreamResponse(
+      upstream(events),
+      res,
+      account,
+      req.apiKey,
+      'gpt-test',
+      jest.fn(),
+      req,
+    )
+
+  it.each([true, false])(
+    'settles visible input and output only on success without usage, stream=%s',
+    async (stream) => {
+      const { req, res } = chat(stream)
+      if (stream) {
+        await run(req, res, [first, last])
+      } else {
+        const data = {
+          id: first.id,
+          choices: [{ message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+        }
+        await openaiResponsesRelayService._handleNormalResponse(
+          { status: 200, data },
+          res,
+          account,
+          req.apiKey,
+          'gpt-test',
+          req,
+        )
+      }
+      expect(countVisibleContent).toHaveBeenCalledTimes(1)
+      expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
+      const call = apiKeyService.recordUsage.mock.calls[0]
+      expect(call[1]).toMatchObject({ input_tokens: 3, output_tokens: 5, cache_read_input_tokens: 0 })
+      expect(call[6]).toMatchObject({
+        tokenCountEstimate: true,
+        tokenCountEstimateMethod: 'fixture-vocabulary',
+        upstreamResponseId: first.id,
+      })
+      expect(openaiResponsesAccountService.updateAccountUsage).toHaveBeenCalledWith(account.id, 8)
+      expect(axios).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([true, false])(
+    'requests usage upstream and honors the client setting %s, including explicit zero',
+    async (include) => {
+      const { req, res } = chat()
+      req.body.stream_options = { include_usage: include, include_obfuscation: false }
+      openaiResponsesAccountService.getAccount.mockResolvedValue({
+        ...account,
+        baseApi: 'https://example.invalid/v1',
+        apiKey: 'fixture',
+        providerEndpoint: 'auto',
+      })
+      const zero = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+      axios.mockResolvedValueOnce(
+        upstream([{ ...first, usage: null }, last, { id: first.id, choices: [], usage: zero }]),
+      )
+      await openaiResponsesRelayService.handleRequest(req, res, account, req.apiKey)
+      expect(axios).toHaveBeenCalledTimes(1)
+      expect(axios.mock.calls[0][0]).toMatchObject({
+        url: 'https://example.invalid/v1/chat/completions',
+        data: { stream_options: { include_usage: true, include_obfuscation: false } },
+      })
+      expect(req.body.stream_options.include_usage).toBe(include)
+      const events = new IncrementalSSEParser().feed(res.chunks.join('')).map((event) => event.data)
+      expect(events).toHaveLength(include ? 3 : 2)
+      expect(events.at(-1).usage).toEqual(include ? zero : undefined)
+      expect(events[0].choices).toEqual(first.choices)
+      expect(countVisibleContent).not.toHaveBeenCalled()
+      expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
+      expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({ input_tokens: 0, output_tokens: 0 })
+    },
+  )
+
+  it.each(['failure', 'eof', 'disconnect'])('does not estimate a partial generation after %s', async (mode) => {
+    const { req, res } = chat()
+    req._crsClientGone = mode === 'disconnect'
+    const failure = { error: { code: 'stream_timeout', message: 'timeout' } }
+    await run(req, res, mode === 'failure' ? [first, failure] : mode === 'eof' ? [first] : [first, last])
+    expect(countVisibleContent).not.toHaveBeenCalled()
+    expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+    expect(requestDetailService.captureUnmeteredRequest).toHaveBeenCalledTimes(1)
+    expect(req._crsUpstreamResponseId).toBe(first.id)
+    expect(axios).not.toHaveBeenCalled()
+  })
+
+  it('does not estimate a partial multi-choice stream with a missing candidate and an invalid index', async () => {
+    const { req, res } = chat()
+    req.body.n = 2
+    await run(req, res, [first, last, { choices: [{ index: 2, finish_reason: 'stop' }] }])
+    expect(countVisibleContent).not.toHaveBeenCalled()
+    expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+    expect(requestDetailService.captureUnmeteredRequest.mock.calls[0][1].result).toMatchObject({
+      statusCode: 502,
+      errorCode: 'upstream_stream_incomplete',
+    })
+  })
+
+  it('never treats Chat quality fields as media usage after a Grok stream failure', async () => {
+    const { req, res } = chat()
+    req.body.quality = 'high'
+    await grokRelayService._handleStreamResponse(
+      upstream([first, { error: { code: 'stream_timeout' } }]),
+      res,
+      account,
+      req.apiKey,
+      'grok-4.7',
+      req,
+      { endpointKind: 'chat', effectiveEndpointKind: 'chat' },
+    )
+    expect(requestDetailService.captureUnmeteredRequest).toHaveBeenCalledTimes(1)
+    expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+    expect(countVisibleContent).not.toHaveBeenCalled()
+  })
+
+  it('preserves Grok charge evidence independently of estimated visible text', async () => {
+    const { req, res } = chat()
+    await grokRelayService._handleStreamResponse(
+      upstream([first, last, { choices: [], usage: { cost_in_usd_ticks: 300000 } }]),
+      res,
+      account,
+      req.apiKey,
+      'grok-4.7',
+      req,
+      { endpointKind: 'chat', effectiveEndpointKind: 'chat' },
+    )
+    const call = apiKeyService.recordUsage.mock.calls[0]
+    expect(call[1]).toMatchObject({ input_tokens: 3, output_tokens: 5, cost_in_usd_ticks: 300000 })
+    expect(call[5].tokenCountEstimate).toBe(true)
+    expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects deferred Grok jobs before scheduling', async () => {
+    const { req, res } = chat(false)
+    req.body.deferred = true
+    await grokRelayService.relayChatCompletions(req, res, req.apiKey)
+    expect(res.statusCode).toBe(400)
+    expect(res.body.error).toMatchObject({ code: 'unsupported_parameter', param: 'deferred' })
+    expect(grokScheduler.selectAccount).not.toHaveBeenCalled()
+    expect(axios).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [55, true],
+    [55, false],
+    [220, true],
+  ])('accounts for Grok reasoning exactly once with completion=%i, stream=%s', async (completion, stream) => {
+    const { req, res } = chat(stream)
+    const raw = {
+      prompt_tokens: 1259,
+      prompt_tokens_details: { cached_tokens: 1152 },
+      completion_tokens: completion,
+      completion_tokens_details: { reasoning_tokens: 165 },
+      total_tokens: 1479,
+      cost_in_usd_ticks: 21100000,
+    }
+    const options = { endpointKind: 'chat', effectiveEndpointKind: 'chat' }
+    if (stream) {
+      await grokRelayService._handleStreamResponse(
+        upstream([first, last, { choices: [], usage: raw }]),
+        res,
+        account,
+        req.apiKey,
+        'grok-4.7',
+        req,
+        options,
+      )
+    } else {
+      await grokRelayService._handleNormalResponse(
+        { status: 200, headers: {}, data: { choices: [], usage: raw } },
+        res,
+        account,
+        req.apiKey,
+        'grok-4.7',
+        req,
+        options,
+      )
+    }
+    expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
+    expect(apiKeyService.recordUsage.mock.calls[0][1]).toMatchObject({
+      input_tokens: 107,
+      cache_read_input_tokens: 1152,
+      output_tokens: 220,
+      reasoning_tokens: 165,
+      reasoning_included_in_output: true,
+      _upstreamUsage: { completion_tokens: completion },
+    })
+  })
+})
+
+describe('Responses to Chat errors', () => {
+  const bridge = (stream) => {
+    const res = makeResponse()
+    const req = makeRequest(res)
+    attachResponsesToChatBridge(req, res, new CodexToOpenAIConverter(), 'gpt-test', stream)
+    return { res, req }
+  }
+
+  it.each([true, false])('normalizes a flat failure exactly once before trailing events, stream %s', (stream) => {
+    const { res, req } = bridge(stream)
+    const event = {
+      type: 'error',
+      code: 'previous_response_not_found',
+      message: 'Missing response https://private.example',
+    }
+    res.write(`data: ${JSON.stringify(event)}\n\n`)
+    res.end('data: {"type":"response.completed","response":{}}\n\ndata: [DONE]\n\n')
+    const body = stream ? new IncrementalSSEParser().feed(res.chunks.join(''))[0].data : res.body
+    expect(body.error).toMatchObject({
+      code: 'previous_response_not_found',
+      type: 'invalid_request_error',
+      param: null,
+      message: expect.stringContaining('未找到关联的历史会话响应'),
+    })
+    expect(body.error.message).not.toContain('private.example')
+    expect(req._crsBridgeFailure).toBeUndefined()
+    expect(res.chunks).toHaveLength(stream ? 1 : 0)
+    expect(res.statusCode).toBe(stream ? 200 : 400)
+  })
+
+  it.each([true, false])('returns one bilingual conversion error for an interrupted stream, stream %s', (stream) => {
+    const { res, req } = bridge(stream)
+    res.end('data: {"type":"response.created","response":{"id":"r"}}\n\n')
+    const body = stream ? new IncrementalSSEParser().feed(res.chunks.join('')).at(-1).data : res.body
+    expect(body.error).toMatchObject({ code: 'protocol_conversion_failed', type: 'server_error', param: null })
+    expect(body.error.message).toContain(' / Upstream stream ended')
+    expect(req._crsBridgeFailure.errorCode).toBe('protocol_conversion_failed')
+    expect(res.chunks.join('')).not.toContain('[DONE]')
+    expect(res.statusCode).toBe(stream ? 200 : 502)
+  })
+
+  it('preserves rate limits in JSON and catches malformed upstream responses without leaking the exception', () => {
+    const { res } = bridge(false)
+    res.json({ status: 'failed', error: { code: 'rate_limit_exceeded', resets_in_seconds: 15 } })
+    expect(res.statusCode).toBe(429)
+    expect(res.body.error).toMatchObject({ code: 'rate_limit_exceeded', resets_in_seconds: 15 })
+    const malformed = bridge(false)
+    malformed.res.json({ status: 'completed', output: [{ type: 'message', content: {} }] })
+    expect(malformed.res.statusCode).toBe(502)
+    expect(malformed.res.body.error.code).toBe('protocol_conversion_failed')
+    expect(malformed.res.body.error.message).toContain(' / Unable to convert')
+  })
+
+  it('finishes a valid Chat stream only once', () => {
+    const { res } = bridge(true)
+    res.end('data: {"type":"response.done","response":{"status":"completed"}}\n\ndata: [DONE]\n\n')
+    expect(res.chunks).toHaveLength(2)
+    expect(res.chunks[0]).toContain('"finish_reason":"stop"')
+    expect(res.chunks[1]).toBe('data: [DONE]\n\n')
+  })
+})
+
 describe('Grok forwarding contracts', () => {
+  it.each([
+    [403, 'binding_error', 'grok_binding_dedicated_unavailable'],
+    [402, 'resource_exhausted', 'grok_pool_exhausted'],
+  ])(
+    'preserves Grok scheduler status %s and code while hiding internal identifiers',
+    async (statusCode, type, code) => {
+      grokScheduler.selectAccount.mockRejectedValueOnce(
+        Object.assign(new Error('Bound Grok account internal-account is unavailable'), { statusCode, type, code }),
+      )
+      const res = makeResponse()
+      const req = makeRequest(res, { model: 'grok-test', input: 'hi' })
+      await grokRelayService.relayResponses(req, res, req.apiKey)
+      expect(res.statusCode).toBe(statusCode)
+      expect(res.body.error).toMatchObject({ type, code, param: null, message: expect.stringContaining(' / ') })
+      expect(res.body.error.message).not.toContain('internal-account')
+      expect(axios).not.toHaveBeenCalled()
+    },
+  )
   it.each([
     ['native', {}],
     ['chat', { reverseBridgeToChat: true }],
@@ -359,6 +668,7 @@ describe('Grok forwarding contracts', () => {
       await grokRelayService.relayResponses(req, res, req.apiKey)
       expect(res.statusCode).toBe(501)
       expect(res.body.error.code).toBe('compact_not_supported')
+      expect(res.body.error.message).toContain('不支持原生 Responses 压缩 / ')
       expect(axios).toHaveBeenCalledTimes(1)
       expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
       expect(markTempUnavailable).not.toHaveBeenCalled()
@@ -799,22 +1109,82 @@ describe('OpenAI Responses stream completion', () => {
   })
 
   it.each([true, false])('preserves the Azure tier without usage (stream=%s)', async (stream) => {
-    const azure = await import('../src/modules/relay/relay_azure_openai_relay_service.js')
+    const { relayAzureOpenAI } = await import('../src/modules/relay/relay_azure_openai_relay_service.js')
     const res = makeResponse()
     res.req = makeRequest(res, { model: 'gpt-test', stream, service_tier: 'priority' })
-    if (stream) {
-      await azure.handleStreamResponse(
-        upstream([
-          { type: 'response.created', response: { id: 'azure', service_tier: 'auto' } },
-          { type: 'response.completed', response: { id: 'azure' } },
-        ]),
-        res,
-      )
-    } else {
-      azure.handleNonStreamResponse({ status: 200, headers: {}, data: { service_tier: 'auto' } }, res)
-    }
+    axios.mockResolvedValueOnce(
+      stream
+        ? upstream([
+            { type: 'response.created', response: { id: 'azure', service_tier: 'auto' } },
+            { type: 'response.completed', response: { id: 'azure' } },
+          ])
+        : { status: 200, headers: {}, data: { service_tier: 'auto' } },
+    )
+    await relayAzureOpenAI(res.req, res, 'responses')
     expect(res.req._crsUpstreamServiceTier).toBe('auto')
     expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])(
+    'settles Azure cache buckets, model, tier and account totals once (stream=%s)',
+    async (stream) => {
+      const { relayAzureOpenAI } = await import('../src/modules/relay/relay_azure_openai_relay_service.js')
+      const res = makeResponse()
+      const req = makeRequest(res, { model: 'gpt-test', stream, messages: [{ role: 'user', content: 'hi' }] })
+      const raw = {
+        prompt_tokens: 10000,
+        completion_tokens: 100,
+        prompt_tokens_details: {
+          cached_tokens: 8000,
+          cache_write_tokens: 1000,
+          cache_write_tokens_details: { ttl_30m_tokens: 600, ttl_12h_tokens: 400 },
+        },
+      }
+      const data = {
+        model: 'gpt-test',
+        id: 'chatcmpl-up',
+        choices: [{ finish_reason: 'stop' }],
+        service_tier: 'priority',
+        usage: raw,
+      }
+      axios.mockResolvedValueOnce(stream ? upstream([data]) : { status: 200, data, headers: {} })
+      await relayAzureOpenAI(req, res, 'chat/completions')
+      expect(axios).toHaveBeenCalledTimes(1)
+      expect(apiKeyService.recordUsage).toHaveBeenCalledTimes(1)
+      const recorded = apiKeyService.recordUsage.mock.calls[0]
+      expect(recorded[1]).toMatchObject({
+        input_tokens: 1000,
+        output_tokens: 100,
+        cache_read_input_tokens: 8000,
+        cache_creation_input_tokens: 1000,
+        cache_write_tokens_details: { ttl_30m_tokens: 600, ttl_12h_tokens: 400 },
+        _upstreamUsage: { prompt_tokens: 10000 },
+      })
+      expect(recorded[5]).toBe('priority')
+      expect(recorded[6].upstreamResponseId).toBe('chatcmpl-up')
+      expect(azureAccountService.updateAccountUsage).toHaveBeenCalledWith('account', 10100)
+      if (stream) {
+        expect(axios.mock.calls[0][0].data.stream_options).toEqual({ include_usage: true })
+        expect(res.chunks.join('')).not.toContain('prompt_tokens')
+      }
+    },
+  )
+
+  it('keeps Azure SSE failures unmetered even when generated content contains usage-like fields', async () => {
+    const { relayAzureOpenAI } = await import('../src/modules/relay/relay_azure_openai_relay_service.js')
+    const res = makeResponse()
+    const req = makeRequest(res, { model: 'gpt-test', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+    axios.mockResolvedValueOnce(
+      upstream([
+        { choices: [{ delta: { content: 'partial', usage: { prompt_tokens: 123 } } }] },
+        { error: { code: 'stream_timeout', message: 'timed out' } },
+      ]),
+    )
+    await relayAzureOpenAI(req, res, 'chat/completions')
+    expect(apiKeyService.recordUsage).not.toHaveBeenCalled()
+    expect(countVisibleContent).not.toHaveBeenCalled()
+    expect(requestDetailService.captureUnmeteredRequest).toHaveBeenCalledTimes(1)
+    expect(requestDetailService.captureUnmeteredRequest.mock.calls[0][1].result.errorCode).toBe('stream_timeout')
   })
 
   it.each([true, false])('uses the settled real cost once for account quota (stream=%s)', async (stream) => {

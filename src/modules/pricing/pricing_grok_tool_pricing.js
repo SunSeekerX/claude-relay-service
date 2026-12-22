@@ -37,6 +37,12 @@ export const calculateGrokToolCost = (usage, pricing) => {
   return { counts, breakdown, total }
 }
 
+export const hasGrokChargeDetails = (usage) =>
+  Boolean(
+    usage?.server_side_tool_usage_details ||
+    (usage?.cost_in_usd_ticks !== undefined && usage.cost_in_usd_ticks !== null),
+  )
+
 export const getGrokUpstreamCost = (usage) => {
   const raw = usage?.cost_in_usd_ticks
   if (raw === undefined || raw === null) {

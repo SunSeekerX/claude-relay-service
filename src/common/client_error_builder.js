@@ -133,6 +133,7 @@ const SECRET_PATTERNS = [
   /Bearer\s+[a-zA-Z0-9._-]{12,}/gi,
   /sk-ant-[a-zA-Z0-9_-]{8,}/g,
   /sk-[a-zA-Z0-9_-]{16,}/g,
+  /xai-[a-zA-Z0-9_-]{16,}/g,
   /AIza[a-zA-Z0-9_-]{10,}/g,
   /ya29\.[a-zA-Z0-9._-]{10,}/g,
 ]
@@ -254,6 +255,8 @@ const ERROR_CODE_ZH_HINTS = {
   model_pricing_unavailable: '该模型暂未配置计费价格，无法调用',
   relay_route_error: '调用入口配置或路由校验失败',
   timeout_error: '请求超时，请稍后重试',
+  first_response_budget: '等待上游首次有效输出超时',
+  stream_timeout: '上游流式响应超时',
   upstream_stream_error: '上游流式连接异常中断，请重试',
   upstream_stream_incomplete: '上游流式响应未完整结束，请重试',
   response_incomplete: '响应未完整结束',
@@ -311,7 +314,7 @@ export const ensureBilingualMessage = (rawMessage, { statusCode = 400, code = ''
   if (HAS_CJK_RE.test(trimmed)) {
     return `${trimmed} / ${prefix.en}`.slice(0, 600)
   }
-  const codeHint = normalizedCode ? ERROR_CODE_ZH_HINTS[normalizedCode] : ''
+  const codeHint = Object.hasOwn(ERROR_CODE_ZH_HINTS, normalizedCode) ? ERROR_CODE_ZH_HINTS[normalizedCode] : ''
   if (codeHint) {
     return `${codeHint} / ${trimmed}`.slice(0, 600)
   }
@@ -490,6 +493,11 @@ const CLIENT_ACTIONABLE_CODES = new Set([
 const CLIENT_ACTIONABLE_MESSAGE_RE =
   /session is blocked|start a new session|blocked by cyber|cyber-security policy|网络安全策略|开启新会话|该会话已被|content\s*policy|usage\s*policy|content\s*filter|被屏蔽/i
 
+const RATE_LIMIT_CODES = new Set(['rate_limit_error', 'rate_limit_exceeded', 'usage_limit_reached', 'slow_down'])
+
+export const isResponsesRateLimitError = (error) =>
+  Boolean(error && (RATE_LIMIT_CODES.has(error.code) || RATE_LIMIT_CODES.has(error.type)))
+
 // 仅保留已知请求错误码，避免未知渠道把账号标识或凭据编码进 code。
 const PUBLIC_REQUEST_ERROR_CODES = new Set([
   'invalid_request_error',
@@ -502,6 +510,7 @@ const PUBLIC_REQUEST_ERROR_CODES = new Set([
   'unsupported_parameter',
   'unsupported_value',
   'model_not_found',
+  'not_found_error',
   'context_length_exceeded',
   'exceed_context_size_error',
   'input_too_large',
@@ -694,7 +703,9 @@ export const buildClientError = ({
   // 客户端可自愈类：保留 4xx 语义 + 透传脱敏双语化原文，避免 502 误导重试
   if (isClientActionableUpstreamError(statusCode, upstreamBody)) {
     const clientStatus = statusCode >= 400 && statusCode < 500 ? statusCode : 403
-    const upstreamCode = extractUpstreamErrorCode(upstreamBody)
+    const candidate = extractUpstreamErrorCode(upstreamBody)
+    const upstreamCode =
+      CLIENT_ACTIONABLE_CODES.has(candidate) || PUBLIC_REQUEST_ERROR_CODES.has(candidate) ? candidate : ''
     const type =
       clientStatus === 403 || /permission|policy|blocked/i.test(upstreamCode)
         ? 'permission_error'
@@ -741,14 +752,134 @@ export const buildClientError = ({
   }
 }
 
-export const buildWebSocketClientError = (error) => {
+const responsesErrorPayload = (event) =>
+  event.response?.status_details?.error ?? event.response?.error ?? event.error ?? event
+
+// 流内失败没有可靠的 HTTP 状态时，仅从可公开的协议错误码恢复请求或限流语义。
+export const buildResponsesEventError = (event) => {
+  const raw = responsesErrorPayload(event)
+  const error = typeof raw === 'string' ? { message: raw, code: event.code } : raw
+  const upstreamBody = { error }
+  const code = extractUpstreamErrorCode(upstreamBody)
+  let statusCode = Number.isInteger(event.status)
+    ? event.status
+    : (event.status_code ?? error.status ?? error.status_code)
+  if (!Number.isInteger(statusCode) || statusCode < 400 || statusCode >= 600) {
+    if (isResponsesRateLimitError(error) || code === 'websocket_connection_limit_reached') {
+      statusCode = 429
+    } else if (PUBLIC_REQUEST_ERROR_CODES.has(code) || CLIENT_ACTIONABLE_CODES.has(code)) {
+      statusCode = 400
+    } else {
+      statusCode = code === 'overloaded_error' ? 529 : 502
+    }
+  }
+  const result = buildClientError({
+    statusCode,
+    upstreamBody,
+    retryAfterSeconds:
+      statusCode === 429 && Number.isFinite(error.resets_in_seconds) && error.resets_in_seconds > 0
+        ? error.resets_in_seconds
+        : null,
+  })
+  const output = result.body.error
+  if (statusCode === 429 && RATE_LIMIT_CODES.has(code)) {
+    output.code = code
+  } else if (code === 'websocket_connection_limit_reached') {
+    output.code = code
+    output.message =
+      'WebSocket 连接已达上限，请稍后重新连接 / WebSocket connection limit reached. Please reconnect later.'
+  } else if (['server_error', 'upstream_stream_error', 'upstream_stream_incomplete'].includes(code)) {
+    output.code = code
+  }
+  return result
+}
+
+export const toClientWebSocketEvent = (event, requestId) => {
+  const details = event?.response?.status_details
+  if (
+    event?.type !== 'error' &&
+    event?.type !== 'response.failed' &&
+    !event?.error &&
+    !event?.response?.error &&
+    !details?.error
+  ) {
+    return event
+  }
+  const { statusCode, body } = buildResponsesEventError(event)
+  const raw = responsesErrorPayload(event)
+  const output = { type: event.type ?? 'error' }
+  for (const key of ['sequence_number', 'stream_id', 'event_id', 'response_id', 'item_id', 'content_index']) {
+    if (event[key] !== undefined) {
+      output[key] = event[key]
+    }
+  }
+  if (event.steer) {
+    output.steer = { id: event.steer.id, previous_response_id: event.steer.previous_response_id }
+  }
+  // 只带回排障与退避所需信息，避免把上游 headers 或重复的 msg 原样带出。
+  const headers = {}
+  for (const source of [event.headers, raw.headers]) {
+    if (!source) {
+      continue
+    }
+    for (const [key, value] of Object.entries(source)) {
+      const name = key.toLowerCase()
+      if (
+        ['x-request-id', 'retry-after', 'retry-after-ms'].includes(name) &&
+        (Number.isFinite(value) || (typeof value === 'string' && extractSafeMessage(value) === value))
+      ) {
+        headers[name] = value
+      }
+    }
+  }
+  const id = event.request_id ?? raw.request_id ?? headers['x-request-id'] ?? requestId
+  if (typeof id === 'string' && id && extractSafeMessage(id) === id) {
+    output.request_id = id
+  }
+  if (Object.keys(headers).length) {
+    output.headers = headers
+  }
+  if (details?.error) {
+    output.response = { ...event.response, status_details: { ...details, error: body.error } }
+  } else if (event.response) {
+    output.response = { ...event.response, error: body.error }
+  } else if (event.type === 'error' && !event.error) {
+    const { code, message, param, resets_in_seconds } = body.error
+    Object.assign(output, { code, message, param, resets_in_seconds })
+  } else {
+    output.error = body.error
+    if (raw.event_id) {
+      output.error.event_id = raw.event_id
+    }
+  }
+  if (event.status !== undefined || event.status_code !== undefined || (output.type === 'error' && output.error)) {
+    output.status = statusCode
+  }
+  return output
+}
+
+export const rewriteUpstreamWebSocketText = (text, requestId) => {
+  if (!text.includes('"error"') && !text.includes('response.failed')) {
+    return text
+  }
+  let event
+  try {
+    event = JSON.parse(text)
+  } catch {
+    return text
+  }
+  const output = toClientWebSocketEvent(event, requestId)
+  return output === event ? text : JSON.stringify(output)
+}
+
+export const buildWebSocketClientError = (error, gatewayMessage) => {
   if (Number.isInteger(error?.statusCode) && !error?.response && !error?.upstream) {
-    const safeMsg = extractSafeMessage(error.message) || error.message || ''
     const gateway = buildGatewayClientError({
       statusCode: error.statusCode,
       protocol: 'openai',
+      type: error.type,
       code: extractUpstreamErrorCode({ error }) || null,
-      message: safeMsg,
+      message: gatewayMessage ?? extractSafeMessage(error.message),
     })
     return { type: 'error', status: gateway.statusCode, ...gateway.body }
   }
@@ -808,7 +939,13 @@ export const writeUpstreamHttpUpgradeError = (socket, { req = null, statusCode =
 }
 
 const resolveErrorStatusHint = (code) =>
-  /rate_limit|usage_limit|slow_down/i.test(code) ? 429 : /server_error|overloaded/i.test(code) ? 503 : 400
+  /rate_limit|usage_limit|slow_down/i.test(code)
+    ? 429
+    : /timeout|first_response_budget/i.test(code)
+      ? 504
+      : /server_error|upstream_error|overloaded/i.test(code)
+        ? 503
+        : 400
 
 const sanitizeAndBilingualizeErrorObj = (errObj) => {
   const originalMsg =

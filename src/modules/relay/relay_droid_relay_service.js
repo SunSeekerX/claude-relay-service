@@ -18,7 +18,9 @@ import {
 } from './relay_request_detail_helper.js'
 import { IncrementalSSEParser } from './relay_sse_parser.js'
 import { ClaudeStreamState } from './relay_claude_stream_state.js'
-import { ResponsesStreamState } from './relay_responses_stream_state.js'
+import { ResponsesStreamState, hasReportedTokenUsage } from './relay_responses_stream_state.js'
+import { chatClientFrame, estimateChatCompletion } from './relay_chat_usage.js'
+import { requestDetailService } from './relay_request_detail_service.js'
 import { createStreamBackpressure } from '../../common/stream_helper.js'
 import { buildClientError } from '../../common/client_error_builder.js'
 import { RedisKeys } from '../../infra/redis_key.js'
@@ -226,6 +228,10 @@ class DroidRelayService {
         throw new Error(`No available Droid account for endpoint type: ${normalizedEndpoint}`)
       }
 
+      if (clientRequest) {
+        clientRequest._crsAccountId = account.id
+        clientRequest._crsAccountType = 'droid'
+      }
       // 获取认证凭据：支持 Access Token 和 API Key 两种模式
       if (
         typeof account.authenticationMethod === 'string' &&
@@ -446,7 +452,6 @@ class DroidRelayService {
   ) {
     return new Promise((resolve, reject) => {
       const url = new URL(apiUrl)
-      const keyId = apiKeyData?.id
       const bodyString = JSON.stringify(processedBody)
       const contentLength = Buffer.byteLength(bodyString)
       const requestHeaders = {
@@ -480,36 +485,39 @@ class DroidRelayService {
       const state =
         endpointType === 'anthropic'
           ? new ClaudeStreamState({ model })
-          : new ResponsesStreamState({ model, protocol: endpointType === 'comm' ? 'chat' : 'responses' })
+          : new ResponsesStreamState({
+              model,
+              protocol: endpointType === 'comm' ? 'chat' : 'responses',
+              choices: requestBody.n,
+            })
       let finishing = false
       let upstreamSentError = false
       let observedServiceTier
       let backpressure = null
       let detachDisconnect = null
-      const observe = (events) => {
-        for (const event of events) {
-          if (event.type === 'data') {
-            const data = event.data.type ? event.data : { ...event.data, type: event.name }
-            const response = data.response ?? data
-            if (Object.hasOwn(response, 'service_tier')) {
-              observedServiceTier = response.service_tier
-            }
-            state.observe(data)
-            upstreamSentError ||= data.type === 'error' || data.type === 'response.failed' || Boolean(data.error)
-          } else if (event.type === 'done' && endpointType === 'comm') {
-            state.sawDone = true
-          }
-        }
-      }
+      const includeUsage = requestBody.stream_options?.include_usage === true
       const forwardFrames = (frames) => {
         let out = ''
         for (const frame of frames) {
+          if (state.terminalType || state.sawDone) {
+            break
+          }
           const event = IncrementalSSEParser.parseFrame(frame)
-          observe([event])
-          if (event.type === 'data') {
+          if (event.type === 'invalid') {
+            throw new Error('Invalid upstream SSE event')
+          }
+          if (event.type === 'done' && endpointType === 'comm') {
+            state.sawDone = true
+          } else if (event.type === 'data') {
             const rawData = event.data
-            const eventType = rawData?.type || event.name
-            if (eventType === 'error' || eventType === 'response.failed' || Boolean(rawData?.error)) {
+            const eventType = rawData.type ?? event.name
+            const response = rawData.response ?? rawData
+            if (Object.hasOwn(response, 'service_tier')) {
+              observedServiceTier = response.service_tier
+            }
+            state.observe(rawData.type ? rawData : { ...rawData, type: eventType })
+            if (eventType === 'error' || eventType === 'response.failed' || rawData.error) {
+              upstreamSentError = true
               if (endpointType === 'openai') {
                 const { clientError } = state.result()
                 if (clientError) {
@@ -529,7 +537,7 @@ class DroidRelayService {
               continue
             }
           }
-          out += frame
+          out += endpointType === 'comm' ? (chatClientFrame(frame, event.data, includeUsage) ?? '') : frame
         }
         if (out && !clientResponse.destroyed && !clientResponse.writableEnded && !clientResponse.write(out)) {
           void backpressure?.waitForDrain()
@@ -547,37 +555,19 @@ class DroidRelayService {
             transportError = error
           }
           const result = state.finish(transportError)
-          const rawUsage = state.usage ?? {}
-          const requestMeta = createRequestDetailMeta(clientRequest, {
-            upstreamServiceTier: observedServiceTier,
-            requestBody,
-            stream: true,
-            ...result,
-            protocolTerminal: state.terminalType,
-          })
-          requestMeta.serviceTier = resolveOpenAIServiceTier(observedServiceTier, requestBody.service_tier)
           if (!skipUsageRecord) {
-            const { normalizedUsage, costs } = await this._recordUsageFromStreamData(
-              rawUsage,
-              apiKeyData,
-              account,
-              state.model ?? rawUsage.model ?? model,
-              requestMeta,
-              endpointType,
-            )
-            await this._applyRateLimitTracking(
-              clientRequest?.rateLimitInfo,
-              {
-                inputTokens: normalizedUsage.input_tokens,
-                outputTokens: normalizedUsage.output_tokens,
-                cacheCreateTokens: normalizedUsage.cache_creation_input_tokens,
-                cacheReadTokens: normalizedUsage.cache_read_input_tokens,
-              },
-              model,
-              ' [stream]',
-              keyId,
-              costs,
-            )
+            const usage = endpointType === 'anthropic' ? state.getUsage() : state.usage
+            const estimate =
+              endpointType === 'comm' && !clientResponse.destroyed ? await state.estimateChatUsage(clientRequest) : null
+            await this._settleUsage(apiKeyData, account, clientRequest, requestBody, endpointType, {
+              model: state.model ?? usage?.model ?? model,
+              usage,
+              estimate,
+              stream: true,
+              responseId: state.responseId,
+              serviceTier: observedServiceTier,
+              result: { ...result, protocolTerminal: state.terminalType },
+            })
           }
           if (!clientResponse.destroyed && !clientResponse.writableEnded) {
             if (result.statusCode >= 400 && !upstreamSentError) {
@@ -626,7 +616,9 @@ class DroidRelayService {
       }
 
       const req = https.request(options, (res) => {
-        logger.info(`Factory.ai stream response status: ${res.statusCode}`)
+        if (clientRequest) {
+          clientRequest._crsUpstreamHeaders = res.headers
+        }
 
         // 错误响应
         if (res.statusCode !== 200) {
@@ -634,13 +626,11 @@ class DroidRelayService {
 
           res.on('data', (chunk) => {
             chunks.push(chunk)
-            logger.info(`got ${chunk.length} bytes of data`)
           })
 
           res.on('end', () => {
-            logger.info('res.end() reached')
             const body = Buffer.concat(chunks).toString()
-            logger.error(`Factory.ai error response body: ${body || '(empty)'}`)
+            logger.warn('Droid upstream rejected stream', { status: res.statusCode, accountId: account.id })
             const errorContext = upstreamErrorHelper.buildErrorContext({
               url: apiUrl,
               method: 'POST',
@@ -750,17 +740,49 @@ class DroidRelayService {
     })
   }
 
-  async _recordUsageFromStreamData(
-    usageData,
-    apiKeyData,
-    account,
-    model,
-    requestMeta = null,
-    endpointType = 'anthropic',
-  ) {
-    const normalizedUsage = this._normalizeUsageSnapshot(usageData, endpointType)
-    const costs = await this._recordUsage(apiKeyData, account, model, normalizedUsage, requestMeta)
-    return { normalizedUsage, costs }
+  async _settleUsage(apiKeyData, account, req, requestBody, endpointType, observation) {
+    const { model, usage, estimate, stream, responseId, serviceTier, result } = observation
+    if (req) {
+      req._crsUpstreamResponseId = responseId
+      req._crsProtocolTerminal = result.protocolTerminal
+      req._crsUpstreamServiceTier = serviceTier
+      req._crsUsageDetailHandled = true
+    }
+    if (!usage && !estimate) {
+      if (req) {
+        await requestDetailService.captureUnmeteredRequest(req, {
+          apiKeyId: apiKeyData?.id,
+          accountId: account.id,
+          accountType: 'droid',
+          result: { ...result, model, stream },
+        })
+      }
+      return
+    }
+    req?._crsRecordRelayResult?.({ ...result, hasUsage: true, final: true })
+    const meta = createRequestDetailMeta(req, {
+      ...result,
+      ...estimate,
+      upstreamServiceTier: serviceTier,
+      requestBody,
+      stream,
+    })
+    meta.serviceTier = resolveOpenAIServiceTier(serviceTier, requestBody.service_tier)
+    const tokens = estimate ? buildTokenUsagePayload(estimate) : this._normalizeUsageSnapshot(usage, endpointType)
+    const costs = await this._recordUsage(apiKeyData, account, model, tokens, meta)
+    await this._applyRateLimitTracking(
+      req?.rateLimitInfo,
+      {
+        inputTokens: tokens.input_tokens,
+        outputTokens: tokens.output_tokens,
+        cacheCreateTokens: tokens.cache_creation_input_tokens,
+        cacheReadTokens: tokens.cache_read_input_tokens,
+      },
+      model,
+      stream ? ' [stream]' : ` [${endpointType}]`,
+      apiKeyData?.id,
+      costs,
+    )
   }
 
   _normalizeUsageSnapshot(usageData = {}, endpointType = 'anthropic') {
@@ -1025,6 +1047,9 @@ class DroidRelayService {
 
     // Comm 端点：在 messages 数组前注入 system 消息
     if (endpointType === 'comm') {
+      if (processedBody.stream === true) {
+        processedBody.stream_options = { ...processedBody.stream_options, include_usage: true }
+      }
       if (this.systemPrompt && Array.isArray(processedBody.messages)) {
         const hasSystemMessage = processedBody.messages.some((m) => m && m.role === 'system')
 
@@ -1034,6 +1059,7 @@ class DroidRelayService {
           if (firstSystemIndex !== -1) {
             const existingContent = processedBody.messages[firstSystemIndex].content || ''
             if (typeof existingContent === 'string' && !existingContent.startsWith(this.systemPrompt)) {
+              processedBody.messages = [...processedBody.messages]
               processedBody.messages[firstSystemIndex] = {
                 ...processedBody.messages[firstSystemIndex],
                 content: this.systemPrompt + existingContent,
@@ -1072,57 +1098,26 @@ class DroidRelayService {
     skipUsageRecord = false,
   ) {
     const { data } = response
-    const keyId = apiKeyData?.id
-
-    // 从响应中提取 usage 数据
-    const usage = data.usage || {}
-
-    const model = requestBody.model || 'unknown'
-
-    const normalizedUsage = this._normalizeUsageSnapshot(usage, endpointType)
-
     if (!skipUsageRecord) {
-      const droidCosts = await this._recordUsage(
-        apiKeyData,
-        account,
-        model,
-        normalizedUsage,
-        Object.assign(
-          createRequestDetailMeta(clientRequest, {
-            upstreamServiceTier: data.service_tier,
-            requestBody,
-            stream: false,
-            statusCode: response.status || 200,
-          }),
-          { serviceTier: resolveOpenAIServiceTier(data.service_tier, requestBody.service_tier) },
-        ),
-      )
-
-      const totalTokens = this._getTotalTokens(normalizedUsage)
-
-      const usageSummary = {
-        inputTokens: normalizedUsage.input_tokens || 0,
-        outputTokens: normalizedUsage.output_tokens || 0,
-        cacheCreateTokens: normalizedUsage.cache_creation_input_tokens || 0,
-        cacheReadTokens: normalizedUsage.cache_read_input_tokens || 0,
+      const { model } = requestBody
+      const usage = hasReportedTokenUsage(data.usage) ? data.usage : null
+      const estimate =
+        !usage && endpointType === 'comm' && response.status === 200
+          ? await estimateChatCompletion(clientRequest, model, data)
+          : null
+      if (clientRequest) {
+        clientRequest._crsUpstreamHeaders = response.headers
       }
-
-      const endpointLabel =
-        endpointType === 'anthropic' ? ' [anthropic]' : endpointType === 'comm' ? ' [comm]' : ' [openai]'
-      await this._applyRateLimitTracking(
-        clientRequest?.rateLimitInfo,
-        usageSummary,
+      await this._settleUsage(apiKeyData, account, clientRequest, requestBody, endpointType, {
         model,
-        endpointLabel,
-        keyId,
-        droidCosts,
-      )
-
-      logger.success(`Droid request completed - Account: ${account.name}, Tokens: ${totalTokens}`)
-    } else {
-      logger.success(`Droid request completed - Account: ${account.name}, usage recording skipped`)
+        usage,
+        estimate,
+        responseId: data.id,
+        serviceTier: data.service_tier,
+        stream: false,
+        result: { statusCode: data.error ? 502 : response.status, protocolTerminal: data.status },
+      })
     }
-
     return {
       statusCode: 200,
       headers: { 'Content-Type': 'application/json' },

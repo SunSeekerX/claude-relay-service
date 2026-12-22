@@ -89,12 +89,20 @@ export const buildBillingAudit = ({
   baseCost,
   realCost,
   protocolTerminal,
+  tokenCountEstimateMethod,
 }) => ({
   schemaVersion: 1,
   model,
   serviceTier: serviceTier ?? null,
   protocolTerminal: protocolTerminal ?? null,
-  upstreamUsage: projectUpstreamUsage(usage?._upstreamUsage ?? usage),
+  upstreamUsage: tokenCountEstimateMethod ? null : projectUpstreamUsage(usage?._upstreamUsage ?? usage),
+  ...(tokenCountEstimateMethod && {
+    estimatedUsage: {
+      method: tokenCountEstimateMethod,
+      input_tokens: usage.input_tokens,
+      output_tokens: usage.output_tokens,
+    },
+  }),
   pricingSource: pricingSource ?? null,
   pricingSnapshot: pricing
     ? Object.fromEntries(

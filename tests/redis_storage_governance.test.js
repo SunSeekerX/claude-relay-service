@@ -3,7 +3,6 @@ import { Buffer } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 
-const xadd = jest.fn().mockResolvedValue('1-0')
 const evalFn = jest.fn().mockResolvedValue(1)
 const lindex = jest.fn().mockResolvedValue(null)
 const llen = jest.fn().mockResolvedValue(0)
@@ -14,7 +13,6 @@ const hmget = jest.fn().mockResolvedValue([])
 const getFn = jest.fn().mockResolvedValue('1')
 
 const fakeClient = {
-  xadd,
   eval: evalFn,
   lindex,
   llen,
@@ -34,7 +32,6 @@ const { config } = await import('../config/config.js')
 const { redis } = await import('../src/infra/redis.js')
 const { RedisLua } = await import('../src/infra/redis_lua.js')
 const { claudeRelayConfigService } = await import('../src/modules/relay/relay_claude_relay_config_service.js')
-const { billingEventPublisher } = await import('../src/modules/payment/payment_billing_event_publisher.js')
 const {
   buildErrorContext,
   recordErrorHistory,
@@ -59,10 +56,9 @@ afterEach(() => {
 })
 
 describe('Redis storage governance defaults & contracts', () => {
-  test('docker-compose.yml explicitly passes through billing and error history env vars', () => {
+  test('docker-compose.yml explicitly passes through error history env vars', () => {
     const composeText = fs.readFileSync(path.resolve('docker-compose.yml'), 'utf8')
     for (const key of [
-      'BILLING_EVENTS_ENABLED',
       'ERROR_HISTORY_MAX_ENTRIES',
       'ERROR_HISTORY_TTL_DAYS',
       'ERROR_HISTORY_REQUEST_BODY_MAX',
@@ -71,15 +67,6 @@ describe('Redis storage governance defaults & contracts', () => {
     ]) {
       expect(composeText).toContain(`${key}=\${${key}:-}`)
     }
-  })
-
-  test('billingEventPublisher is disabled by default when BILLING_EVENTS_ENABLED is unset', async () => {
-    expect(billingEventPublisher.enabled).toBe(false)
-    expect(billingEventPublisher.maxLength).toBe(10000)
-
-    const id = await billingEventPublisher.publishBillingEvent({ keyId: 'k1', model: 'm1', cost: 1 })
-    expect(id).toBeNull()
-    expect(xadd).not.toHaveBeenCalled()
   })
 
   test('errorHistory truncates ASCII, Chinese UTF-8, and 4-byte emoji strictly by UTF-8 byte budget', () => {

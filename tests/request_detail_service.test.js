@@ -1,44 +1,32 @@
-import { redis } from '../src/infra/redis.js'
-import { claudeRelayConfigService } from '../src/modules/relay/relay_claude_relay_config_service.js'
-import { claudeAccountService } from '../src/modules/account/account_claude_service.js'
-import { claudeConsoleAccountService } from '../src/modules/account/account_claude_console_service.js'
-import * as openaiAccountService from '../src/modules/account/account_openai_service.js'
-import { bedrockAccountService } from '../src/modules/account/account_bedrock_service.js'
-import { CostCalculator } from '../src/modules/pricing/pricing_cost_calculator.js'
-import requestDetailService from '../src/modules/relay/relay_request_detail_service.js'
-jest.mock('../src/infra/redis.js', () => ({
-  getClient: jest.fn(),
-  getApiKey: jest.fn()
-}))
+import { jest } from '@jest/globals'
 
-jest.mock('../src/modules/relay/relay_claude_relay_config_service.js', () => ({
-  getConfig: jest.fn()
-}))
-
-jest.mock('../src/common/logger.js', () => ({
-  warn: jest.fn(),
-  debug: jest.fn(),
-  error: jest.fn(),
-  info: jest.fn(),
-  start: jest.fn()
-}))
-
-jest.mock('../src/modules/account/account_claude_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_claude_console_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_ccr_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_gemini_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_gemini_api_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_openai_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_openai_responses_service.js', () => ({
-  getAccount: jest.fn()
-}))
-jest.mock('../src/modules/account/account_azure_openai_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_droid_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/account/account_bedrock_service.js', () => ({ getAccount: jest.fn() }))
-jest.mock('../src/modules/pricing/pricing_cost_calculator.js', () => ({
-  calculateCost: jest.fn()
-}))
-
+const redis = { getClient: jest.fn(), getApiKey: jest.fn() }
+const CostCalculator = { calculateCost: jest.fn() }
+const claudeRelayConfigService = { getConfig: jest.fn() }
+const claudeAccountService = { getAccount: jest.fn() }
+const claudeConsoleAccountService = { getAccount: jest.fn() }
+const openaiAccountService = { getAccount: jest.fn() }
+const bedrockAccountService = { getAccount: jest.fn() }
+const modules = {
+  '../src/infra/redis.js': { redis },
+  '../src/common/logger.js': { logger: new Proxy({}, { get: () => jest.fn() }) },
+  '../src/modules/relay/relay_claude_relay_config_service.js': { claudeRelayConfigService },
+  '../src/modules/account/account_claude_service.js': { claudeAccountService },
+  '../src/modules/account/account_claude_console_service.js': { claudeConsoleAccountService },
+  '../src/modules/account/account_openai_service.js': openaiAccountService,
+  '../src/modules/account/account_bedrock_service.js': { bedrockAccountService },
+  '../src/modules/account/account_ccr_service.js': { ccrAccountService: {} },
+  '../src/modules/account/account_gemini_service.js': {},
+  '../src/modules/account/account_gemini_api_service.js': { geminiApiAccountService: {} },
+  '../src/modules/account/account_openai_responses_service.js': { openaiResponsesAccountService: {} },
+  '../src/modules/account/account_azure_openai_service.js': { getAccount: jest.fn() },
+  '../src/modules/account/account_droid_service.js': { droidAccountService: {} },
+  '../src/modules/pricing/pricing_cost_calculator.js': { CostCalculator },
+}
+for (const [name, exports] of Object.entries(modules)) {
+  jest.unstable_mockModule(name, () => exports)
+}
+const { requestDetailService } = await import('../src/modules/relay/relay_request_detail_service.js')
 
 describe('requestDetailService', () => {
   beforeEach(() => {
@@ -68,6 +56,8 @@ describe('requestDetailService', () => {
 
     const result = await requestDetailService.captureRequestDetail({
       requestId: 'req_capture_1',
+      upstreamRequestId: 'upstream-id',
+      upstreamResponseId: 'resp_fixture',
       timestamp: '2026-04-07T12:00:00.000Z',
       endpoint: '/openai/v1/responses',
       method: 'POST',
@@ -101,6 +91,9 @@ describe('requestDetailService', () => {
     )
     const storedPayload = JSON.parse(multi.set.mock.calls[0][1])
     expect(storedPayload.requestBodySnapshot.apiKey).toContain('***')
+    expect(storedPayload.upstreamResponseId).toBe('resp_fixture')
+    expect(requestDetailService._matchesKeyword(storedPayload, 'resp_fixture')).toBe(true)
+    expect(requestDetailService._matchesKeyword(storedPayload, 'upstream-id')).toBe(true)
     expect(storedPayload.endpoint).toBe('/openai/v1/responses')
     expect(storedPayload.reasoningDisplay).toBe('medium')
     expect(storedPayload.reasoningSource).toBe('reasoning.effort')
@@ -293,7 +286,7 @@ describe('requestDetailService', () => {
     expect(result.summary.cacheHitRate).toBe(37.5)
   })
 
-  test('reads retained zero-cost unknown model records with recomputed display cost', async () => {
+  test('recomputes display cost only when no amount was recorded', async () => {
     claudeRelayConfigService.getConfig.mockResolvedValue({
       requestDetailCaptureEnabled: true,
       requestDetailRetentionHours: 6,
@@ -332,14 +325,6 @@ describe('requestDetailService', () => {
       cacheReadTokens: 2048,
       cacheCreateTokens: 0,
       totalTokens: 19305,
-      cost: 0,
-      realCost: 0,
-      realCostBreakdown: {
-        input: 0,
-        output: 0,
-        cacheCreate: 0,
-        cacheRead: 0
-      },
       durationMs: 5662
     })
     const client = {

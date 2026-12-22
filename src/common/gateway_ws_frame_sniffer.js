@@ -1,8 +1,7 @@
 import crypto from 'node:crypto'
 import { logger } from './logger.js'
-// 从原始 WebSocket 字节流中嗅探文本帧（不改写转发字节）
+// 从原始 WebSocket 字节流中提取完整文本消息和非文本帧
 // 服务端→客户端帧通常未 mask；客户端→服务端帧带 mask。
-// 仅用于计费/观测，解析失败不影响隧道。
 
 const OP_CONTINUATION = 0x0
 const OP_TEXT = 0x1
@@ -29,7 +28,14 @@ export const parseWsClientMessage = (text) => {
 const WS_SNIFFER_MAX_MESSAGE = 16 * 1024 * 1024
 const WS_SNIFFER_MAX_FRAGMENTS = 4096
 
-export const createWsFrameSniffer = ({ onTextMessage, onCloseFrame, onPing, onParseError, label = 'ws' } = {}) => {
+export const createWsFrameSniffer = ({
+  onTextMessage,
+  onNonTextFrame,
+  onCloseFrame,
+  onPing,
+  onParseError,
+  label = 'ws',
+} = {}) => {
   let buffer = Buffer.alloc(0)
   let fragmentedOpcode = null
   let fragmentedChunks = []
@@ -51,12 +57,12 @@ export const createWsFrameSniffer = ({ onTextMessage, onCloseFrame, onPing, onPa
     onParseError?.(error)
   }
 
-  const emitText = (text) => {
+  const emitText = (text, rawFrame) => {
     if (typeof onTextMessage !== 'function' || text === null) {
       return
     }
     try {
-      onTextMessage(text)
+      onTextMessage(text, rawFrame)
     } catch (error) {
       console.error(error)
       logger.warn(`[WsSniffer:${label}] onTextMessage error: ${error.message}`)
@@ -101,7 +107,7 @@ export const createWsFrameSniffer = ({ onTextMessage, onCloseFrame, onPing, onPa
         }
         const high = buffer.readUInt32BE(2)
         const low = buffer.readUInt32BE(6)
-        // 超大帧不解析（仍由隧道原样转发）
+        // 超大帧交给调用方的 onParseError 处理
         if (high !== 0 || low > WS_SNIFFER_MAX_MESSAGE) {
           overflow()
           return
@@ -116,7 +122,8 @@ export const createWsFrameSniffer = ({ onTextMessage, onCloseFrame, onPing, onPa
         return
       }
 
-      let payload = buffer.subarray(offset + maskLen, total)
+      const rawFrame = buffer.subarray(0, total)
+      let payload = rawFrame.subarray(offset + maskLen)
       if (masked) {
         const mask = buffer.subarray(offset, offset + 4)
         const decoded = Buffer.allocUnsafe(payloadLen)
@@ -127,6 +134,10 @@ export const createWsFrameSniffer = ({ onTextMessage, onCloseFrame, onPing, onPa
       }
 
       buffer = buffer.subarray(total)
+
+      if (opcode >= 0x8 || opcode === OP_BINARY || (opcode === OP_CONTINUATION && fragmentedOpcode === OP_BINARY)) {
+        onNonTextFrame?.(rawFrame)
+      }
 
       // control frames
       if (opcode === OP_CLOSE) {
@@ -198,7 +209,7 @@ export const createWsFrameSniffer = ({ onTextMessage, onCloseFrame, onPing, onPa
         continue
       }
       if (opcode === OP_TEXT) {
-        emitText(payload.toString('utf8'))
+        emitText(payload.toString('utf8'), rawFrame)
       }
       // binary ignored for billing sniffer
     }

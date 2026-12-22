@@ -30,7 +30,7 @@ import crypto from 'node:crypto'
 import { sanitizeClaudeBodyFallbacks } from './translator/relay_translator_body_sanitize.js'
 import { buildClaudeCliUserAgent } from './relay_claude_cli_version.js'
 import { ensureAlignedBillingHeader } from './relay_claude_billing_header.js'
-import { normalizeClaudeRequestForModel } from './translator/relay_translator_thinking.js'
+import { normalizeClaudeRequestForModel, rejectForcedClaudeToolChoice } from './translator/relay_translator_thinking.js'
 class ClaudeConsoleRelayService {
   constructor() {
     this.defaultUserAgent = buildClaudeCliUserAgent()
@@ -189,6 +189,7 @@ class ClaudeConsoleRelayService {
         const newModel = claudeConsoleAccountService.getMappedModel(account.supportedModels, requestBody.model)
         if (newModel !== requestBody.model) {
           logger.debug(`Mapping model from ${requestBody.model} to ${newModel}`)
+          rejectForcedClaudeToolChoice(newModel, requestBody.tool_choice)
           mappedModel = newModel
         }
       }
@@ -685,6 +686,7 @@ class ClaudeConsoleRelayService {
         const newModel = claudeConsoleAccountService.getMappedModel(account.supportedModels, requestBody.model)
         if (newModel !== requestBody.model) {
           logger.debug(`[Stream] Mapping model from ${requestBody.model} to ${newModel}`)
+          rejectForcedClaudeToolChoice(newModel, requestBody.tool_choice)
           mappedModel = newModel
         }
       }

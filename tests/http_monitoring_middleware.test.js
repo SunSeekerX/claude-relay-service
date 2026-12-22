@@ -82,6 +82,35 @@ it('logs one successful access summary with persisted model, account, terminal a
   })
 })
 
+it('logs only safe trace identifiers and terminal status for relay traffic', () => {
+  const { req, res } = fixture('/openai/v1/responses', true)
+  req._relayOpsKey = 'key-fixture'
+  req.body.input = 'private input'
+  req.body.model = 'sol'
+  req._crsUpstreamHeaders = { 'x-request-id': 'http-a' }
+  req._crsUpstreamResponseId = 'resp_a'
+  req._crsProtocolTerminal = 'response.failed'
+  res.write('data: {"type":"response.created","response":{"error":null,"instructions":"private input"}}\n\n')
+  res.write('data: {"type":"response.output_text.delta","delta":"private output"}\n\n')
+  res.write('data: {"type":"response.failed","response":{"error":{"code":"stream_timeout"}}}\n\n')
+  req._crsRecordRelayResult({ statusCode: 502, errorCode: 'stream_timeout', hasUsage: false, final: true })
+  res.emit('finish')
+  const file = logger.warn.mock.calls[0][1]._file
+  expect(file).toMatchObject({
+    upstreamRequestId: 'http-a',
+    upstreamResponseId: 'resp_a',
+    statusCode: 200,
+    relayStatusCode: 502,
+    errorCode: 'stream_timeout',
+    hasUsage: false,
+  })
+  expect(file).not.toHaveProperty('req')
+  expect(file).not.toHaveProperty('res')
+  expect(JSON.stringify(file)).not.toContain('private')
+  const event = opsBuffer.drain().feeds.samples.at(-1)
+  expect(event).toMatchObject({ broken: true, unmeteredFailure: true, upstreamResponseId: 'resp_a' })
+})
+
 it('logs a disconnect after end was called when the response never finished flushing', () => {
   const { res } = fixture('/openai/responses', true)
   res.headersSent = true

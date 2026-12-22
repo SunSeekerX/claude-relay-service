@@ -1,7 +1,12 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
 import { connectWebSocketUpstream } from '../src/common/gateway_ws_upstream.js'
-import { acceptWebSocketEndpoint, encodeWsClientClose, encodeWsFrame } from '../src/common/gateway_ws_endpoint.js'
+import {
+  acceptWebSocketEndpoint,
+  encodeWsClientClose,
+  encodeWsClientPong,
+  encodeWsFrame,
+} from '../src/common/gateway_ws_endpoint.js'
 import { proxyWebSocketUpgrade } from '../src/common/gateway_websocket_upgrade_proxy.js'
 import { createWsFrameSniffer } from '../src/common/gateway_ws_frame_sniffer.js'
 
@@ -26,6 +31,83 @@ afterEach(async () => {
 })
 
 describe('native WebSocket upstream wire', () => {
+  it('rewrites first-packet and fragmented failures without changing billing, ping or binary frames', async () => {
+    const raw = []
+    const initial = JSON.stringify({ type: 'error', message: 'private channel' })
+    const failure = JSON.stringify({
+      type: 'error',
+      code: 'invalid_image',
+      message: 'Invalid image https://private.invalid',
+    })
+    const delta = '{ "type":"response.output_text.delta", "delta":"中文" }'
+    const ping = encodeWsFrame(9, 'beat')
+    const binary = encodeWsFrame(2, Buffer.from([0xff, 0, 1]))
+    const targetUrl = await listen((req, socket) => {
+      const accept = crypto
+        .createHash('sha1')
+        .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64')
+      socket.write(
+        Buffer.concat([
+          Buffer.from(
+            `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nX-Request-Id: req_1\r\n\r\n`,
+          ),
+          encodeWsFrame(1, initial),
+          encodeWsFrame(1, failure.slice(0, 13), { fin: false }),
+          ping,
+        ]),
+      )
+      socket.once('data', () =>
+        socket.write(Buffer.concat([encodeWsFrame(0, failure.slice(13)), binary, encodeWsFrame(1, delta)])),
+      )
+    })
+    const relay = http.createServer()
+    relay.on('upgrade', (req, socket, head) =>
+      proxyWebSocketUpgrade(req, socket, head, {
+        targetUrl,
+        onUpstreamTextMessage: (text) => raw.push(text),
+      }),
+    )
+    await new Promise((resolve) => relay.listen(0, '127.0.0.1', resolve))
+    let client
+    try {
+      client = await connectWebSocketUpstream({
+        targetUrl: `http://127.0.0.1:${relay.address().port}/v1/realtime`,
+        headers: {},
+      })
+      const textFrames = []
+      const otherFrames = []
+      await new Promise((resolve, reject) => {
+        const sniffer = createWsFrameSniffer({
+          onTextMessage: (text) => {
+            textFrames.push(text)
+            if (text === delta) {
+              resolve()
+            }
+          },
+          onNonTextFrame: (frame) => otherFrames.push(frame),
+          onParseError: reject,
+        })
+        client.socket.on('data', sniffer.push)
+        client.socket.on('error', reject)
+        sniffer.push(client.head)
+        client.socket.write(encodeWsClientPong('beat'))
+      })
+      expect(raw).toEqual([initial, failure, delta])
+      expect(otherFrames).toEqual([ping, binary])
+      expect(JSON.parse(textFrames[0])).toMatchObject({ code: 'upstream_error', request_id: 'req_1' })
+      expect(JSON.parse(textFrames[1])).toMatchObject({
+        code: 'invalid_image',
+        message: expect.stringContaining('图片输入无效 / '),
+      })
+      expect(textFrames.join('')).not.toContain('private')
+      expect(textFrames[2]).toBe(delta)
+    } finally {
+      client?.socket.destroy()
+      await new Promise((resolve) => relay.close(resolve))
+    }
+  })
+
   it.each([true, false])('records which peer closed the upgrade tunnel, client first %s', async (clientFirst) => {
     let peer
     let finish

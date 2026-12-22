@@ -13,7 +13,7 @@ import {
   getAppliedTokenizerAssets,
 } from './tokenizer_assets.js'
 import { runLocalTokenizer, tokenizerPoolStatus } from './tokenizer_count_pool.js'
-import { extractCountTexts, estimateVisibleTokens } from './tokenizer_text.js'
+import { extractCountTexts, estimateVisibleTokens, estimateTokensByLength } from './tokenizer_text.js'
 import { loadBpeDefinition, tokenizerForOpenaiModel, openaiModelMappings } from './tokenizer_bpe.js'
 
 const portableIds = ['claude_ctok', 'openai_o200k_base', 'openai_cl100k_base']
@@ -220,9 +220,21 @@ export const getTokenizerInventory = async () => {
   }
 }
 
-export const countVisibleContent = async ({ texts, model, override = '', missing = [] }) => {
+export const countVisibleContent = async ({ texts, outputText, model, override = '', missing = [] }) => {
   const started = Date.now()
   let selection = { source: 'unmapped-model', tokenizer: null }
+  const fallback = (fallbackReason) => ({
+    contentTokens: estimateVisibleTokens(texts),
+    ...(outputText !== undefined && { outputTokens: estimateTokensByLength(outputText.length) }),
+    source: 'char-heuristic',
+    precision: 'approximate',
+    scope: 'visible-text',
+    estimate: true,
+    selection,
+    missing,
+    fallbackReason,
+    costMs: Date.now() - started,
+  })
   try {
     const settings = await redis.getTokenizerSettings()
     const applied = await getAppliedTokenizerAssets()
@@ -237,17 +249,7 @@ export const countVisibleContent = async ({ texts, model, override = '', missing
     }
     const disabled = settings.disabledTokenizers ?? []
     if (settings.enabled === false || disabled.includes(selection.tokenizer)) {
-      return {
-        contentTokens: estimateVisibleTokens(texts),
-        source: 'char-heuristic',
-        precision: 'approximate',
-        scope: 'visible-text',
-        estimate: true,
-        selection,
-        missing,
-        fallbackReason: settings.enabled === false ? '词表计数已关闭，使用基础估算' : '所选词表已停用，使用基础估算',
-        costMs: Date.now() - started,
-      }
+      return fallback(settings.enabled === false ? '词表计数已关闭，使用基础估算' : '所选词表已停用，使用基础估算')
     }
     if (!selection.tokenizer) {
       throw new Error('此模型没有已核实或显式配置的词表映射')
@@ -259,7 +261,7 @@ export const countVisibleContent = async ({ texts, model, override = '', missing
         openai_cl100k_base: 'openai_bpe',
       }[selection.tokenizer] ?? selection.tokenizer
     const asset = applied.bundles.find((bundle) => bundle.id === bundleId)
-    const result = await runLocalTokenizer({ texts, model, tokenizer: selection.tokenizer, asset })
+    const result = await runLocalTokenizer({ texts, outputText, model, tokenizer: selection.tokenizer, asset })
     return {
       ...result,
       selection,
@@ -283,17 +285,7 @@ export const countVisibleContent = async ({ texts, model, override = '', missing
       model,
       tokenizer: selection.tokenizer,
     })
-    return {
-      contentTokens: estimateVisibleTokens(texts),
-      source: 'char-heuristic',
-      precision: 'approximate',
-      scope: 'visible-text',
-      estimate: true,
-      selection,
-      missing,
-      fallbackReason: error.message,
-      costMs: Date.now() - started,
-    }
+    return fallback(error.message)
   }
 }
 

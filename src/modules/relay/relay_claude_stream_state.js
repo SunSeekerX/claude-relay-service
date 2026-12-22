@@ -4,6 +4,12 @@ import {
   extractUpstreamErrorCode,
 } from '../../common/client_error_builder.js'
 
+export const claudeSchemaFailure = {
+  type: 'api_error',
+  code: 'schema_enforcement_failed',
+  message: '上游输出未通过结构校验，已舍弃本轮结果 / Upstream output failed schema validation and was discarded.',
+}
+
 const TOKEN_FIELDS = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']
 const CACHE_FIELDS = ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens']
 const isTokenCount = (value) => Number.isSafeInteger(value) && value >= 0
@@ -63,6 +69,7 @@ export class ClaudeStreamState {
   constructor({ model = null } = {}) {
     this.usage = { model }
     this.hasDeltaUsage = false
+    this.responseId = null
     this.terminalType = null
     this.error = null
   }
@@ -72,11 +79,15 @@ export class ClaudeStreamState {
       return
     }
     if (event.type === 'message_start') {
+      this.responseId = event.message?.id
       this.usage = mergeUsage(this.usage, event.message?.usage, false)
       if (typeof event.message?.model === 'string' && event.message.model) {
         this.usage.model = event.message.model
       }
     } else if (event.type === 'message_delta') {
+      if (event.delta?.stop_reason === 'schema_enforcement_failed') {
+        this.error = claudeSchemaFailure
+      }
       const next = mergeUsage(this.usage, event.usage, true)
       if (next !== this.usage && isTokenCount(event.usage?.output_tokens)) {
         this.hasDeltaUsage = true
@@ -121,7 +132,7 @@ export class ClaudeStreamState {
   }
 
   result() {
-    if (this.terminalType === 'message_stop') {
+    if (this.terminalType === 'message_stop' && !this.error) {
       return { statusCode: 200, errorCode: null, errorMessage: null }
     }
     const statusByType = {

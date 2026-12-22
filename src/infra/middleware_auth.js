@@ -17,6 +17,11 @@ import { rejectResponsesBackground } from '../modules/relay/relay_responses_conf
 import { modelPromoService, PROMO_SNAPSHOT } from '../modules/pricing/pricing_model_promo_service.js'
 import { checkRelayPricing } from '../modules/relay/relay_pricing_admission.js'
 import { opsBuffer } from '../modules/relay/relay_ops_metrics.js'
+import {
+  buildFailedRequestDetailPayload,
+  shouldCaptureFailedRequestDetail,
+  upstreamTrace,
+} from '../modules/relay/relay_request_detail_helper.js'
 import { hasStreamContent, IncrementalSSEParser } from '../modules/relay/relay_sse_parser.js'
 import { RedisKeys, TTL } from './redis_key.js'
 import { RedisLua } from './redis_lua.js'
@@ -73,8 +78,6 @@ export const isManagementJsonPath = (req) => {
   return false
 }
 
-// RateLimiterRedis 全局限流已禁用，需要时再从 rate-limiter-flexible 引入
-
 // 工具函数
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -86,22 +89,6 @@ const getRoutingDispatch = () => {
   }
   return _routingDispatchPromise
 }
-
-// 预编译 SSE 错误摘要探测字节串，避免正常流式块全量 UTF-8 解码
-const SSE_ERR_NEEDLE_ERROR = Buffer.from('"error"')
-const SSE_ERR_NEEDLE_EVENT = Buffer.from('event: error')
-const SSE_ERR_NEEDLE_OVERLOADED = Buffer.from('server_is_overloaded')
-const SSE_ERR_NEEDLE_BLOCKED = Buffer.from('session_blocked')
-const SSE_ERR_NEEDLE_PERM = Buffer.from('permission_error')
-const SSE_ERR_NEEDLE_MESSAGE = Buffer.from('"message"')
-
-const bufferHasErrorNeedle = (buf, checkMessage) =>
-  buf.indexOf(SSE_ERR_NEEDLE_ERROR) !== -1 ||
-  buf.indexOf(SSE_ERR_NEEDLE_EVENT) !== -1 ||
-  buf.indexOf(SSE_ERR_NEEDLE_OVERLOADED) !== -1 ||
-  buf.indexOf(SSE_ERR_NEEDLE_BLOCKED) !== -1 ||
-  buf.indexOf(SSE_ERR_NEEDLE_PERM) !== -1 ||
-  (checkMessage && buf.indexOf(SSE_ERR_NEEDLE_MESSAGE) !== -1)
 
 const rateLimitCmdClients = new WeakSet()
 const ensureRateLimitLuaCommand = (client) => {
@@ -2076,51 +2063,12 @@ export const requestLogger = (req, res, next) => {
       }
     }
     res.write = (chunk, encoding, callback) => {
-      const isString = typeof chunk === 'string'
-      const isBuf = !isString && Buffer.isBuffer(chunk)
-      const checkMessageNeedle = res.statusCode >= 400 || Boolean(res._responseBody)
-      let text = isString ? chunk : ''
-
       if (req.firstTokenAt === null && writesContent(chunk)) {
         req.firstTokenAt = Date.now()
         req.firstTokenMs = Math.max(0, req.firstTokenAt - start)
         firstParser = null
       }
 
-      // 流式失败摘要：截获含 error 的 SSE；优先保留带 message/details 的更完整片段
-      // DEC_20260905_100000 避免只截到 event: error 头
-      try {
-        let maybeError = false
-        if (isBuf) {
-          maybeError = bufferHasErrorNeedle(chunk, checkMessageNeedle)
-          if (maybeError && !text) {
-            text = chunk.toString('utf8')
-          }
-        } else if (text) {
-          maybeError =
-            text.includes('"error"') ||
-            text.includes('event: error') ||
-            text.includes('server_is_overloaded') ||
-            text.includes('session_blocked') ||
-            text.includes('permission_error') ||
-            (checkMessageNeedle && text.includes('"message"'))
-        }
-        if (maybeError && text) {
-          const prev = res._responseBody
-          const prevText = typeof prev === 'string' ? prev : prev ? JSON.stringify(prev) : ''
-          const richer = text.includes('"message"') || text.includes('details') || text.includes('data: ')
-          const prevThin =
-            !prevText ||
-            prevText === 'event: error\n' ||
-            prevText.trim() === 'event: error' ||
-            (!prevText.includes('"message"') && !prevText.includes('details'))
-          if (!prevText || (richer && prevThin) || text.length > prevText.length) {
-            res._responseBody = httpAccessLog.copyLogSnippet(text)
-          }
-        }
-      } catch (e) {
-        console.error(e)
-      }
       return originalWrite(chunk, encoding, callback)
     }
   }
@@ -2131,19 +2079,22 @@ export const requestLogger = (req, res, next) => {
   const referer = req.get('Referer') || 'none'
 
   const isDebugRoute = req.originalUrl.includes('event_logging')
+  const logBody = isManagementJsonPath(req)
   if (req.originalUrl !== '/health' && logger.isDebugEnabled?.()) {
     logger.debug(`> [${requestId}] ${req.method} ${httpAccessLog.sanitizeUrlForLog(req.originalUrl)}`, {
       ip: clientIP,
       // 入口 debug 也摘要，避免 body 刷屏
       body:
-        req.body && Object.keys(req.body).length > 0 ? httpAccessLog.summarizeForLog(req.body, 'console') : undefined,
+        logBody && req.body && Object.keys(req.body).length > 0
+          ? httpAccessLog.summarizeForLog(req.body, 'console')
+          : undefined,
     })
   }
 
-  // 拦截 res.json() 捕获响应体（仅用于摘要，不原样 dump）
+  // 请求明细与错误分类共用 JSON 快照。转发访问日志仅写协议终态和追踪标识。
   const originalJson = res.json.bind(res)
   res.json = (body) => {
-    res._responseBody = body
+    req._crsResponseBody = body
     return originalJson(body)
   }
 
@@ -2167,6 +2118,7 @@ export const requestLogger = (req, res, next) => {
     const pathOnly = queryIdx > -1 ? req.originalUrl.substring(0, queryIdx) : req.originalUrl
     const query = queryIdx > -1 ? req.originalUrl.substring(queryIdx + 1) : undefined
 
+    const responseBody = req._crsResponseBody
     const payload = httpAccessLog.buildAccessLogPayload({
       statusCode: status,
       method: req.method,
@@ -2179,21 +2131,24 @@ export const requestLogger = (req, res, next) => {
       ip: clientIP,
       userAgent,
       referer,
-      requestBody: req.method !== 'GET' && req.body && Object.keys(req.body).length > 0 ? req.body : undefined,
-      responseBody: res._responseBody,
+      requestBody: logBody && req.method !== 'GET' ? req.body : undefined,
+      responseBody: logBody ? responseBody : undefined,
       query,
       includeConsoleDetails: (logger.consoleLogFormat ?? 'compact') !== 'compact' || status >= 400,
     })
     const usage = req._crsUsageSummary
     const result = req._crsRelayResult
+    const trace = upstreamTrace(req)
     const relayMeta = {
+      ...trace,
       model: usage?.model ?? req._crsRequestedModel ?? req.body?.model,
       accountId: usage?.accountId ?? req._crsAccountId,
       accountType: usage?.accountType ?? req._crsAccountType,
       accountName: req._crsAccountName,
       protocolTerminal: usage?.protocolTerminal ?? req._crsProtocolTerminal,
       ...(usage ? { usage } : {}),
-      ...(result ? { relayStatusCode: result.statusCode, errorCode: result.errorCode } : {}),
+      ...(result ? { relayStatusCode: result.statusCode, errorCode: result.errorCode, hasUsage: result.hasUsage } : {}),
+      ...(result?.unmeteredFailure && { unmeteredFailure: true }),
       ...(clientDisconnected ? { clientDisconnected: true, drainDurationMs: Date.now() - responseEndedAt } : {}),
     }
     Object.assign(payload.consoleMeta, relayMeta)
@@ -2223,6 +2178,7 @@ export const requestLogger = (req, res, next) => {
     const streaming = req.body?.stream === true || String(res.get('Content-Type') ?? '').includes('text/event-stream')
     if (req._relayOpsKey && (relayMeta.model || req._crsBillingModel || req._relayOpsCode || result || usage)) {
       opsBuffer.observe({
+        ...trace,
         requestId,
         keyId: req._relayOpsKey,
         model: relayMeta.model ?? req._crsBillingModel,
@@ -2240,12 +2196,13 @@ export const requestLogger = (req, res, next) => {
         relayStatus: result?.statusCode,
         terminal: relayMeta.protocolTerminal,
         code: req._relayOpsCode ?? result?.errorCode,
-        errorBody: status >= 400 ? res._responseBody : null,
+        errorBody: status >= 400 ? responseBody : null,
         errorMessage: result?.errorMessage,
         upstreamHeaders: Boolean(req._crsUpstreamHeaders),
         disconnected: clientDisconnected,
         stream: streaming,
         hasUsage: Boolean(usage || result?.hasUsage || req._opsReportedUsage),
+        tokenCountEstimate: usage?.tokenCountEstimate,
         durationMs: duration,
         firstTokenMs: req.firstTokenMs,
         timings: meta.timings,
@@ -2262,32 +2219,23 @@ export const requestLogger = (req, res, next) => {
 
     // 失败转发请求写入请求明细（成功路径仍由 recordUsage 采集，这里只补 4xx/5xx）
     // DEC_20260904_162520 失败也要可见 status/error，避免列表只见成功
-    if (!req._crsUsageDetailHandled && req.apiKey?.id && Number.isInteger(status) && status >= 400) {
-      import('../modules/relay/relay_request_detail_helper.js')
-        .then((requestDetailHelper) => {
-          if (
-            !requestDetailHelper.shouldCaptureFailedRequestDetail({
+    if (
+      !req._crsUsageDetailHandled &&
+      shouldCaptureFailedRequestDetail({ statusCode: status, path: pathOnly, apiKeyId: req.apiKey?.id })
+    ) {
+      import('../modules/relay/relay_request_detail_service.js')
+        .then(({ requestDetailService }) =>
+          requestDetailService.captureRequestDetail(
+            buildFailedRequestDetailPayload({
+              req,
               statusCode: status,
+              durationMs: duration,
+              responseBody,
               path: pathOnly,
-              apiKeyId: req.apiKey.id,
-            })
-          ) {
-            return null
-          }
-          const detail = requestDetailHelper.buildFailedRequestDetailPayload({
-            req,
-            statusCode: status,
-            durationMs: duration,
-            responseBody: res._responseBody,
-            path: pathOnly,
-          })
-          return import('../modules/relay/relay_request_detail_service.js').then(({ requestDetailService }) =>
-            requestDetailService.captureRequestDetail(detail),
-          )
-        })
-        .catch((error) => {
-          console.error(error)
-        })
+            }),
+          ),
+        )
+        .catch((error) => logger.error('Failed to capture request error', { error, requestId }))
     }
   }
   req._crsFinalizeRequestLog = logRequest
@@ -2491,79 +2439,6 @@ export const errorHandler = (error, req, res, _next) => {
   })
   return res.status(gatewayError.statusCode).json(gatewayError.body)
 }
-
-// 全局速率限制中间件（延迟初始化）
-// const rateLimiter = null //暂时未使用
-
-// 暂时注释掉未使用的函数
-// const getRateLimiter = () => {
-// if (!rateLimiter) {
-// try {
-// const client = redis.getClient()
-// if (!client) {
-// logger.warn('Redis client not available for rate limiter')
-// return null
-// }
-//
-// rateLimiter = new RateLimiterRedis({
-// storeClient: client,
-// keyPrefix: 'global_rate_limit',
-// points: 1000, //请求数量
-// duration: 900, //15分钟 (900秒)
-// blockDuration: 900 //阻塞时间15分钟
-// })
-//
-// logger.info('Rate limiter initialized successfully')
-// } catch (error) {
-// logger.warn('Rate limiter initialization failed, using fallback', { error: error.message })
-// return null
-// }
-// }
-// return rateLimiter
-// }
-
-export const globalRateLimit = async (req, res, next) =>
-  // 已禁用全局IP限流 - 直接跳过所有请求
-  next()
-
-// 以下代码已被禁用
-/*
-  // 跳过健康检查和内部请求
-  if (req.path === '/health' || req.path === '/api/health') {
-    return next()
-  }
-
-  const limiter = getRateLimiter()
-  if (!limiter) {
-    // 如果Redis不可用，直接跳过速率限制
-    return next()
-  }
-
-  const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
-
-  try {
-    await limiter.consume(clientIP)
-    return next()
-  } catch (rejRes) {
-    const remainingPoints = rejRes.remainingPoints || 0
-    const msBeforeNext = rejRes.msBeforeNext || 900000
-
-    logger.security(`Global rate limit exceeded for IP: ${clientIP}`)
-
-    res.set({
-      'Retry-After': Math.round(msBeforeNext / 1000) || 900,
-      'X-RateLimit-Limit': 1000,
-      'X-RateLimit-Remaining': remainingPoints,
-      'X-RateLimit-Reset': new Date(Date.now() + msBeforeNext).toISOString()
-    })
-
-    return res.status(429).json({
-      error: 'Too Many Requests',
-      message: 'Too many requests from this IP, please try again later.',
-      retryAfter: Math.round(msBeforeNext / 1000)
-    })
-  }
-  */
 
 // 请求大小限制中间件
 export const requestSizeLimit = (req, res, next) => {

@@ -27,6 +27,7 @@ import { apiKeyService } from '../apikey/apikey_service.js'
 import { validateWsApiKey, acquireWsTurnConcurrency } from '../../common/gateway_ws_api_key_auth.js'
 import {
   createRequestDetailMeta,
+  upstreamTrace,
   buildFailedRequestDetailPayload,
   resolveOpenAIServiceTier,
   buildTokenUsagePayload,
@@ -37,7 +38,7 @@ import * as responsesWs from './relay_codex_responses_ws.js'
 import { repairResponsesToolCallsInBody } from './relay_codex_responses_ws_tool_repair.js'
 import { sanitizeOpenAICapacityShedForClient } from './relay_openai_capacity_shed.js'
 import { applyOpenAIServiceTierAlias } from './relay_openai_compact_v2.js'
-import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
+import { applyOpenAIPublicModelAlias, getCodexCompatibleModel } from './relay_openai_model_alias.js'
 import { normalizeCodexEfforts } from './relay_codex_models_manifest.js'
 import { lastResponsesEffortUpdate, rejectResponsesBackground } from './relay_responses_configuration.js'
 import { modelPromoService, PROMO_SNAPSHOT } from '../pricing/pricing_model_promo_service.js'
@@ -50,19 +51,11 @@ import {
   buildClientError,
   extractUpstreamErrorCode,
   extractSafeMessage,
+  summarizeErrorForLog,
   buildWebSocketClientError,
-  bilingualizeResponsesErrorEvent,
+  toClientWebSocketEvent,
 } from '../../common/client_error_builder.js'
 import { assertModelAccess, createWsModelAccessGuard } from './relay_model_access.js'
-
-// 与 relay_openai_routes.getCodexCompatibleModel 同语义（避免跨文件非导出依赖）
-const getCodexCompatibleModel = (requestedModel = null) => {
-  const isCodexModel = typeof requestedModel === 'string' && requestedModel.toLowerCase().includes('codex')
-  if (requestedModel && requestedModel.startsWith('gpt-5-') && !isCodexModel) {
-    return 'gpt-5'
-  }
-  return requestedModel
-}
 
 // 会话内对话状态：支持 append / previous_response_id 增量
 const createBridgeSessionState = () => ({
@@ -71,15 +64,6 @@ const createBridgeSessionState = () => ({
   inputItems: [],
   lastResponseId: null,
   lastRequestBody: null,
-  instructions: null,
-  tools: null,
-  toolChoice: null,
-  parallelToolCalls: undefined,
-  temperature: undefined,
-  topP: undefined,
-  maxOutputTokens: undefined,
-  reasoning: undefined,
-  serviceTier: undefined,
   // DEC_20260905_194420 WS 多路径 cyber-policy 命中后，同连接后续 turn 直接拒绝
   cyberPolicyBlocked: false,
   cyberPolicyCode: null,
@@ -271,20 +255,6 @@ const noteCyberPolicyFromUpstream = (state, payload, pathLabel = 'ws') => {
   return false
 }
 
-const extractUsageFromCompleted = (eventData) => {
-  const usage = eventData?.response?.usage
-  if (!usage || typeof usage !== 'object') {
-    return null
-  }
-  const responseTier =
-    (typeof eventData?.response?.service_tier === 'string' && eventData.response.service_tier) || null
-  return {
-    ...buildTokenUsagePayload({ ...normalizeOpenAITokenUsage(usage), rawUsage: usage }),
-    service_tier: responseTier,
-    raw: usage,
-  }
-}
-
 // 把 client WS 消息规范成可 POST 的 responses body
 export const buildHttpResponsesBodyFromWsMessage = (message, state) => {
   if (!message || typeof message !== 'object' || Array.isArray(message)) {
@@ -330,7 +300,6 @@ export const buildHttpResponsesBodyFromWsMessage = (message, state) => {
     'items',
     'temperature',
     'top_p',
-    'max_output_tokens',
     'background',
     'conversation',
     'metadata',
@@ -341,12 +310,15 @@ export const buildHttpResponsesBodyFromWsMessage = (message, state) => {
   ]) {
     delete body[field]
   }
+  if (body.max_output_tokens === null) {
+    delete body.max_output_tokens
+  }
   if (type === 'response.append') {
     Object.assign(body, { ...state.lastRequestBody, ...body })
   } else if (previousId && source.tools === undefined && state.lastRequestBody?.tools !== undefined) {
     body.tools = state.lastRequestBody.tools
   }
-  body.model = getCodexCompatibleModel(model) ?? model
+  body.model = getCodexCompatibleModel(model)
   body.stream = true
   body.store = false
   body.include = [...new Set([...(Array.isArray(source.include) ? source.include : []), 'reasoning.encrypted_content'])]
@@ -399,14 +371,6 @@ const buildUpstreamHeaders = ({ accessToken, account, accountId, clientHeaders }
   return headers
 }
 
-const resolveUpstreamUrl = (accountType) => {
-  // openai-responses 第三方走其 base；OAuth 固定 chatgpt codex
-  if (accountType === 'openai-responses') {
-    return null // 调用方用 openai-responses relay 不适用 bridge 简化路径
-  }
-  return 'https://chatgpt.com/backend-api/codex/responses'
-}
-
 /**
  * 处理一条 WS 客户端消息：HTTP SSE 上游 → 回写 WS 事件
  */
@@ -421,7 +385,7 @@ const relayOneHttpTurn = async ({
   apiKeyData,
   reqMeta,
   state,
-  abortSignal: contextAbortSignal = null,
+  turn,
 }) => {
   if (body.generate === false) {
     for (const event of completeHttpBridgeWarmup(body, state)) {
@@ -433,24 +397,24 @@ const relayOneHttpTurn = async ({
       apiKeyData.groupCostHoldGroupId = null
       apiKeyData.groupCostHoldMeta = null
     }
-    return { ok: true, warmup: true }
+    return
   }
-  if (accountType === 'openai-responses') {
-    sendText(
-      JSON.stringify({
-        type: 'error',
-        error: {
-          message:
-            '当前 WebSocket HTTP 桥接模式仅支持 OpenAI OAuth (ChatGPT) 账户 / WebSocket http_bridge currently requires an OpenAI OAuth (ChatGPT) account.',
-          type: 'invalid_request_error',
-          code: 'unsupported_account_type',
-        },
-      }),
-    )
-    return { ok: false }
+  const captureFailure = async (statusCode, responseBody) => {
+    const detail = buildFailedRequestDetailPayload({
+      req: reqMeta,
+      statusCode,
+      durationMs: Date.now() - reqMeta.requestStartedAt,
+      responseBody: sanitizeUpstreamBodyForDetail(responseBody),
+      path: '/openai/v1/responses#ws-bridge',
+    })
+    reqMeta._opsResult = { status: statusCode, code: detail.errorCode ?? 'upstream_error' }
+    await requestDetailService.captureRequestDetail(detail).catch((error) => {
+      logger.error('WS bridge failed to capture request detail', { error, requestId: reqMeta.requestId })
+    })
   }
 
-  const upstreamUrl = resolveUpstreamUrl(accountType)
+  const upstreamUrl = 'https://chatgpt.com/backend-api/codex/responses'
+  const contextAbortSignal = turn.controller.signal
   const headers = buildUpstreamHeaders({ accessToken, account, accountId, clientHeaders })
   const proxyResolution = proxyResolver.resolveAgent(account, 'codex')
   const axiosConfig = {
@@ -458,7 +422,7 @@ const relayOneHttpTurn = async ({
     timeout: config.requestTimeout || 600000,
     responseType: 'stream',
     validateStatus: () => true,
-    signal: contextAbortSignal || undefined,
+    signal: contextAbortSignal,
   }
   if (proxyResolution.agent) {
     axiosConfig.httpAgent = proxyResolution.agent
@@ -478,7 +442,10 @@ const relayOneHttpTurn = async ({
       },
     })
   } catch (error) {
-    console.error(error)
+    if (contextAbortSignal.aborted) {
+      return
+    }
+    logger.error('WS bridge upstream request failed', { ...summarizeErrorForLog(error), requestId: reqMeta.requestId })
     proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, error)
     const networkFailure = buildClientError({ statusCode: 502, protocol: 'openai' })
     sendText(
@@ -488,64 +455,18 @@ const relayOneHttpTurn = async ({
         ...networkFailure.body,
       }),
     )
-    if (apiKeyData?.id) {
-      try {
-        if (reqMeta && typeof reqMeta === 'object') {
-          reqMeta._crsAccountId = accountId || reqMeta._crsAccountId || null
-          reqMeta._crsAccountType = accountType || reqMeta._crsAccountType || 'openai'
-          // 建连失败：清掉上一轮上游头，避免失败详情误挂旧 upstreamRequestId
-          reqMeta._crsUpstreamHeaders = null
-          reqMeta._crsUpstreamRequestIdHeader = null
-          if (!reqMeta.apiKey) {
-            reqMeta.apiKey = apiKeyData
-          }
-        }
-        const failedPayload = buildFailedRequestDetailPayload({
-          req: reqMeta,
-          statusCode: 502,
-          durationMs: null,
-          responseBody: sanitizeUpstreamBodyForDetail({
-            error: { message: error.message || 'upstream request failed', type: 'api_error' },
-          }),
-          path: '/openai/v1/responses#ws-bridge',
-        })
-        failedPayload.apiKeyId = apiKeyData.id
-        failedPayload.accountId = accountId || failedPayload.accountId
-        failedPayload.accountType = accountType || 'openai'
-        failedPayload.model = body?.model || failedPayload.model || 'unknown'
-        failedPayload.stream = true
-        await requestDetailService.captureRequestDetail(failedPayload)
-      } catch (captureError) {
-        console.error(captureError)
-      }
-    }
-    return { ok: false }
+    await captureFailure(502, { error: { message: error.message, type: 'api_error' } })
+    return
   }
 
-  // 客户端断开：中止已建立的 SSE 流（signal 主要拦握手前；流式还需 destroy）
-  const destroyUpstream = () => {
-    try {
-      if (upstream?.data && typeof upstream.data.destroy === 'function') {
-        upstream.data.destroy()
-      }
-    } catch (e) {
-      console.error(e)
-    }
-  }
-  if (contextAbortSignal) {
-    if (contextAbortSignal.aborted) {
-      destroyUpstream()
-      return { ok: false, aborted: true }
-    }
-    contextAbortSignal.addEventListener('abort', destroyUpstream, { once: true })
+  if (contextAbortSignal.aborted) {
+    upstream.data.destroy()
+    return
   }
 
   // DEC_20260905_194420 bridge 成功/失败都挂上游头到 reqMeta
-  if (reqMeta && typeof reqMeta === 'object') {
-    reqMeta._crsUpstreamHeaders = upstream.headers || null
-    reqMeta._crsUpstreamRequestIdHeader =
-      account?.upstreamRequestIdHeader || account?.extra?.upstreamRequestIdHeader || null
-  }
+  reqMeta._crsUpstreamHeaders = upstream.headers
+  reqMeta._crsUpstreamRequestIdHeader = account.upstreamRequestIdHeader ?? account.extra?.upstreamRequestIdHeader
 
   if (upstream.status >= 400) {
     await readHttpErrorBody(upstream, { signal: contextAbortSignal, timeoutMs: axiosConfig.timeout })
@@ -556,7 +477,7 @@ const relayOneHttpTurn = async ({
     noteCyberPolicyFromUpstream(state, errBody, 'http_error_raw')
     proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, new Error(`status ${upstream.status}`))
     const clientError = buildClientError({
-      statusCode: Number(upstream.status) || 502,
+      statusCode: upstream.status,
       protocol: 'openai',
       upstreamBody: rawCapacitySanitized.payload?.response?.error
         ? rawCapacitySanitized.payload.response
@@ -570,43 +491,13 @@ const relayOneHttpTurn = async ({
         ...clientBody,
       }),
     )
-    if (apiKeyData?.id) {
-      try {
-        if (reqMeta && typeof reqMeta === 'object') {
-          reqMeta._crsAccountId = accountId || reqMeta._crsAccountId || null
-          reqMeta._crsAccountType = accountType || reqMeta._crsAccountType || 'openai'
-          if (!reqMeta.apiKey) {
-            reqMeta.apiKey = apiKeyData
-          }
-        }
-        const failedPayload = buildFailedRequestDetailPayload({
-          req: reqMeta,
-          statusCode: Number(upstream.status) || 502,
-          durationMs: null,
-          responseBody: sanitizeUpstreamBodyForDetail(errBody),
-          path: '/openai/v1/responses#ws-bridge',
-        })
-        failedPayload.apiKeyId = apiKeyData.id
-        failedPayload.accountId = accountId || failedPayload.accountId
-        failedPayload.accountType = accountType || 'openai'
-        failedPayload.model = body?.model || failedPayload.model || 'unknown'
-        failedPayload.stream = true
-        await requestDetailService.captureRequestDetail(failedPayload)
-      } catch (error) {
-        console.error(error)
-        logger.error(`[ResponsesWS-bridge] http error detail capture: ${error.message}`)
-      }
-    }
-    return { ok: false, status: upstream.status }
+    await captureFailure(upstream.status, errBody)
+    return
   }
 
   const parser = new IncrementalSSEParser()
-  const upstreamState = new ResponsesStreamState({ model: body.model })
-  let usagePayload = null
-  let actualModel = body.model
-  let completedId = null
+  const upstreamState = turn.upstream
   let streamError = null
-  let lastFailEvent = null
   const consumeEvents = (events) => {
     for (const event of events) {
       if (upstreamState.terminalType) {
@@ -620,22 +511,19 @@ const relayOneHttpTurn = async ({
       }
       const { data } = event
       upstreamState.observe(data)
-      if (reqMeta && !Number.isFinite(reqMeta.firstTokenMs) && hasStreamContent(data)) {
-        reqMeta.firstTokenMs = Date.now() - reqMeta.requestStartedAt
-      }
-      actualModel = upstreamState.model
-      if (data.response?.usage) {
-        usagePayload = extractUsageFromCompleted(data)
-      }
       if (upstreamState.error) {
-        lastFailEvent = data
         noteCyberPolicyFromUpstream(state, data, data.type)
       }
+      if (turn.interrupted) {
+        continue
+      }
+      if (!Number.isFinite(reqMeta.firstTokenMs) && hasStreamContent(data)) {
+        reqMeta.firstTokenMs = Date.now() - reqMeta.requestStartedAt
+      }
       const capacitySanitized = sanitizeOpenAICapacityShedForClient(data).payload
-      sendText(JSON.stringify(bilingualizeResponsesErrorEvent(capacitySanitized).event))
+      sendText(JSON.stringify(toClientWebSocketEvent(capacitySanitized, reqMeta?.requestId)))
       if (['response.completed', 'response.done'].includes(upstreamState.terminalType) && data.response?.id) {
-        completedId = data.response.id
-        state.lastResponseId = completedId
+        state.lastResponseId = data.response.id
         state.inputItems = [...body.input, ...(Array.isArray(data.response.output) ? data.response.output : [])]
         state.lastRequestBody = { ...body }
         state.model = body.model
@@ -652,41 +540,48 @@ const relayOneHttpTurn = async ({
     consumeEvents(parser.finish())
   } catch (error) {
     streamError = error
-    logger.error('Responses WS HTTP bridge stream failed:', error)
+    if (!contextAbortSignal.aborted) {
+      logger.error('WS bridge upstream stream failed', { ...summarizeErrorForLog(error), requestId: reqMeta.requestId })
+    }
   }
   const hadTerminal = Boolean(upstreamState.terminalType)
-  const result = upstreamState.finish(streamError)
-  const upstreamServiceTier = usagePayload?.service_tier ?? upstreamState.serviceTier
-  if (reqMeta) {
-    reqMeta._crsUpstreamServiceTier = upstreamServiceTier
-    reqMeta._opsResult = {
-      status: result.statusCode,
-      code: result.errorCode,
-      terminal: upstreamState.terminalType,
-      disconnected: contextAbortSignal?.aborted === true,
-      upstreamServiceTier,
-      model: actualModel,
-      hasUsage: Boolean(usagePayload),
-      inputTokens: usagePayload?.input_tokens,
-      outputTokens: usagePayload?.output_tokens,
-    }
-    if (!hadTerminal && contextAbortSignal?.aborted) {
-      Object.assign(reqMeta._opsResult, { status: 499, code: 'client_disconnected', terminal: null })
-    }
+  const cancelled = !hadTerminal && contextAbortSignal.aborted
+  const result = cancelled
+    ? { statusCode: 499, errorCode: 'client_disconnected', errorMessage: '客户端已断开 / Client disconnected.' }
+    : upstreamState.finish(streamError)
+  const { model: actualModel, responseId, serviceTier: upstreamServiceTier, usage, terminalType } = upstreamState
+  const usagePayload = usage && buildTokenUsagePayload({ ...normalizeOpenAITokenUsage(usage), rawUsage: usage })
+  reqMeta._crsUpstreamResponseId = responseId
+  reqMeta._crsUpstreamServiceTier = upstreamServiceTier
+  reqMeta._crsProtocolTerminal = terminalType
+  reqMeta._opsResult = {
+    status: result.statusCode,
+    code: result.errorCode,
+    terminal: terminalType,
+    disconnected: contextAbortSignal.aborted,
+    interrupted: turn.interrupted,
+    upstreamServiceTier,
+    model: actualModel,
+    hasUsage: Boolean(usage),
+    inputTokens: usagePayload?.input_tokens,
+    outputTokens: usagePayload?.output_tokens,
   }
-  const terminalFailed = !['response.completed', 'response.done'].includes(upstreamState.terminalType)
-  if (!hadTerminal && result.clientError) {
+  if (!hadTerminal && result.clientError && !turn.interrupted) {
     sendText(JSON.stringify(result.clientError))
   }
 
   proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, null)
 
-  const success = !streamError && !terminalFailed
-  let usageRecorded = false
-  let billingError = null
-  if (usagePayload && apiKeyData?.id) {
+  const detail = {
+    ...result,
+    stream: true,
+    model: actualModel,
+    timings: { afterBodyFirstTokenMs: reqMeta.firstTokenMs },
+    clientInterrupted: turn.interrupted,
+  }
+  if (usagePayload) {
     try {
-      const effectiveTier = resolveOpenAIServiceTier(upstreamServiceTier, body?.service_tier ?? state?.serviceTier)
+      const effectiveTier = resolveOpenAIServiceTier(upstreamServiceTier, body.service_tier)
       const charge = await apiKeyService.recordUsage(
         apiKeyData.id,
         usagePayload,
@@ -694,15 +589,12 @@ const relayOneHttpTurn = async ({
         accountId,
         'openai',
         effectiveTier,
-        createRequestDetailMeta(reqMeta || {}, {
-          stream: true,
-          ...result,
-          timings: { afterBodyFirstTokenMs: reqMeta.firstTokenMs },
-          requestId: completedId ?? reqMeta.requestId,
+        createRequestDetailMeta(reqMeta, {
+          ...detail,
           throwOnBillingFailure: true,
           billingDedupId: crypto
             .createHash('sha256')
-            .update([apiKeyData.id, accountId, completedId ?? reqMeta.requestId].join(':'))
+            .update([apiKeyData.id, accountId, responseId ?? reqMeta.requestId].join(':'))
             .digest('hex'),
           billingUsage: usagePayload,
           requestBody: {
@@ -715,91 +607,23 @@ const relayOneHttpTurn = async ({
       )
       reqMeta._opsResult.serviceTier = effectiveTier
       reqMeta._opsResult.cost = charge?.ratedCost
-      usageRecorded = true
       reqMeta.apiKey.groupCostHoldGroupId = null
       reqMeta.apiKey.groupCostHoldMeta = null
     } catch (error) {
-      billingError = error
-      logger.error('Responses WebSocket bridge billing failed', error)
+      logger.error('Responses WebSocket bridge billing failed', { error, requestId: reqMeta.requestId })
+      throw Object.assign(new Error('WebSocket billing unavailable'), {
+        statusCode: 503,
+        code: 'billing_unavailable',
+      })
     }
-  }
-
-  if (billingError) {
-    throw Object.assign(new Error('WebSocket billing unavailable'), {
-      statusCode: 503,
-      code: 'billing_unavailable',
-    })
-  }
-  if (success && !usageRecorded) {
+  } else {
     await requestDetailService.captureUnmeteredRequest(reqMeta, {
       apiKeyId: apiKeyData.id,
       accountId,
       accountType,
-      result: {
-        ...result,
-        stream: true,
-        model: actualModel,
-        timings: { afterBodyFirstTokenMs: reqMeta.firstTokenMs },
-      },
+      result: detail,
     })
   }
-
-  if (!success && !usageRecorded) {
-    // DEC_20260905_194420 WS bridge 失败也落 request detail（含上游 ID）
-    if (apiKeyData?.id) {
-      try {
-        if (reqMeta && typeof reqMeta === 'object') {
-          reqMeta._crsAccountId = accountId || reqMeta._crsAccountId || null
-          reqMeta._crsAccountType = accountType || reqMeta._crsAccountType || 'openai'
-          if (!reqMeta.apiKey) {
-            reqMeta.apiKey = apiKeyData
-          }
-        }
-        const failedPayload = buildFailedRequestDetailPayload({
-          req: reqMeta,
-          statusCode: Number(upstream?.status) >= 400 ? Number(upstream.status) : 502,
-          durationMs: null,
-          responseBody: sanitizeUpstreamBodyForDetail(lastFailEvent) || null,
-          path: '/openai/v1/responses#ws-bridge',
-        })
-        failedPayload.apiKeyId = apiKeyData.id
-        failedPayload.accountId = accountId || failedPayload.accountId
-        failedPayload.accountType = accountType || 'openai'
-        failedPayload.model = actualModel || body?.model || failedPayload.model || 'unknown'
-        failedPayload.stream = true
-        if (state?.cyberPolicyCode) {
-          failedPayload.errorCode = state.cyberPolicyCode
-        }
-        if (state?.cyberPolicyMessage) {
-          failedPayload.errorMessage = state.cyberPolicyMessage
-        } else if (!failedPayload.errorMessage) {
-          const rawMsg = streamError?.message || ''
-          const safeMsg =
-            typeof rawMsg === 'string' && rawMsg
-              ? String(sanitizeUpstreamBodyForDetail(rawMsg) || '').slice(0, 500)
-              : ''
-          failedPayload.errorMessage =
-            safeMsg ||
-            (terminalFailed && lastFailEvent ? 'upstream_response_failed' : null) ||
-            (terminalFailed ? 'upstream_incomplete' : 'stream_failed')
-        }
-        await requestDetailService.captureRequestDetail(failedPayload)
-      } catch (error) {
-        console.error(error)
-        logger.error(`[ResponsesWS-bridge] failed detail capture: ${error.message}`)
-      }
-    }
-    return {
-      ok: false,
-      incomplete: !hadTerminal,
-      usagePayload,
-      actualModel,
-      responseId: completedId,
-      error: streamError?.message || (terminalFailed ? 'upstream_incomplete' : 'stream_failed'),
-    }
-  }
-
-  return { ok: true, usagePayload, actualModel, responseId: completedId }
 }
 
 /**
@@ -810,6 +634,8 @@ const runOneTurn = async (args) => {
   const reqMeta = {
     ...args.reqMeta,
     body: args.body,
+    _crsAccountId: args.accountId,
+    _crsAccountType: args.accountType,
     requestId: crypto.randomUUID(),
     requestStartedAt: args.turn.startedAt,
     [PROMO_SNAPSHOT]: args.turn[PROMO_SNAPSHOT],
@@ -823,7 +649,7 @@ const runOneTurn = async (args) => {
   if (args.body.generate === false) {
     return relayOneHttpTurn({ ...args, reqMeta })
   }
-  reqMeta._serviceTier = args.body.service_tier ?? args.state?.serviceTier
+  reqMeta._serviceTier = args.body.service_tier
   reqMeta._relayOpsRequestedTier = args.turn.requestedServiceTier ?? reqMeta._serviceTier
   admitHttpModel(reqMeta, args.body.model)
   const lease = await acquireWsTurnConcurrency(auth.keyData)
@@ -838,14 +664,10 @@ const runOneTurn = async (args) => {
       args.apiKeyData.openaiAccountId,
     )
     reqMeta.apiKey = auth.keyData
-    const outcome = await relayOneHttpTurn({ ...args, reqMeta })
-    if (!reqMeta._opsResult) {
-      reqMeta._opsResult = { status: outcome?.status ?? 502, code: 'upstream_error' }
-    }
-    return outcome
+    await relayOneHttpTurn({ ...args, reqMeta })
   } finally {
     await lease.release()
-    if (!reqMeta._opsResult && args.abortSignal?.aborted) {
+    if (!reqMeta._opsResult && args.turn.controller.signal.aborted) {
       reqMeta._opsResult = { status: 499, code: 'client_disconnected', disconnected: true }
     }
     if (reqMeta._opsResult) {
@@ -854,6 +676,7 @@ const runOneTurn = async (args) => {
         stream: true,
         keyId: auth.keyData.id,
         requestId: reqMeta.requestId,
+        ...upstreamTrace(reqMeta),
         model: args.body.model,
         platform: args.accountType ?? 'openai',
         account: args.accountId,
@@ -882,13 +705,19 @@ export const createHttpBridgeLanes = ({
   let pendingCount = 0
   let blocked = null
 
+  signal?.addEventListener(
+    'abort',
+    () => {
+      for (const { active } of lanes.values()) {
+        if (active && !active.interrupted) {
+          active.controller.abort()
+        }
+      }
+    },
+    { once: true },
+  )
+
   const getLane = (streamId) => {
-    if (streamId !== null && (typeof streamId !== 'string' || !/^[A-Za-z0-9_.-]{1,256}$/.test(streamId))) {
-      throw Object.assign(new Error('Invalid stream_id'), {
-        code: 'invalid_stream_id',
-        statusCode: 400,
-      })
-    }
     if (!lanes.has(streamId)) {
       if (streamId !== null && [...lanes.keys()].filter((key) => key !== null).length >= 32) {
         throw Object.assign(new Error('WebSocket stream limit reached'), {
@@ -899,6 +728,7 @@ export const createHttpBridgeLanes = ({
       lanes.set(streamId, {
         state: { ...createBridgeSessionState(), model: initialModel, allowExternalPreviousResponse },
         queue: Promise.resolve(),
+        active: null,
       })
     }
     return lanes.get(streamId)
@@ -912,6 +742,53 @@ export const createHttpBridgeLanes = ({
     sendText(JSON.stringify({ ...JSON.parse(text), stream_id: streamId }))
   }
 
+  // DEC_20261222_194908 HTTP 桥即时确认中断，停止下发和保存本轮输出，继续读取真实用量结算。
+  const interrupt = (message, streamId) => {
+    const id = message.response_id
+    const active = [...lanes.entries()].filter(
+      ([key, lane]) =>
+        (streamId === null || key === streamId) &&
+        id &&
+        lane.active?.upstream.responseId === id &&
+        !lane.active.upstream.terminalType &&
+        !lane.active.interrupted,
+    )
+    if (message.mode !== 'discard_partial_items' || active.length !== 1) {
+      emit(
+        streamId,
+        JSON.stringify({
+          type: 'response.interrupt.failed',
+          response_id: id,
+          error:
+            message.mode !== 'discard_partial_items'
+              ? { code: 'unsupported_parameter', message: '仅支持丢弃部分输出 / Expected discard_partial_items.' }
+              : { code: 'response_not_found', message: '未找到正在生成的响应 / No matching active response.' },
+        }),
+      )
+      return
+    }
+    const [key, lane] = active[0]
+    const turn = lane.active
+    turn.interrupted = true
+    emit(key, JSON.stringify({ type: 'response.interrupt.accepted', response_id: id }))
+    emit(
+      key,
+      JSON.stringify({
+        type: 'response.incomplete',
+        sequence_number: turn.upstream.sequenceNumber + 1,
+        response: {
+          id,
+          object: 'response',
+          created_at: turn.upstream.createdAt ?? Math.floor(turn.startedAt / 1000),
+          model: turn.upstream.model,
+          status: 'incomplete',
+          incomplete_details: { reason: 'interrupted' },
+          output: [],
+        },
+      }),
+    )
+  }
+
   const processText = (text) => {
     let message
     let streamId = null
@@ -919,6 +796,14 @@ export const createHttpBridgeLanes = ({
     try {
       message = parseWsClientMessage(text)
       streamId = message.stream_id ?? message.response?.stream_id ?? null
+      if (streamId !== null && (typeof streamId !== 'string' || !/^[A-Za-z0-9_.-]{1,256}$/.test(streamId))) {
+        streamId = null
+        throw Object.assign(new Error('Invalid stream_id'), { code: 'invalid_stream_id', statusCode: 400 })
+      }
+      if (message.type === 'response.interrupt') {
+        interrupt(message, streamId)
+        return Promise.resolve()
+      }
       if (message.type === 'response.steer') {
         throw Object.assign(new Error('Mid-turn steering requires native WebSocket transport'), {
           code: 'steering_not_supported',
@@ -971,9 +856,22 @@ export const createHttpBridgeLanes = ({
         }
         const oldId = lane.state.lastResponseId
         const body = buildBody(message, lane.state)
+        turn.controller = new AbortController()
+        turn.upstream = new ResponsesStreamState({ model: body.model })
+        lane.active = turn
         try {
-          await run(body, lane.state, (output) => emit(streamId, output), turn)
+          await run(
+            body,
+            lane.state,
+            (output) => {
+              if (!turn.interrupted && !signal?.aborted) {
+                emit(streamId, output)
+              }
+            },
+            turn,
+          )
         } finally {
+          lane.active = null
           if (lane.state.cyberPolicyBlocked) {
             blocked = {
               code: lane.state.cyberPolicyCode,
@@ -982,7 +880,7 @@ export const createHttpBridgeLanes = ({
             }
           }
         }
-        if (lane.state.lastResponseId && lane.state.lastResponseId !== oldId) {
+        if (!turn.interrupted && lane.state.lastResponseId && lane.state.lastResponseId !== oldId) {
           if (recentResponses.get(oldId)?.owner === streamId) {
             recentResponses.delete(oldId)
           }
@@ -997,7 +895,7 @@ export const createHttpBridgeLanes = ({
         if (error.code === 'billing_unavailable') {
           blocked = { code: error.code, message: error.message, statusCode: 503 }
         }
-        if (!signal?.aborted) {
+        if (!signal?.aborted && !turn.interrupted) {
           emit(streamId, JSON.stringify(buildWebSocketClientError(error)))
         }
       })
@@ -1065,7 +963,6 @@ export const handleResponsesWebSocketHttpBridge = async (
         apiKeyData,
         reqMeta: req,
         state,
-        abortSignal: connectionAbort.signal,
       })
     },
   })
@@ -1367,14 +1264,12 @@ export const handleResponsesWebSocketLazyPassthrough = async (
                 apiKeyData,
                 reqMeta: req,
                 state,
-                abortSignal: connectionAbort.signal,
               }),
           })
           const { processText } = lanes
           // 先置 bridge 标志，再冲刷队列，避免冲刷期间新帧误入 connecting 路径
           endpoint._crsBridgeMode = true
           endpoint._crsBridgeProcess = processText
-          endpoint._crsBridgeAbort = connectionAbort
           endpoint._crsBridgeDrain = lanes.drain
           connecting = false
           const queued = pendingTexts.splice(0, pendingTexts.length)
@@ -1427,8 +1322,14 @@ export const handleResponsesWebSocketLazyPassthrough = async (
           },
           onTextMessage: (upText) => {
             // 跟踪 turn 终端事件：response.created 后无 terminal 就关 = 半截失败
+            let parsed
             try {
-              const parsed = JSON.parse(upText)
+              parsed = JSON.parse(upText)
+            } catch {
+              // 非 JSON 忽略
+            }
+            let clientText = upText
+            if (parsed) {
               const eventType = parsed && parsed.type
               if (eventType === 'response.created') {
                 endpoint._crsTurnStarted = true
@@ -1441,24 +1342,14 @@ export const handleResponsesWebSocketLazyPassthrough = async (
               ) {
                 endpoint._crsTurnTerminal = true
               }
-            } catch {
-              // 非 JSON 忽略
-            }
-
-            let clientText = upText
-            try {
-              const sanitized = sanitizeOpenAICapacityShedForClient(upText)
-              if (sanitized.changed) {
-                clientText = sanitized.payload
+              const sanitized = sanitizeOpenAICapacityShedForClient(parsed).payload
+              const output = toClientWebSocketEvent(
+                sanitized,
+                req.requestId ?? req._crsUpstreamHeaders?.['x-request-id'],
+              )
+              if (output !== parsed) {
+                clientText = JSON.stringify(output)
               }
-              if (clientText.includes('response.failed') || clientText.includes('"error"')) {
-                const bilingual = bilingualizeResponsesErrorEvent(JSON.parse(clientText))
-                if (bilingual.changed) {
-                  clientText = JSON.stringify(bilingual.event)
-                }
-              }
-            } catch (e) {
-              console.error(e)
             }
 
             if (typeof onUpstreamTextMessage === 'function') {
@@ -1558,16 +1449,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
         settleClose(error)
       })
     },
-    onClose: (_error, clientDisconnected) => {
-      try {
-        if (endpoint?._crsBridgeAbort) {
-          endpoint._crsBridgeAbort.abort()
-        }
-      } catch (e) {
-        console.error(e)
-      }
-      settleClose(null, clientDisconnected)
-    },
+    onClose: (_error, clientDisconnected) => settleClose(null, clientDisconnected),
   })
 
   if (!endpoint) {

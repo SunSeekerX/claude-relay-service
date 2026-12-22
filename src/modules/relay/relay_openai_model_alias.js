@@ -1,6 +1,10 @@
 // OpenAI / Codex 模型别名归一（对齐 sub2api openai_model_alias）
 // gpt-6 / gpt-6-astra → gpt-6-astra；gpt-5.6 → gpt-5.6-sol
 
+// HTTP 与 WebSocket 桥共用 Codex 模型缩名规则。
+export const getCodexCompatibleModel = (model) =>
+  typeof model === 'string' && model.startsWith('gpt-5-') && !model.toLowerCase().includes('codex') ? 'gpt-5' : model
+
 const lastModelSegment = (model) => {
   const trimmed = typeof model === 'string' ? model.trim() : ''
   if (!trimmed) {

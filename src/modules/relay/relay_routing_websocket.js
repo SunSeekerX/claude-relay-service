@@ -5,6 +5,7 @@ import { logger } from '../../common/logger.js'
 import { acceptWebSocketEndpoint } from '../../common/gateway_ws_endpoint.js'
 import { extractBearerOrQueryKey, validateWsApiKey } from '../../common/gateway_ws_api_key_auth.js'
 import { IncrementalSSEParser } from './relay_sse_parser.js'
+import { ResponsesStreamState } from './relay_responses_stream_state.js'
 import {
   buildHttpResponsesBodyFromWsMessage,
   completeHttpBridgeWarmup,
@@ -31,7 +32,7 @@ export const buildNamedWsRequest = (message, state) => {
   return body
 }
 
-export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal }) => {
+export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal, turn }) => {
   const auth = await validateWsApiKey(req, url)
   if (!auth.ok) {
     throw Object.assign(new Error(auth.message), { statusCode: auth.status, code: auth.code })
@@ -46,12 +47,21 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
     throw Object.assign(new Error('该入口仅开放模型映射表中的模型'), { statusCode: 400 })
   }
   assertModelAccess(auth.keyData, route?.modelMapping?.[body.model] ?? body.model)
+  const gateway = bridgeProvider ? await import('./relay_responses_gateway.js') : null
+  const scope = gateway?.responsesContextScope({ apiKey: auth.keyData }, bridgeProvider)
   if (bridgeProvider && body.previous_response_id) {
-    const [{ redis }, { responsesContextScope }] = await Promise.all([import('../../infra/redis.js'), import('./relay_responses_gateway.js')])
-    const context = await redis.getResponsesContext(responsesContextScope({ apiKey: auth.keyData }, bridgeProvider), body.previous_response_id)
-    if (!context) {throw Object.assign(new Error('Previous response is unavailable; resend the full input context'), { statusCode: 400, code: 'previous_response_not_found' })}
+    const { redis } = await import('../../infra/redis.js')
+    const context = await redis.getResponsesContext(scope, body.previous_response_id)
+    if (!context) {
+      throw Object.assign(new Error('Previous response is unavailable; resend the full input context'), {
+        statusCode: 400,
+        code: 'previous_response_not_found',
+      })
+    }
     body.input = [...context.input, ...body.input]
-    if (body.tools === undefined && context.tools) {body.tools = context.tools}
+    if (body.tools === undefined && context.tools) {
+      body.tools = context.tools
+    }
     delete body.previous_response_id
   }
   if (body.generate === false) {
@@ -77,9 +87,14 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
   }
   const host = ['0.0.0.0', '::'].includes(config.server.host) ? '127.0.0.1' : config.server.host
   const target = `http://${isIPv6(host) ? `[${host}]` : host}:${config.server.port}${url.pathname}`
+  // 续接记录由 WS 在确认没有中断后写入，内部 HTTP 请求仍负责唯一一次结算。
+  const persist = bridgeProvider && body.store === true
+  if (persist) {
+    gateway.assertResponsesContextBudget(body)
+  }
   let response
   try {
-    response = await axios.post(target, body, {
+    response = await axios.post(target, persist ? { ...body, store: false } : body, {
       headers,
       responseType: 'stream',
       signal,
@@ -100,9 +115,13 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
     throw Object.assign(new Error('调用入口请求失败'), { statusCode: response.status })
   }
   const parser = new IncrementalSSEParser()
-  let terminal = false
+  const upstream = turn?.upstream ?? new ResponsesStreamState({ model: body.model })
+  let completed = null
   const consume = (events) => {
     for (const event of events) {
+      if (upstream.terminalType) {
+        return
+      }
       if (event.type === 'invalid') {
         throw Object.assign(new Error('响应流格式无效'), { statusCode: 502 })
       }
@@ -110,15 +129,14 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
         continue
       }
       const { data } = event
-      sendText(JSON.stringify(data))
-      if (data.type === 'response.completed' || data.type === 'response.done') {
-        terminal = true
-        state.lastResponseId = data.response?.id ?? null
-        state.inputItems = [...body.input, ...(data.response?.output ?? [])]
-        state.lastRequestBody = { ...body }
-        state.model = body.model
-      } else if (['response.failed', 'response.incomplete', 'error'].includes(data.type)) {
-        terminal = true
+      upstream.observe(data)
+      if (turn?.interrupted) {
+        continue
+      }
+      if (['response.completed', 'response.done'].includes(upstream.terminalType)) {
+        completed = data
+      } else {
+        sendText(JSON.stringify(data))
       }
     }
   }
@@ -126,8 +144,19 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
     consume(parser.feed(chunk))
   }
   consume(parser.finish())
-  if (!terminal) {
+  if (!upstream.terminalType) {
     throw Object.assign(new Error('响应流未正常结束'), { statusCode: 502 })
+  }
+  if (completed) {
+    const { response: result } = completed
+    if (persist) {
+      await gateway.persistProviderResponse(scope, body, result)
+    }
+    state.lastResponseId = result.id
+    state.inputItems = [...body.input, ...result.output]
+    state.lastRequestBody = { ...body }
+    state.model = body.model
+    sendText(JSON.stringify(completed))
   }
 }
 
@@ -140,8 +169,8 @@ export const handleNamedResponsesWebSocket = async (req, socket, head, { release
     allowExternalPreviousResponse: ['claude', 'gemini'].includes(keyData?._relayRoute?.provider) || Boolean(getResponsesBridgeProvider(url.pathname)),
     buildBody: buildNamedWsRequest,
     sendText: (text) => endpoint.sendText(text),
-    run: (body, state, sendText) =>
-      relayNamedWsTurn({ req, url, body, state, sendText, signal: connectionAbort.signal }),
+    run: (body, state, sendText, turn) =>
+      relayNamedWsTurn({ req, url, body, state, sendText, turn, signal: turn.controller.signal }),
   })
   const endpoint = acceptWebSocketEndpoint(req, socket, head, {
     label: 'named-responses',

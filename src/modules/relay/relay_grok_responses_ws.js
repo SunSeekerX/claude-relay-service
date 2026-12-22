@@ -4,6 +4,7 @@ import { grokAccountService } from '../account/account_grok_service.js'
 import { pickGrokPassthroughHeaders } from './relay_header_filter.js'
 import { isResponsesRateLimitError } from './relay_responses_stream_state.js'
 import { handleNativeResponsesWebSocket } from './relay_native_responses_ws.js'
+import { getGrokGatewayMessage } from './relay_grok_protocol.js'
 
 export const isGrokResponsesWebSocketPath = (path) => ['/grok/responses', '/grok/v1/responses'].includes(path)
 
@@ -12,6 +13,7 @@ export const handleGrokResponsesWebSocket = (req, socket, head) =>
     accountType: 'grok',
     permission: 'grok',
     label: 'grok-responses',
+    gatewayMessage: getGrokGatewayMessage,
     selectAccount: async (keyData, model) => {
       const account = await grokScheduler.selectAccount(keyData, model, null, { deferGroupAdmission: true })
       return grokAccountService.ensureFreshToken(account.id)
@@ -30,7 +32,7 @@ export const handleGrokResponsesWebSocket = (req, socket, head) =>
       },
     }),
     onTerminal: async (event, account) => {
-      const error = event.response?.error ?? event.error
+      const error = event.response?.error ?? event.error ?? (event.type === 'error' ? event : null)
       if (isResponsesRateLimitError(error) && String(account.disableAutoProtection) !== 'true') {
         const seconds = Number(error.resets_in_seconds)
         await grokAccountService.markAccountRateLimited(

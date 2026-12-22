@@ -30,6 +30,15 @@ export const timingFields = [
   }
 ]
 
+export const upstreamIds = (record) =>
+  [
+    ['上游请求 ID', record.upstreamRequestId],
+    ['上游响应 ID', record.upstreamResponseId]
+  ].filter(([, id]) => id)
+
+export const meteringLabel = (record) =>
+  record.unmeteredFailure ? '未计量失败' : record.tokenCountEstimate ? '估算扣费' : ''
+
 export const formatServiceTier = (tier) => {
   if (typeof tier !== 'string' || !tier.trim()) return ''
   const value = tier.trim().toLowerCase()

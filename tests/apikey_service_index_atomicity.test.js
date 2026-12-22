@@ -1,12 +1,9 @@
-import { RedisKeys } from '../src/infra/redis_key.js'
+import { jest } from '@jest/globals'
 import { redis } from '../src/infra/redis.js'
-import { apiKeyIndexService } from '../src/modules/apikey/apikey_index_service.js'
 import { apiKeyService } from '../src/modules/apikey/apikey_service.js'
-// 回归测试：delete/restore/permanentDelete 必须在【原子 MULTI】里维护主列表依赖的状态集合/核心索引，
-// 且不再因 JSON.parse(tags) 抛错而跳过状态集合更新（历史上是"先改 hash、再 try/catch 尽力维护"导致漂移）。
-
-jest.mock('../config/config', () => ({ security: { apiKeyPrefix: 'cr_' } }), { virtual: true })
-
+import { apiKeyIndexService } from '../src/modules/apikey/apikey_index_service.js'
+import { costRankService } from '../src/modules/pricing/pricing_cost_rank_service.js'
+import { RedisLua } from '../src/infra/redis_lua.js'
 // Proxy 捕获 MULTI 上的全部链式调用为 [method, ...args]
 const mockMultiCalls = []
 let mockExecResult = [] // execMultiOrThrow 校验的逐条结果；默认全 OK，部分失败/空用例可覆盖
@@ -32,64 +29,40 @@ const mockIdxPipeline = {
   exec: jest.fn(() => Promise.resolve([]))
 }
 
-jest.mock('../src/infra/redis.js', () => ({
-  getApiKey: jest.fn(),
-  getClientSafe: jest.fn(() => ({
-    multi: () => mockMulti,
-    scard: jest.fn(() => Promise.resolve(0)),
-    srem: jest.fn(() => Promise.resolve(1))
-  })),
-  client: { pipeline: () => mockIdxPipeline },
-  setApiKeyHash: jest.fn(() => Promise.resolve()),
-  scanKeys: jest.fn(() => Promise.resolve([])),
-  batchDelChunked: jest.fn(() => Promise.resolve()),
-  getDateStringInTimezone: jest.fn(() => '2026-06-02')
-}))
-
-jest.mock('../src/modules/apikey/apikey_index_service.js', () => {
-  return {
-    INDEX_KEYS: {
-      ACTIVE_SET: RedisKeys.apiKey.set.active,
-      DELETED_SET: RedisKeys.apiKey.set.deleted,
-      ALL_SET: RedisKeys.apiKey.idx.all,
-      DELETED_AT: RedisKeys.apiKey.idx.deletedAt,
-      CREATED_AT: RedisKeys.apiKey.idx.createdAt,
-      LAST_USED_AT: RedisKeys.apiKey.idx.lastUsedAt,
-      NAME: RedisKeys.apiKey.idx.name,
-      TAGS_ALL: RedisKeys.apiKey.tagsAll
-    },
-    addToIndex: jest.fn(() => Promise.resolve()),
-    updateIndex: jest.fn(() => Promise.resolve()),
-    removeFromIndex: jest.fn(() => Promise.resolve())
-  }
+jest.spyOn(redis, 'getApiKey')
+jest.spyOn(redis, 'scanKeys').mockResolvedValue([])
+jest.spyOn(redis, 'batchDelChunked').mockResolvedValue()
+jest.spyOn(redis, 'getDateStringInTimezone').mockReturnValue('2026-06-02')
+jest.spyOn(redis, 'setApiKeyHash').mockResolvedValue()
+const watched = {
+  connect: jest.fn(),
+  watch: jest.fn(),
+  disconnect: jest.fn(),
+  hgetall: redis.getApiKey,
+  multi: jest.fn(() => mockMulti),
+}
+const client = {
+  duplicate: () => watched,
+  multi: watched.multi,
+  scard: jest.fn().mockResolvedValue(0),
+  srem: jest.fn().mockResolvedValue(1),
+  get: jest.fn(),
+  eval: jest.fn(),
+}
+jest.spyOn(redis, 'getClientSafe').mockReturnValue(client)
+const previousIndexRedis = apiKeyIndexService.redis
+apiKeyIndexService.redis = redis
+const previousClient = redis.client
+redis.client = { pipeline: () => mockIdxPipeline }
+jest.spyOn(apiKeyIndexService, 'removeFromIndex').mockResolvedValue()
+jest.spyOn(apiKeyIndexService, 'updateIndex')
+jest.spyOn(costRankService, 'removeKeyFromIndexes').mockResolvedValue()
+jest.spyOn(costRankService, 'addKeyToIndexes').mockResolvedValue()
+afterAll(() => {
+  redis.client = previousClient
+  apiKeyIndexService.redis = previousIndexRedis
+  jest.restoreAllMocks()
 })
-
-jest.mock('../src/modules/pricing/pricing_cost_rank_service.js', () => ({
-  addKeyToIndexes: jest.fn(() => Promise.resolve()),
-  removeKeyFromIndexes: jest.fn(() => Promise.resolve())
-}))
-
-jest.mock('../src/common/logger.js', () => ({
-  success: jest.fn(),
-  warn: jest.fn(),
-  error: jest.fn(),
-  info: jest.fn(),
-  debug: jest.fn(),
-  database: jest.fn()
-}))
-
-jest.mock('../src/modules/payment/payment_service_rates_service.js', () => ({
-  getService: jest.fn(),
-  getServiceRate: jest.fn()
-}))
-jest.mock('../src/modules/relay/relay_request_detail_service.js', () => ({ captureRequestDetail: jest.fn() }))
-jest.mock('../src/modules/payment/payment_billing_event_publisher.js', () => ({ publishBillingEvent: jest.fn() }))
-jest.mock('../src/modules/pricing/pricing_cost_calculator.js', () => ({ calculateCost: jest.fn() }))
-jest.mock('../src/modules/relay/relay_model_helper.js', () => ({ isClaudeFamilyModel: jest.fn(() => false) }))
-jest.mock('../src/modules/relay/relay_request_detail_helper.js', () => ({
-  finalizeRequestDetailMeta: jest.fn((value) => value)
-}))
-
 
 describe('apiKeyService 索引随 hash 原子维护', () => {
   beforeEach(() => {
@@ -179,17 +152,14 @@ describe('apiKeyService 索引随 hash 原子维护', () => {
 
     await apiKeyService.updateApiKey('k1', { name: 'NewName' })
 
-    // 普通字段更新不能回写凭据或重建旧映射,避免覆盖并发换 Key.
-    expect(mockMultiCalls.some((c) => c[0] === 'hset' && c[1] === 'apikey:k1')).toBe(true)
-    expect(mockMultiCalls).not.toContainEqual(['hset', 'apikey:hash_map', 'hashedval', 'k1'])
-    expect(mockMultiCalls.find((c) => c[0] === 'hset' && c[1] === 'apikey:k1')[2]).not.toHaveProperty('apiKey')
-    // 索引更新接收同一个 multi（随事务原子提交）
-    expect(apiKeyIndexService.updateIndex).toHaveBeenCalledWith(
-      'k1',
-      expect.objectContaining({ name: 'NewName' }),
-      expect.objectContaining({ name: 'Old' }),
-      mockMulti
-    )
+    const [[command, script, size, ...args]] = mockMultiCalls
+    expect([command, script]).toEqual(['eval', RedisLua.apiKey.updateWithHistory])
+    const writes = JSON.parse(args[size]).map(([method, index, ...values]) => [method, args[index - 1], ...values])
+    const hashWrite = writes.find(([name, key]) => name === 'hset' && key === 'apikey:k1')
+    expect(hashWrite).toBeDefined()
+    expect(hashWrite).not.toContain('apiKey')
+    expect(writes.some(([, key]) => key === 'apikey:hash_map')).toBe(false)
+    expect(writes).toContainEqual(['zadd', 'apikey:idx:name', 0, 'newname\x00k1'])
   })
 
   test('hardDeleteApiKey 委托 permanentDeleteApiKey 做完整原子清理（不再只删 hash）', async () => {
@@ -202,37 +172,25 @@ describe('apiKeyService 索引随 hash 原子维护', () => {
     expect(mockMultiCalls).toContainEqual(['del', 'apikey:k1'])
   })
 
-  test('regenerateApiKey 原子轮换：删旧认证映射 + 写新数据 + 建新映射同一 MULTI', async () => {
-    redis.getApiKey.mockResolvedValue({
-      id: 'k1',
-      name: 'K',
-      apiKey: 'oldhash',
-      isActive: 'true',
-      tags: '[]'
+  test('regenerateApiKey 在一次原子轮换中更换两套认证映射并记录历史', async () => {
+    const existing = { id: 'k1', name: 'K', apiKey: 'oldhash', isActive: 'true' }
+    redis.getApiKey.mockResolvedValue(existing)
+    client.eval.mockImplementationOnce(async (_script, size, ...args) => {
+      const event = JSON.parse(args[size + 3])
+      redis.getApiKey.mockResolvedValue({ ...existing, apiKey: event.newHash })
+      return JSON.stringify(event)
     })
-
-    await apiKeyService.regenerateApiKey('k1')
-
-    // 删旧认证映射（旧结构 apikey_hash:* + 新结构 hash_map）
-    expect(mockMultiCalls).toContainEqual(['del', 'apikey_hash:oldhash'])
-    expect(mockMultiCalls).toContainEqual(['hdel', 'apikey:hash_map', 'oldhash'])
-    // 新 hash_map 映射指向 k1（新 hash 随机、未知，只校验目标）
-    const newMap = mockMultiCalls.find(
-      (c) => c[0] === 'hset' && c[1] === 'apikey:hash_map' && c[2] !== 'oldhash'
-    )
-    expect(newMap[3]).toBe('k1')
-    // 旧兼容结构 apikey_hash:* 也为新 hash 重建（hash_map 回退路径下也能认证）
-    expect(
-      mockMultiCalls.some(
-        (c) =>
-          c[0] === 'hset' &&
-          typeof c[1] === 'string' &&
-          c[1].startsWith('apikey_hash:') &&
-          c[1] !== 'apikey_hash:oldhash'
-      )
-    ).toBe(true)
-    // 新数据写入 apikey:k1
-    expect(mockMultiCalls.some((c) => c[0] === 'hset' && c[1] === 'apikey:k1')).toBe(true)
+    const requestId = '0d7492ad-a57b-4621-a442-74306e9f619f'
+    const result = await apiKeyService.regenerateApiKey('k1', requestId, { kind: 'admin' })
+    expect(result.id).toBe('k1')
+    expect(client.eval).toHaveBeenCalledTimes(1)
+    const [script, size, ...args] = client.eval.mock.calls[0]
+    expect(script).toBe(RedisLua.apiKeyRotation)
+    const [oldHash, newHash] = args.slice(size)
+    expect(oldHash).toBe(existing.apiKey)
+    expect(newHash).not.toBe(oldHash)
+    expect(args.slice(0, 4)).toEqual(['apikey:k1', 'apikey:hash_map', 'apikey_hash:oldhash', `apikey_hash:${newHash}`])
+    expect(JSON.parse(args[size + 3])).toMatchObject({ keyId: 'k1', action: 'rotate', oldHash, newHash })
   })
 
   test('MULTI 部分失败（逐条结果含错误）时抛错，不把部分成功当成功', async () => {

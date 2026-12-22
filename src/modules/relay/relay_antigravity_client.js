@@ -5,6 +5,7 @@ import { config } from '../../../config/config.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import { logger } from '../../common/logger.js'
 import { convertAntigravityToolSchema } from './relay_gemini_schema_cleaner.js'
+import { supportsGeminiThinkingLevel } from './translator/relay_translator_thinking.js'
 import { dumpAntigravityUpstreamRequest } from './relay_antigravity_upstream_dump.js'
 import {
   mapAntigravityUpstreamModel,
@@ -159,8 +160,7 @@ const normalizeAntigravityThinking = (model, requestPayload) => {
   }
 
   const normalizedModel = normalizeAntigravityModelInput(model)
-  // gemini-3 / 3.x 系列（含 3.1/3.5/3.6+）与 gemini-pro-agent（3.1 Pro High）支持 thinkingLevel
-  if (thinkingConfig.thinkingLevel && !/^gemini-(3(\.\d+)?-|pro-agent$)/.test(normalizedModel)) {
+  if (thinkingConfig.thinkingLevel && !supportsGeminiThinkingLevel(normalizedModel)) {
     delete thinkingConfig.thinkingLevel
   }
 

@@ -5,6 +5,7 @@ import { authenticateApiKey } from '../../infra/middleware_auth.js'
 import { grokRelayService } from './relay_grok_relay_service.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { logger } from '../../common/logger.js'
+import { buildGatewayClientError } from '../../common/client_error_builder.js'
 import { sessionHelper } from './relay_session_helper.js'
 import { getLegacyProviderModels } from './relay_routing_service.js'
 /**
@@ -25,7 +26,7 @@ router.post(['/v1/stt', '/stt'], authenticateApiKey, async (req, res) => {
   try {
     await relayGrokSpeechHttp(req, res)
   } catch (error) {
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -56,25 +57,14 @@ const denyIfNoPermission = (req, res) => {
     return false
   }
   logger.security?.(`API Key ${req.apiKey?.id || 'unknown'} 缺少 Grok 权限，拒绝访问 ${req.originalUrl}`)
-  res.status(403).json({
-    error: 'permission_denied',
-    message: '此 API Key 未启用 Grok 权限',
+  const { statusCode, body } = buildGatewayClientError({
+    req,
+    statusCode: 403,
+    code: 'permission_denied',
+    message: '此 API Key 未启用 Grok 权限 / This API key does not have permission to use Grok.',
   })
+  res.status(statusCode).json(body)
   return true
-}
-
-const sendRouteError = (res, error) => {
-  if (res.headersSent) {
-    return
-  }
-  const statusCode = error.statusCode || error.response?.status || 500
-  res.status(statusCode).json({
-    error: {
-      message: error.message,
-      type: error.type || (statusCode >= 500 ? 'server_error' : 'api_error'),
-      code: error.code || undefined,
-    },
-  })
 }
 
 // 模型列表
@@ -82,8 +72,12 @@ router.get(['/v1/models', '/models'], authenticateApiKey, async (req, res) => {
   if (denyIfNoPermission(req, res)) {
     return
   }
-  const models = await getLegacyProviderModels(req.apiKey, 'grok')
-  res.json({ object: 'list', data: models })
+  try {
+    const models = await getLegacyProviderModels(req.apiKey, 'grok')
+    res.json({ object: 'list', data: models })
+  } catch (error) {
+    grokRelayService.sendError(req, res, error)
+  }
 })
 
 // Chat Completions
@@ -94,8 +88,7 @@ router.post(['/v1/chat/completions', '/chat/completions'], authenticateApiKey, a
     }
     await grokRelayService.relayChatCompletions(req, res, req.apiKey, resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -107,8 +100,7 @@ router.post(['/v1/responses', '/responses'], authenticateApiKey, async (req, res
     }
     await grokRelayService.relayResponses(req, res, req.apiKey, resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -120,8 +112,7 @@ router.post(['/v1/messages', '/messages'], authenticateApiKey, async (req, res) 
     }
     await grokRelayService.relayMessages(req, res, req.apiKey, resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -135,8 +126,7 @@ router.post(['/v1/responses/compact', '/responses/compact'], authenticateApiKey,
     req.url = '/v1/responses/compact'
     await grokRelayService.relayResponses(req, res, req.apiKey, resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -148,8 +138,7 @@ router.post(['/v1/images/generations', '/images/generations'], authenticateApiKe
     }
     await grokRelayService.relayMedia(req, res, req.apiKey, 'images_generations', resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -160,8 +149,7 @@ router.post(['/v1/images/edits', '/images/edits'], authenticateApiKey, async (re
     }
     await grokRelayService.relayMedia(req, res, req.apiKey, 'images_edits', resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -173,8 +161,7 @@ router.post(['/v1/videos/generations', '/videos/generations'], authenticateApiKe
     }
     await grokRelayService.relayMedia(req, res, req.apiKey, 'videos_generations', resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -185,8 +172,7 @@ router.post(['/v1/videos/edits', '/videos/edits'], authenticateApiKey, async (re
     }
     await grokRelayService.relayMedia(req, res, req.apiKey, 'videos_edits', resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -197,8 +183,7 @@ router.post(['/v1/videos/extensions', '/videos/extensions'], authenticateApiKey,
     }
     await grokRelayService.relayMedia(req, res, req.apiKey, 'videos_extensions', resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -209,8 +194,7 @@ router.get(['/v1/videos/:requestId', '/videos/:requestId'], authenticateApiKey, 
     }
     await grokRelayService.relayMedia(req, res, req.apiKey, 'video_status', resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })
 
@@ -221,7 +205,6 @@ router.get(['/v1/videos/:requestId/content', '/videos/:requestId/content'], auth
     }
     await grokRelayService.relayMedia(req, res, req.apiKey, 'video_content', resolveSessionHash(req))
   } catch (error) {
-    console.error(error)
-    sendRouteError(res, error)
+    grokRelayService.sendError(req, res, error)
   }
 })

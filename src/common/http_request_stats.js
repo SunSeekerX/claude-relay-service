@@ -1,3 +1,7 @@
+// DEC_20261222_203755 仅将写出内容后失败且没有用量的流单列为未计量失败，不自动扣费或重放。
+export const isUnmeteredStreamFailure = (statusCode, firstTokenMs) =>
+  statusCode >= 400 && statusCode !== 499 && Number.isFinite(firstTokenMs)
+
 const createStats = () => ({
   requests: 0,
   http: {
@@ -8,7 +12,7 @@ const createStats = () => ({
     status4xx: 0,
     status5xx: 0,
   },
-  relay: { total: 0, completed: 0, failed: 0, incomplete: 0, unmetered: 0 },
+  relay: { total: 0, completed: 0, failed: 0, incomplete: 0, unmetered: 0, unmeteredFailures: 0 },
 })
 
 let stats = createStats()
@@ -27,10 +31,19 @@ export const httpRequestStats = {
       if (relayFinal && result.final !== true) {
         return
       }
+      const unmeteredFailure =
+        result.hasUsage === false &&
+        (result.stream ?? req.body?.stream) === true &&
+        isUnmeteredStreamFailure(result.statusCode, result.firstTokenMs ?? req.firstTokenMs)
+      if (unmeteredFailure !== Boolean(req._crsRelayResult?.unmeteredFailure)) {
+        stats.relay.unmeteredFailures += unmeteredFailure ? 1 : -1
+      }
       req._crsRelayResult = {
+        unmeteredFailure,
         statusCode: result.statusCode,
         errorCode: result.errorCode ?? null,
         errorMessage: result.errorMessage ?? null,
+        hasUsage: result.hasUsage,
       }
       const outcome =
         result.errorCode === 'response_incomplete'

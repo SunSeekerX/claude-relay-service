@@ -1,6 +1,6 @@
-import { buildClientError } from '../../common/client_error_builder.js'
+import { buildResponsesEventError } from '../../common/client_error_builder.js'
 import { resolveResponsesConfiguration } from './relay_responses_configuration.js'
-import { isResponsesRateLimitError } from './relay_responses_stream_state.js'
+import { getResponsesTerminalType } from './relay_responses_stream_state.js'
 import { normalizeNamedToolNotifications, requireResponsesCallId } from './relay_responses_tool_context.js'
 /**
  * Codex Responses API → OpenAI Chat Completions 格式转换器
@@ -8,13 +8,12 @@ import { normalizeNamedToolNotifications, requireResponsesCallId } from './relay
  */
 
 export class CodexToOpenAIConverter {
-  constructor() {
-    // 工具名缩短映射（buildRequestFromOpenAI 填充，响应转换时逆向恢复）
-    this._reverseToolNameMap = {}
-  }
+  _toolNameMap = new Map()
+  _reverseToolNameMap = new Map()
 
-  createStreamState() {
+  createStreamState(includeUsage = false) {
     return {
+      includeUsage,
       responseId: '',
       createdAt: 0,
       model: '',
@@ -32,6 +31,9 @@ export class CodexToOpenAIConverter {
    * @returns {string[]} "data: {...}\n\n" 字符串数组（可能为空）
    */
   convertStreamChunk(eventData, model, state) {
+    if (getResponsesTerminalType(eventData) === 'response.failed') {
+      return [`data: ${JSON.stringify(buildResponsesEventError(eventData).body)}\n\n`]
+    }
     const { type } = eventData
     if (!type) {
       return []
@@ -59,23 +61,10 @@ export class CodexToOpenAIConverter {
         return this._handleOutputItemAdded(eventData, model, state)
 
       case 'response.function_call_arguments.delta':
+      case 'response.custom_tool_call_input.delta':
         return this._handleArgumentsDelta(eventData, model, state)
 
       case 'response.function_call_arguments.done':
-        return this._handleArgumentsDone(eventData, model, state)
-
-      case 'response.custom_tool_call_input.delta':
-        // Codex freeform/custom tool：按 function 参数流处理
-        return this._handleArgumentsDelta(
-          {
-            ...eventData,
-            delta: eventData.delta,
-            call_id: eventData.call_id || eventData.item_id,
-          },
-          model,
-          state,
-        )
-
       case 'response.custom_tool_call_input.done':
         return this._handleArgumentsDone(eventData, model, state)
 
@@ -83,11 +72,9 @@ export class CodexToOpenAIConverter {
         return this._handleOutputItemDone(eventData, model, state)
 
       case 'response.completed':
-        return this._handleResponseCompleted(eventData, model, state)
-
-      case 'response.failed':
+      case 'response.done':
       case 'response.incomplete':
-        return this._handleResponseError(eventData, model, state)
+        return this._handleResponseCompleted(eventData, model, state)
 
       case 'response.metadata':
       case 'codex.response.metadata':
@@ -96,9 +83,6 @@ export class CodexToOpenAIConverter {
       case 'response.content_part.done':
       case 'response.output_text.done':
         return []
-
-      case 'error':
-        return this._handleStreamError(eventData, model, state)
 
       default:
         return []
@@ -112,8 +96,10 @@ export class CodexToOpenAIConverter {
    * @returns {Object}
    */
   convertResponse(responseData, model) {
-    // 自动检测：response.completed 事件包装 vs 直接响应对象
-    const resp = responseData.type === 'response.completed' ? responseData.response : responseData
+    if (responseData.status === 'failed' || getResponsesTerminalType(responseData) === 'response.failed') {
+      return buildResponsesEventError(responseData).body
+    }
+    const resp = responseData.response ?? responseData
 
     const message = { role: 'assistant', content: null }
     const toolCalls = []
@@ -130,15 +116,14 @@ export class CodexToOpenAIConverter {
         if (contentTexts.length > 0) {
           message.content = (message.content || '') + contentTexts.join('')
         }
-      } else if (item.type === 'function_call') {
-        toolCalls.push({
-          id: item.call_id || item.id,
-          type: 'function',
-          function: {
-            name: this._restoreToolName(item.name),
-            arguments: item.arguments || '{}',
-          },
-        })
+      } else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+        const name = this._restoreToolName(item.name)
+        const id = item.call_id ?? item.id
+        toolCalls.push(
+          item.type === 'custom_tool_call'
+            ? { id, type: 'custom', custom: { name, input: item.input } }
+            : { id, type: 'function', function: { name, arguments: item.arguments ?? '{}' } },
+        )
       }
     }
 
@@ -146,17 +131,7 @@ export class CodexToOpenAIConverter {
       message.tool_calls = toolCalls
     }
 
-    // response.failed → 返回 error 结构（与流式 _handleResponseError 一致）
-    if (resp.status === 'failed') {
-      const status = isResponsesRateLimitError(resp.error) ? 429 : 502
-      return buildClientError({
-        statusCode: status,
-        protocol: 'openai',
-        upstreamBody: { error: resp.error },
-      }).body
-    }
-
-    const finishReason = toolCalls.length > 0 ? 'tool_calls' : this._mapResponseStatus(resp)
+    const finishReason = this._mapResponseStatus(resp, toolCalls.length)
 
     const result = {
       id: resp.id || `chatcmpl-${Date.now()}`,
@@ -230,16 +205,19 @@ export class CodexToOpenAIConverter {
       return []
     }
     tool.announced = true
+    tool.custom = item.type === 'custom_tool_call'
+    const name = this._restoreToolName(item.name)
+    const call = tool.custom
+      ? { type: 'custom', custom: { name, input: '' } }
+      : { type: 'function', function: { name, arguments: '' } }
     return this._emitChunk(state, model, {
-      tool_calls: [
-        {
-          index: tool.index,
-          id: item.call_id ?? item.id,
-          type: 'function',
-          function: { name: this._restoreToolName(item.name ?? 'custom_tool'), arguments: '' },
-        },
-      ],
+      tool_calls: [{ index: tool.index, id: item.call_id ?? item.id, ...call }],
     })
+  }
+
+  _emitToolDelta(state, model, tool, text) {
+    const delta = tool.custom ? { custom: { input: text } } : { function: { arguments: text } }
+    return this._emitChunk(state, model, { tool_calls: [{ index: tool.index, ...delta }] })
   }
 
   _handleArgumentsDelta(eventData, model, state) {
@@ -252,9 +230,7 @@ export class CodexToOpenAIConverter {
       throw new Error('Invalid Responses tool arguments delta')
     }
     tool.arguments += delta
-    return this._emitChunk(state, model, {
-      tool_calls: [{ index: tool.index, function: { arguments: delta } }],
-    })
+    return this._emitToolDelta(state, model, tool, delta)
   }
 
   _handleArgumentsDone(eventData, model, state) {
@@ -274,9 +250,7 @@ export class CodexToOpenAIConverter {
     if (!remaining) {
       return []
     }
-    return this._emitChunk(state, model, {
-      tool_calls: [{ index: tool.index, function: { arguments: remaining } }],
-    })
+    return this._emitToolDelta(state, model, tool, remaining)
   }
 
   _handleOutputItemDone(eventData, model, state) {
@@ -299,66 +273,15 @@ export class CodexToOpenAIConverter {
   }
 
   _handleResponseCompleted(eventData, model, state) {
-    const resp = eventData.response || {}
+    const resp = eventData.response ?? {}
+    state.responseId ||= resp.id
     const chunk = this._makeChunk(state, model)
-
-    if (state.tools.length > 0) {
-      chunk.choices[0].finish_reason = 'tool_calls'
-    } else {
-      chunk.choices[0].finish_reason = this._mapResponseStatus(resp)
+    chunk.choices[0].finish_reason = this._mapResponseStatus(resp, state.tools.length)
+    const frames = [`data: ${JSON.stringify(chunk)}\n\n`]
+    if (state.includeUsage && resp.usage) {
+      frames.push(`data: ${JSON.stringify({ ...chunk, choices: [], usage: this._mapUsage(resp.usage) })}\n\n`)
     }
-
-    const usage = this._mapUsage(resp.usage)
-    if (usage) {
-      chunk.usage = usage
-    }
-
-    return [`data: ${JSON.stringify(chunk)}\n\n`]
-  }
-
-  _handleResponseError(eventData, model, state) {
-    const resp = eventData.response || {}
-    const results = []
-
-    // response.failed → 转为 error SSE 事件（保留错误语义）
-    if (resp.status === 'failed') {
-      const status = isResponsesRateLimitError(resp.error) ? 429 : 502
-      const clientErr = buildClientError({
-        statusCode: status,
-        protocol: 'openai',
-        upstreamBody: { error: resp.error },
-      })
-      results.push(`data: ${JSON.stringify(clientErr.body)}\n\n`)
-    }
-
-    // response.incomplete 及其他非 failed 状态 → 带 finish_reason 的终止 chunk
-    if (resp.status !== 'failed') {
-      const chunk = this._makeChunk(state, model)
-      if (state.tools.length > 0) {
-        chunk.choices[0].finish_reason = 'tool_calls'
-      } else {
-        chunk.choices[0].finish_reason = this._mapResponseStatus(resp)
-      }
-      const usage = this._mapUsage(resp.usage)
-      if (usage) {
-        chunk.usage = usage
-      }
-      results.push(`data: ${JSON.stringify(chunk)}\n\n`)
-    }
-
-    return results
-  }
-
-  _handleStreamError(eventData) {
-    // type: "error" → 转为 OpenAI 格式的 error SSE 事件
-    const rawErr = eventData?.error && typeof eventData.error === 'object' ? eventData.error : eventData
-    const status = isResponsesRateLimitError(rawErr) ? 429 : 502
-    const clientErr = buildClientError({
-      statusCode: status,
-      protocol: 'openai',
-      upstreamBody: { error: rawErr },
-    })
-    return [`data: ${JSON.stringify(clientErr.body)}\n\n`]
+    return frames
   }
 
   // --- 工具方法 ---
@@ -380,26 +303,15 @@ export class CodexToOpenAIConverter {
       created: state.createdAt || Math.floor(Date.now() / 1000),
       model: state.model || model,
       choices: [{ index: 0, delta: {}, finish_reason: null }],
+      ...(state.includeUsage && { usage: null }),
     }
   }
 
-  _mapResponseStatus(resp) {
-    const { status } = resp
-    if (!status || status === 'completed') {
-      return 'stop'
+  _mapResponseStatus(resp, toolCount) {
+    if (resp.status === 'incomplete') {
+      return resp.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length'
     }
-    if (status === 'incomplete') {
-      const reason = resp.incomplete_details?.reason
-      if (reason === 'max_output_tokens') {
-        return 'length'
-      }
-      if (reason === 'content_filter') {
-        return 'content_filter'
-      }
-      return 'length'
-    }
-    // failed, cancelled, etc.
-    return 'stop'
+    return toolCount ? 'tool_calls' : 'stop'
   }
 
   _parseCreatedAt(createdAt) {
@@ -433,11 +345,6 @@ export class CodexToOpenAIConverter {
     return result
   }
 
-  // ===
-  // 请求转换: Chat Completions → Responses API
-  // ===
-  // ===
-
   /**
    * 将 OpenAI Chat Completions 请求体转为 Responses API 格式
    * @param {Object} chatBody - Chat Completions 格式请求体
@@ -445,44 +352,19 @@ export class CodexToOpenAIConverter {
    */
   buildRequestFromOpenAI(chatBody) {
     const result = {}
-    this._toolNameMap = {}
-    this._reverseToolNameMap = {}
-
+    this._toolNameMap.clear()
+    this._reverseToolNameMap.clear()
     if (chatBody.model) {
       result.model = chatBody.model
     }
     result.stream = chatBody.stream === true
-
-    // 收集所有工具名（tools + assistant.tool_calls），统一构建缩短映射
-    const allToolNames = new Set()
-    if (chatBody.tools) {
-      for (const t of chatBody.tools) {
-        if (t.type === 'function' && t.function?.name) {
-          allToolNames.add(t.function.name)
-        }
-      }
-    }
-    for (const msg of chatBody.messages || []) {
-      if (msg.role === 'assistant' && msg.tool_calls) {
-        for (const tc of msg.tool_calls) {
-          if (tc.type === 'function' && tc.function?.name) {
-            allToolNames.add(tc.function.name)
-          }
-        }
-      }
-    }
-    if (allToolNames.size > 0) {
-      this._toolNameMap = this._buildShortNameMap([...allToolNames])
-      this._reverseToolNameMap = {}
-      for (const [orig, short] of Object.entries(this._toolNameMap)) {
-        if (orig !== short) {
-          this._reverseToolNameMap[short] = orig
-        }
-      }
+    if (chatBody.tools?.length) {
+      result.tools = this._convertTools(chatBody.tools)
     }
 
     // messages → input（instructions 由调用方设置，此处只转换消息到 input）
     const input = []
+    const customCalls = new Set()
 
     for (const msg of chatBody.messages || []) {
       switch (msg.role) {
@@ -513,7 +395,15 @@ export class CodexToOpenAIConverter {
           }
           if (msg.tool_calls && msg.tool_calls.length > 0) {
             for (const tc of msg.tool_calls) {
-              if (tc.type === 'function') {
+              if (tc.type === 'custom') {
+                customCalls.add(tc.id)
+                input.push({
+                  type: 'custom_tool_call',
+                  call_id: tc.id,
+                  name: this._shortenToolName(tc.custom.name),
+                  input: tc.custom.input,
+                })
+              } else if (tc.type === 'function') {
                 input.push({
                   type: 'function_call',
                   call_id: tc.id,
@@ -530,7 +420,7 @@ export class CodexToOpenAIConverter {
 
         case 'tool':
           input.push({
-            type: 'function_call_output',
+            type: customCalls.has(msg.tool_call_id) ? 'custom_tool_call_output' : 'function_call_output',
             call_id: msg.tool_call_id,
             output: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content),
           })
@@ -546,16 +436,11 @@ export class CodexToOpenAIConverter {
       }
     }
     const maxOutputTokens = chatBody.max_completion_tokens ?? chatBody.max_tokens
-    if (maxOutputTokens !== undefined) {
+    if (maxOutputTokens !== undefined && maxOutputTokens !== null) {
       result.max_output_tokens = maxOutputTokens
     }
     if (chatBody.reasoning_effort !== undefined) {
       result.reasoning = { effort: chatBody.reasoning_effort }
-    }
-
-    // tools 展平
-    if (chatBody.tools && chatBody.tools.length > 0) {
-      result.tools = this._convertTools(chatBody.tools)
     }
 
     // tool_choice
@@ -704,24 +589,25 @@ export class CodexToOpenAIConverter {
         continue
       }
 
-      if (item.type === 'function_call') {
-        const assistant = ensureAssistant()
-        if (!Array.isArray(assistant.tool_calls)) {
-          assistant.tool_calls = []
-        }
-        const args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {})
-        assistant.tool_calls.push({
-          id: requireResponsesCallId(item),
-          type: 'function',
-          function: {
-            name: item.name || '',
-            arguments: args,
-          },
-        })
+      if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+        const id = requireResponsesCallId(item)
+        const { name } = item
+        const call =
+          item.type === 'custom_tool_call'
+            ? { id, type: 'custom', custom: { name, input: item.input } }
+            : {
+                id,
+                type: 'function',
+                function: {
+                  name,
+                  arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
+                },
+              }
+        ensureAssistant().tool_calls.push(call)
         continue
       }
 
-      if (item.type === 'function_call_output') {
+      if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
         flushAssistant()
         messages.push({
           role: 'tool',
@@ -762,6 +648,10 @@ export class CodexToOpenAIConverter {
       result.tools = body.tools
         .filter((tool) => tool && tool.type)
         .map((tool) => {
+          if (tool.type === 'custom' && tool.name) {
+            const { name, description, format } = tool
+            return { type: 'custom', custom: { name, description, format } }
+          }
           if (tool.type !== 'function') {
             return tool
           }
@@ -782,21 +672,12 @@ export class CodexToOpenAIConverter {
         .filter(Boolean)
     }
 
-    // tool_choice
-    if (body.tool_choice !== undefined) {
-      const toolChoice = body.tool_choice
-      if (typeof toolChoice === 'string') {
-        result.tool_choice = toolChoice
-      } else if (toolChoice && typeof toolChoice === 'object') {
-        if (toolChoice.type === 'function' && toolChoice.name) {
-          result.tool_choice = {
-            type: 'function',
-            function: { name: toolChoice.name },
-          }
-        } else {
-          result.tool_choice = toolChoice
-        }
-      }
+    const choice = body.tool_choice
+    if (choice !== undefined) {
+      result.tool_choice =
+        choice?.name && ['function', 'custom'].includes(choice.type)
+          ? { type: choice.type, [choice.type]: { name: choice.name } }
+          : choice
     }
 
     // text.format → response_format
@@ -838,19 +719,6 @@ export class CodexToOpenAIConverter {
 
   // --- 请求转换辅助方法 ---
 
-  _extractTextContent(content) {
-    if (typeof content === 'string') {
-      return content
-    }
-    if (Array.isArray(content)) {
-      return content
-        .filter((c) => c.type === 'text')
-        .map((c) => c.text)
-        .join('')
-    }
-    return String(content || '')
-  }
-
   _wrapContent(content, role) {
     const textType = role === 'assistant' ? 'output_text' : 'input_text'
     if (typeof content === 'string') {
@@ -880,13 +748,19 @@ export class CodexToOpenAIConverter {
     return tools
       .filter((t) => t && t.type)
       .map((t) => {
-        // 非 function 工具（web_search、code_interpreter 等）原样透传
-        if (t.type !== 'function') {
-          return t
+        if (t.type === 'custom') {
+          const custom = t.custom ?? t
+          const tool = { type: 'custom', name: this._shortenToolName(custom.name) }
+          if (custom.description !== undefined) {
+            tool.description = custom.description
+          }
+          if (custom.format !== undefined) {
+            tool.format = custom.format
+          }
+          return tool
         }
-        // function 工具展平：去除 function wrapper
-        if (!t.function) {
-          return null
+        if (t.type !== 'function' || !t.function) {
+          return t
         }
         const tool = { type: 'function', name: this._shortenToolName(t.function.name) }
         if (t.function.description) {
@@ -903,25 +777,20 @@ export class CodexToOpenAIConverter {
       .filter(Boolean)
   }
 
-  _convertToolChoice(tc) {
-    if (typeof tc === 'string') {
-      return tc
+  _convertToolChoice(choice) {
+    if (choice?.type === 'function' || choice?.type === 'custom') {
+      const name = choice[choice.type]?.name ?? choice.name
+      return { type: choice.type, name: this._shortenToolName(name) }
     }
-    if (tc && typeof tc === 'object') {
-      if (tc.type === 'function' && tc.function?.name) {
-        return { type: 'function', name: this._shortenToolName(tc.function.name) }
-      }
-      return tc
-    }
-    return tc
+    return choice
   }
 
   _convertResponseFormat(rf) {
     if (!rf || !rf.type) {
       return {}
     }
-    if (rf.type === 'text') {
-      return { format: { type: 'text' } }
+    if (rf.type === 'text' || rf.type === 'json_object') {
+      return { format: { type: rf.type } }
     }
     if (rf.type === 'json_schema' && rf.json_schema) {
       const format = { type: 'json_schema' }
@@ -939,81 +808,25 @@ export class CodexToOpenAIConverter {
     return {}
   }
 
-  /**
-   * 工具名缩短：优先使用唯一化 map，无 map 时做简单截断
-   */
+  // 同名工具在定义、选择和历史中只映射一次，截断后保留唯一后缀。
   _shortenToolName(name) {
-    if (!name) {
-      return name
+    if (!name || this._toolNameMap.has(name)) {
+      return this._toolNameMap.get(name) ?? name
     }
-    if (this._toolNameMap && this._toolNameMap[name]) {
-      return this._toolNameMap[name]
+    const limit = 64
+    const last = name.lastIndexOf('__')
+    const base = name.length > limit && name.startsWith('mcp__') && last > 3 ? `mcp__${name.slice(last + 2)}` : name
+    let short = base.slice(0, limit)
+    for (let i = 1; this._reverseToolNameMap.has(short); i++) {
+      const suffix = `_${i}`
+      short = base.slice(0, limit - suffix.length) + suffix
     }
-    const LIMIT = 64
-    if (name.length <= LIMIT) {
-      return name
-    }
-    if (name.startsWith('mcp__')) {
-      const idx = name.lastIndexOf('__')
-      if (idx > 0) {
-        const candidate = `mcp__${name.slice(idx + 2)}`
-        return candidate.length > LIMIT ? candidate.slice(0, LIMIT) : candidate
-      }
-    }
-    return name.slice(0, LIMIT)
+    this._toolNameMap.set(name, short)
+    this._reverseToolNameMap.set(short, name)
+    return short
   }
 
-  /**
-   * 构建工具名缩短映射（保证唯一）
-   * 构建唯一缩短名映射，处理碰撞
-   * @returns {Object} { originalName: shortName }
-   */
-  _buildShortNameMap(names) {
-    const LIMIT = 64
-    const used = new Set()
-    const map = {}
-
-    const baseCandidate = (n) => {
-      if (n.length <= LIMIT) {
-        return n
-      }
-      if (n.startsWith('mcp__')) {
-        const idx = n.lastIndexOf('__')
-        if (idx > 0) {
-          const cand = `mcp__${n.slice(idx + 2)}`
-          return cand.length > LIMIT ? cand.slice(0, LIMIT) : cand
-        }
-      }
-      return n.slice(0, LIMIT)
-    }
-
-    const makeUnique = (cand) => {
-      if (!used.has(cand)) {
-        return cand
-      }
-      const base = cand
-      for (let i = 1; ; i++) {
-        const suffix = `_${i}`
-        const allowed = LIMIT - suffix.length
-        const tmp = (base.length > allowed ? base.slice(0, allowed) : base) + suffix
-        if (!used.has(tmp)) {
-          return tmp
-        }
-      }
-    }
-
-    for (const n of names) {
-      const short = makeUnique(baseCandidate(n))
-      used.add(short)
-      map[n] = short
-    }
-    return map
-  }
-
-  /**
-   * 逆向恢复工具名（用于响应转换）
-   */
   _restoreToolName(shortName) {
-    return this._reverseToolNameMap[shortName] || shortName
+    return this._reverseToolNameMap.get(shortName) ?? shortName
   }
 }

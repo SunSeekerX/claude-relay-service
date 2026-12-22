@@ -23,9 +23,6 @@ await jest.unstable_mockModule('../src/modules/pricing/pricing_cost_calculator.j
   },
 }))
 await jest.unstable_mockModule('../src/modules/pricing/pricing_cost_rank_service.js', () => ({ costRankService: {} }))
-await jest.unstable_mockModule('../src/modules/payment/payment_billing_event_publisher.js', () => ({
-  billingEventPublisher: {},
-}))
 await jest.unstable_mockModule('../src/modules/pricing/pricing_grok_media_overlay_service.js', () => ({
   grokMediaPricingOverlayService: {},
 }))
@@ -119,6 +116,22 @@ describe('actual selected entry owns group multiplier and usage', () => {
       protocolTerminal: 'response.completed',
     })
     expect(JSON.stringify(redis.addUsageRecord.mock.calls[0][1].billingAudit)).not.toContain('requestBody')
+    await apiKeyService.recordUsage(
+      'key1',
+      buildTokenUsagePayload({ inputTokens: 8, outputTokens: 4 }),
+      'gpt-fixture',
+      null,
+      'openai-responses',
+      null,
+      { requestId: 'estimated', tokenCountEstimate: true, tokenCountEstimateMethod: 'char-heuristic' },
+    )
+    expect(redis.addUsageRecord.mock.calls[1][1]).toMatchObject({
+      tokenCountEstimate: true,
+      billingAudit: {
+        upstreamUsage: null,
+        estimatedUsage: { method: 'char-heuristic', input_tokens: 8, output_tokens: 4 },
+      },
+    })
     capture.mockRestore()
   })
 

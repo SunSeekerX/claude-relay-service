@@ -798,6 +798,7 @@ router.get(
         isLongContextRequest: record.isLongContext || record.isLongContextRequest || false,
         cost: Number(computedCost.toFixed(6)),
         costFormatted: CostCalculator.formatCost(computedCost),
+        tokenCountEstimate: record.tokenCountEstimate === true,
         realCost: Number(realCost.toFixed(6)),
         realCostFormatted: CostCalculator.formatCost(realCost),
         costBreakdown: record.realCostBreakdown ||

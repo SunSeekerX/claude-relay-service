@@ -515,9 +515,6 @@ const REASONING_EFFORT_MODELS = new Set([
 
 export const normalizeChatCompletionsBody = (body, officialUpstream) => {
   const result = { ...body }
-  if (officialUpstream) {
-    delete result.prompt_cache_key
-  }
   const rawModel = String(result.model ?? '')
     .replace(/^(?:xai|x-ai|grok)\//i, '')
     .toLowerCase()

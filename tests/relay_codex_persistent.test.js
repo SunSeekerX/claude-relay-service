@@ -78,6 +78,8 @@ test('Codex catalog preserves the seven client choices without inventing wire ef
 test.each([
   ['claude-sonnet-5-5', 'xhigh'],
   ['claude-opus-5-5', 'high'],
+  ['claude-opus-5-6', 'high'],
+  ['claude-sonnet-5-6', 'high'],
   ['claude-haiku-5-5', 'high'],
   ['claude-opus-4-6', 'max'],
 ])('Persistent for %s advances one supported effort beyond the default', (model, effort) => {
@@ -97,6 +99,10 @@ test.each([
   ['gemini-3.1-flash-lite', 'LOW'],
   ['gemini-3.5-flash', 'HIGH'],
   ['gemini-3.5-flash-lite', 'LOW'],
+  ['gemini-helium', 'XHIGH'],
+  ['gemini-4-carbon', 'HIGH'],
+  ['gemini-4-neon', 'XHIGH'],
+  ['gemini-4-hydrogen', 'XHIGH'],
 ])('Persistent for %s respects the ceiling', (model, level) => {
   const { request } = buildResponsesProviderRequest({ model, input: [...input, update('disabled')] }, 'gemini')
   expect(request.generationConfig.thinkingConfig).toEqual({ thinkingLevel: level })

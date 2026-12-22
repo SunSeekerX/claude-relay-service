@@ -6,12 +6,10 @@
       @click.self="emitClose"
     >
       <div
-        class="modal-content my-auto flex w-full flex-col overflow-hidden bg-white shadow-xl dark:bg-gray-900"
-        :class="
-          isMobileViewport
-            ? 'min-h-[100dvh] max-w-none'
-            : 'h-[min(88dvh,860px)] max-w-3xl rounded-xl'
-        "
+        aria-label="请求详情"
+        aria-modal="true"
+        class="modal-content my-auto h-[92dvh] flex w-full flex-col overflow-hidden shadow-xl md:h-[min(88dvh,860px)] md:max-w-3xl md:rounded-xl"
+        role="dialog"
       >
         <!-- 顶栏 -->
         <div
@@ -41,19 +39,24 @@
               >
                 成功
               </span>
+              <span
+                v-if="detail && meteringLabel(detail)"
+                class="rounded-full bg-amber-100 px-2 py-0.5 text-sm font-medium text-amber-800 dark:bg-amber-900/40 dark:text-amber-300"
+                :title="detail.tokenCountEstimateMethod"
+              >
+                {{ meteringLabel(detail) }}
+              </span>
               <span v-if="detail" class="text-sm text-gray-500 dark:text-gray-400">
                 {{ formatDuration(detail.durationMs) }}
                 <template v-if="detail.firstTokenMs != null">
                   · 端到端首字 {{ formatDuration(detail.firstTokenMs) }}
                 </template>
                 · {{ detail.stream ? '流式' : '非流式' }}
+                <template v-if="detail.clientInterrupted"> · 客户端中断</template>
               </span>
             </div>
             <p class="mt-0.5 truncate text-sm text-gray-500 dark:text-gray-400">
               {{ requestId || '-' }}
-              <template v-if="detail?.upstreamRequestId">
-                · 上游 {{ detail.upstreamRequestId }}
-              </template>
               <template v-if="detail?.timestamp"> · {{ formatDate(detail.timestamp) }} </template>
             </p>
           </div>
@@ -95,16 +98,17 @@
                 </dd>
               </div>
               <div
-                v-if="detail.upstreamRequestId"
+                v-for="[label, id] in upstreamIds(detail)"
+                :key="label"
                 class="grid grid-cols-[5.5rem_1fr] gap-x-2 py-1.5 sm:grid-cols-[6rem_1fr]"
               >
-                <dt class="text-gray-500 dark:text-gray-400">上游ID</dt>
+                <dt class="text-gray-500 dark:text-gray-400">{{ label }}</dt>
                 <dd
                   class="min-w-0 cursor-pointer break-all text-gray-900 hover:text-blue-600 dark:text-gray-100 dark:hover:text-blue-400"
-                  title="点击复制上游请求标识"
-                  @click="copyText(detail.upstreamRequestId, '已复制上游ID')"
+                  :title="`点击复制${label}`"
+                  @click="copyText(id, `已复制${label}`)"
                 >
-                  {{ detail.upstreamRequestId }}
+                  {{ id }}
                 </dd>
               </div>
               <div
@@ -226,23 +230,15 @@
                 </dd>
               </div>
               <div
-                v-if="protocolBridgeLabel || inferredBridgeLabel || detail.tokenCountEstimate"
+                v-if="protocolBridgeLabel || inferredBridgeLabel"
                 class="grid grid-cols-[5.5rem_1fr] gap-x-2 py-1.5 sm:grid-cols-[6rem_1fr]"
               >
                 <dt class="text-gray-500 dark:text-gray-400">协议</dt>
                 <dd class="flex flex-wrap items-center gap-2 text-gray-900 dark:text-gray-100">
                   <span
-                    v-if="protocolBridgeLabel || inferredBridgeLabel"
                     class="rounded-full bg-indigo-100 px-2 py-0.5 text-sm font-medium text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300"
                   >
                     桥接 {{ protocolBridgeLabel || inferredBridgeLabel }}
-                  </span>
-                  <span
-                    v-if="detail.tokenCountEstimate"
-                    class="rounded-full bg-amber-100 px-2 py-0.5 text-sm font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
-                    :title="detail.tokenCountEstimateMethod || 'char_heuristic'"
-                  >
-                    Token 估算
                   </span>
                 </dd>
               </div>
@@ -345,7 +341,7 @@
                     <td class="px-2.5 py-1.5 font-semibold text-gray-800 dark:text-gray-100">
                       合计
                       <span class="ml-1 font-normal text-gray-500 dark:text-gray-400">
-                        {{ detail.costRecomputed ? '估算' : '真实' }}
+                        {{ meteringLabel(detail) || (detail.costRecomputed ? '估算' : '实计') }}
                         <template v-if="detail.usedFallbackPricing"> · 回退价表</template>
                       </span>
                     </td>
@@ -380,8 +376,11 @@
 
             <div class="mt-2 rounded-lg border border-gray-200 p-3 dark:border-gray-700">
               <p class="text-sm font-medium text-gray-700 dark:text-gray-200">本次计费依据</p>
-              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                保存上游用量与本次单价，不包含请求或响应正文。
+              <p v-if="detail.unmeteredFailure" class="mt-1 text-sm text-amber-600 dark:text-amber-400">
+                输出后失败，上游未返回用量，本次未扣费。
+              </p>
+              <p v-else-if="detail.tokenCountEstimate" class="mt-1 text-sm text-amber-600 dark:text-amber-400">
+                按可见输入和输出估算用量，无法识别缓存折扣，费用可能偏高。
               </p>
               <template v-if="detail.billingAudit">
                 <div
@@ -411,7 +410,7 @@
                   >
                 </details>
               </template>
-              <p v-else class="mt-2 text-sm text-gray-500 dark:text-gray-400">
+              <p v-else-if="!detail.unmeteredFailure" class="mt-2 text-sm text-gray-500 dark:text-gray-400">
                 此记录未保存计费依据。
               </p>
             </div>
@@ -491,10 +490,12 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   formatServiceTier,
+  meteringLabel,
+  upstreamIds,
   serviceTierClass,
   tierChangeLabel,
   timingFields
@@ -523,7 +524,6 @@ const router = useRouter()
 const loading = ref(false)
 const detail = ref(null)
 const bodyPreviewEnabled = ref(false)
-const isMobileViewport = ref(false)
 const toolUsageSummary = computed(() => {
   const labels = {
     web_search_calls: '网页搜索',
@@ -748,11 +748,17 @@ const billingAuditSummary = computed(() => {
   if (audit.baseCost != null) {
     rows.push({ label: '基础价表费用', value: formatCost(audit.baseCost) })
   }
-  if (audit.billedCost != null || audit.cost != null) {
-    rows.push({ label: '客户扣费', value: formatCost(audit.billedCost ?? audit.cost) })
+  if (audit.estimatedUsage) {
+    rows.push({ label: '估算方式', value: audit.estimatedUsage.method })
+  }
+  if (audit.ratedCost != null || audit.billedCost != null || audit.cost != null) {
+    rows.push({ label: '客户扣费', value: formatCost(audit.ratedCost ?? audit.billedCost ?? audit.cost) })
   }
   if (audit.realCost != null) {
-    rows.push({ label: '上游实付/成本', value: formatCost(audit.realCost) })
+    rows.push({
+      label: detail.value.realCostSource === 'upstream' ? '上游实付' : '价表成本',
+      value: formatCost(audit.realCost)
+    })
   }
   if (audit.currency) {
     rows.push({ label: '币种', value: audit.currency })
@@ -843,13 +849,6 @@ const statusClass = (statusCode) => {
   return 'bg-green-600'
 }
 
-const syncViewportState = () => {
-  if (typeof window === 'undefined') {
-    return
-  }
-  isMobileViewport.value = window.innerWidth < 768
-}
-
 watch(
   () => [props.show, props.requestId],
   () => {
@@ -876,16 +875,10 @@ watch(
   { immediate: true }
 )
 
-onMounted(() => {
-  syncViewportState()
-  window.addEventListener('resize', syncViewportState)
-})
-
 onBeforeUnmount(() => {
   if (releaseEsc) {
     releaseEsc()
     releaseEsc = null
   }
-  window.removeEventListener('resize', syncViewportState)
 })
 </script>

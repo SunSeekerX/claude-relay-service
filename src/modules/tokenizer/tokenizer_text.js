@@ -42,5 +42,6 @@ export const extractCountTexts = (body) => {
   return { texts, missing: [...missing] }
 }
 
+export const estimateTokensByLength = (length) => Math.ceil(length / 3)
 export const estimateVisibleTokens = (texts) =>
-  Math.max(1, Math.ceil(texts.reduce((sum, text) => sum + text.length, 0) / 3))
+  Math.max(1, estimateTokensByLength(texts.reduce((sum, text) => sum + text.length, 0)))

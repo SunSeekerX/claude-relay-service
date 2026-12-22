@@ -1005,7 +1005,7 @@ class PricingService {
 
     // 区域前缀模型：先试去前缀的内部名
     if (modelName.includes('.anthropic.') || modelName.includes('.claude')) {
-      const withoutRegion = modelName.replace(/^(us|eu|apac)\./, '')
+      const withoutRegion = modelName.replace(/^(us|eu|apac|global)\./, '')
       const internalWithoutRegion = this._getInternalBillingLiteLLM(withoutRegion)
       if (internalWithoutRegion) {
         return internalWithoutRegion
@@ -1066,14 +1066,18 @@ class PricingService {
       return this.ensureCachePricing({ ...overlayPricing })
     }
 
+    // Bedrock 区域 ID 可直接使用同名 Claude 的精确价表，计费准入不做模糊匹配。
+    if (/^(?:(?:us|eu|apac|global)\.)?anthropic\.claude-|^claude-.*\[1m\]$/.test(baseName)) {
+      const withoutRegion = baseName.replace(/\[1m\]$/, '').replace(/^(us|eu|apac|global)\./, '')
+      const seeded = table[withoutRegion] ?? table[withoutRegion.replace(/^anthropic\./, '')]
+      if (seeded) {
+        return seeded
+      }
+    }
+
     // DEC_20261001_114137 新模型内置兜底须在模糊匹配前（防 opus-5-5 命中 opus-5 多收）
     const bundledFallbackPricing = resolveModelFallbackPricing(baseName)
     if (bundledFallbackPricing) {
-      const withoutRegion = modelName.replace(/\[1m\]$/, '').replace(/^(us|eu|apac|global)\./, '')
-      const seededPricing = table[withoutRegion] || table[withoutRegion.replace(/^anthropic\./, '')]
-      if (seededPricing) {
-        return seededPricing
-      }
       logger.debug(`Using bundled fallback pricing for ${modelName} (not in pricing table)`)
       return this.ensureCachePricing({ ...bundledFallbackPricing })
     }

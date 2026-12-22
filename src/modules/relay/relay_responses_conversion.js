@@ -5,12 +5,13 @@ import { LIMITS } from '../../infra/redis_key.js'
 import { adaptResponsesTools } from './relay_responses_tools.js'
 import { buildOpenAIChatGeminiRequest } from './relay_openai_gemini_request.js'
 import { mergeClaudeMessageTurns } from './relay_claude_message_turns.js'
+import { claudeSchemaFailure } from './relay_claude_stream_state.js'
 import { resolveResponsesConfiguration } from './relay_responses_configuration.js'
 import { responsesTextToClaudeOutputConfig } from './translator/relay_translator_response_format.js'
 import {
   responsesEffortToClaudeThinking,
+  rejectForcedClaudeToolChoice,
   normalizeClaudeRequestForModel,
-  convertLevelToBudget,
 } from './translator/relay_translator_thinking.js'
 import { normalizeGeminiTokenUsage, mergeGeminiUsage, extractThinkingTokens } from './relay_request_detail_helper.js'
 
@@ -196,37 +197,12 @@ export const buildResponsesProviderRequest = (source, provider) => {
     if (body.service_tier && !['auto', 'default'].includes(body.service_tier)) {
       throw responsesConversionError('This service_tier has no Gemini equivalent')
     }
+    const effort = body.reasoning?.effort
+    chat.reasoning_effort = effort === 'disabled' ? 'persistent' : effort
     const native = buildOpenAIChatGeminiRequest(chat)
-    if (body.reasoning?.effort) {
-      native.generationConfig ??= {}
-      const model = body.model.replace(/^models\//, '').toLowerCase()
-      const persistent = ['disabled', 'persistent'].includes(body.reasoning.effort)
-      // Flash-Lite 从 minimal 升至 low，3.5 Flash 从 medium 升至 high，已达上限的型号保持最高档。
-      const effort = persistent ? (/^gemini-3\.(?:1|5)-flash-lite/.test(model) ? 'low' : 'high') : body.reasoning.effort
-      native.generationConfig.thinkingConfig = /^gemini-[34]/.test(model)
-        ? {
-            thinkingLevel:
-              persistent && model.startsWith('gemini-4')
-                ? 'XHIGH'
-                : ({
-                    none: 'MINIMAL',
-                    minimal: 'MINIMAL',
-                    low: 'LOW',
-                    medium: 'MEDIUM',
-                    high: 'HIGH',
-                    xhigh: 'HIGH',
-                    max: 'HIGH',
-                  }[effort] ?? 'HIGH'),
-          }
-        : {
-            thinkingBudget:
-              persistent && model.startsWith('gemini-2.5-flash-lite')
-                ? 1024
-                : convertLevelToBudget(effort === 'ultra' ? 'high' : effort).budget,
-          }
-    }
     return { request: { ...native, model: body.model, stream: body.stream === true }, adapter }
   }
+  rejectForcedClaudeToolChoice(body.model, body.tool_choice)
   const parts = (content) => {
     if (typeof content === 'string') {
       return content ? [{ type: 'text', text: content }] : []
@@ -322,6 +298,7 @@ export const buildResponsesProviderRequest = (source, provider) => {
         name: tool.name,
         description: tool.description,
         input_schema: tool.parameters ?? { type: 'object', properties: {} },
+        ...(tool.strict === true && { strict: true }),
       }
     })
   }
@@ -371,7 +348,8 @@ export const buildResponsesProviderRequest = (source, provider) => {
 }
 
 export class ProviderResponsesState {
-  constructor(provider, model, adapter) {
+  constructor(provider, model, adapter, guardTools = false) {
+    this.guardTools = guardTools
     this.provider = provider
     this.adapter = adapter
     this.id = responseId('resp')
@@ -454,6 +432,9 @@ export class ProviderResponsesState {
     }
     this.blocks.set(key, { item, outputIndex, args: '', initialInput: block.input, closed: false })
     this.output.push(item)
+    if (this.guardTools && item.type === 'function_call') {
+      return []
+    }
     const added =
       item.type === 'message'
         ? { ...item, content: [] }
@@ -513,6 +494,9 @@ export class ProviderResponsesState {
     if (item.type === 'function_call') {
       block.args += delta.partial_json ?? ''
       item.arguments = block.args
+      if (this.guardTools) {
+        return []
+      }
       return this.adaptedEvent(
         this.event('response.function_call_arguments.delta', {
           ...common,
@@ -540,13 +524,34 @@ export class ProviderResponsesState {
     if (!block || block.closed) {
       return []
     }
-    block.closed = true
     const { item, outputIndex } = block
+    if (this.guardTools && item.type === 'function_call' && !this.ended) {
+      return []
+    }
+    block.closed = true
     const common = { item_id: item.id, output_index: outputIndex }
     const events = []
     if (item.type === 'function_call') {
       item.arguments = block.args || JSON.stringify(block.initialInput ?? {})
       JSON.parse(item.arguments)
+      if (this.guardTools) {
+        events.push(
+          ...this.adaptedEvent(
+            this.event('response.output_item.added', {
+              output_index: outputIndex,
+              item: { ...item, arguments: '' },
+            }),
+          ),
+        )
+        events.push(
+          ...this.adaptedEvent(
+            this.event('response.function_call_arguments.delta', {
+              ...common,
+              delta: item.arguments,
+            }),
+          ),
+        )
+      }
       events.push(
         ...this.adaptedEvent(
           this.event('response.function_call_arguments.done', {
@@ -734,6 +739,10 @@ export class ProviderResponsesState {
       throw new Error('Provider did not return a message')
     }
     this.updateUsage(message.usage)
+    if (message.stop_reason === 'schema_enforcement_failed') {
+      this.error = claudeSchemaFailure
+      return
+    }
     for (const [index, block] of (message.content ?? []).entries()) {
       this.addBlock(index, block)
       this.close(index)
@@ -742,19 +751,21 @@ export class ProviderResponsesState {
     this.ended = typeof message.stop_reason === 'string'
   }
   finish() {
-    const events = [...this.blocks.keys()].flatMap((key) => this.close(key))
+    if (this.stopReason === 'schema_enforcement_failed') {
+      this.error = claudeSchemaFailure
+    }
     if (!this.ended && !this.error) {
       this.error = {
         code: 'upstream_stream_incomplete',
         message: 'Provider stream ended without a terminal event',
       }
     }
-    const limited = ['max_tokens', 'MAX_TOKENS'].includes(this.stopReason)
+    const limited = ['max_tokens', 'model_context_window_exceeded', 'MAX_TOKENS'].includes(this.stopReason)
     const filtered =
       this.contentFiltered ||
       (this.provider === 'gemini'
         ? geminiFilterReasons.has(this.stopReason)
-        : ['SAFETY', 'RECITATION', 'content_filter'].includes(this.stopReason))
+        : ['SAFETY', 'RECITATION', 'content_filter', 'refusal'].includes(this.stopReason))
     if (
       this.provider === 'gemini' &&
       this.ended &&
@@ -771,12 +782,20 @@ export class ProviderResponsesState {
       }
     }
     const incomplete = limited || filtered
+    if (this.provider === 'claude' && this.error) {
+      this.blocks.clear()
+      this.output = []
+    }
+    const events = [...this.blocks.keys()].flatMap((key) => this.close(key))
     const response = this.response(this.error ? 'failed' : incomplete ? 'incomplete' : 'completed')
     if (this.error) {
       response.error = {
         type: 'api_error',
         code: this.error.code ?? 'upstream_error',
-        message: '跨协议上游响应失败，请稍后重试 / Provider response failed, please retry later.',
+        message:
+          this.error === claudeSchemaFailure
+            ? claudeSchemaFailure.message
+            : '跨协议上游响应失败，请稍后重试 / Provider response failed, please retry later.',
       }
     }
     if (incomplete && !this.error) {

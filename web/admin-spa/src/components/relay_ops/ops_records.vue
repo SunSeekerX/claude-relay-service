@@ -5,6 +5,7 @@
         <select v-model="type" aria-label="记录类别">
           <option value="incidents">全部异常</option>
           <option value="billing">计费巡检</option>
+          <option value="unmetered">输出后未计量失败</option>
           <option value="health">健康告警</option>
           <option value="request">失败和慢请求</option>
           <option value="samples">近期请求</option>
@@ -17,7 +18,7 @@
           <input
             v-model.trim="query"
             aria-label="搜索记录"
-            placeholder="请求 ID、模型或错误码"
+            placeholder="请求或响应 ID、模型、错误码"
             type="search"
           />
           <button type="submit">查询</button><button type="button" @click="clear">重置</button>
@@ -49,7 +50,7 @@
                 row.recovered || (!row.category && row.outcome === 'ok') ? 'ops-good' : 'ops-bad'
               "
             >
-              {{ row.recovered ? '已恢复' : label[row.category ?? row.outcome] }}
+              {{ resultLabel(row) }}
             </td>
             <td>{{ row.model }}</td>
             <td>
@@ -97,6 +98,10 @@
           <dd>{{ when(current.at) }}</dd>
           <dt>请求 ID</dt>
           <dd>{{ current.requestId || '—' }}</dd>
+          <template v-for="[title, id] in upstreamIds(current)" :key="title">
+            <dt>{{ title }}</dt>
+            <dd>{{ id }}</dd>
+          </template>
           <dt>平台与账户</dt>
           <dd>{{ current.platform || '—' }} · {{ name(current) }}</dd>
           <dt>入口与选择依据</dt>
@@ -119,12 +124,15 @@
               }}
               <span v-if="current.broken"> · 流内失败</span>
               <span v-if="current.disconnected"> · 客户端已断开</span>
+              <span v-if="current.interrupted"> · 客户端主动中断</span>
             </dd>
           </template>
           <dt>费用</dt>
           <dd>
             {{ current.source === 'ultrafast-unpriced' ? '待核实，未扣款' : money(current.cost) }}
             {{ current.source }}
+            <span v-if="current.tokenCountEstimate"> · 按可见内容估算</span>
+            <span v-else-if="current.unmeteredFailure"> · 未计量，未扣费</span>
           </dd>
           <template
             v-if="
@@ -160,6 +168,10 @@
               {{ duration(current.firstP95) }}
             </dd>
             <template v-if="current.upstream != null">
+              <dt v-if="current.broken != null">流内失败</dt>
+              <dd v-if="current.broken != null">
+                {{ current.broken }} 次，其中输出后未计量 {{ current.unmeteredFailures }} 次
+              </dd>
               <dt>上游成功率</dt>
               <dd>
                 {{ percent(current.upstreamSuccess) }} · 有效 {{ current.upstream }} 次 · 下限
@@ -212,6 +224,7 @@ import { relayOpsApi as api } from '@/libs/http_apis'
 import { duration, percent, money, when, windows, unwrap, label } from './helpers'
 import {
   formatServiceTier,
+  upstreamIds,
   tierChange,
   tierChangeLabel,
   timingFields
@@ -242,6 +255,12 @@ const activeScope = computed(() =>
     ? name(filters.value)
     : filters.value.model || filters.value.platform || filters.value.route
 )
+const resultLabel = (row) => {
+  if (row.recovered) return '已恢复'
+  if (row.unmeteredFailure) return '未计量失败'
+  if (row.interrupted) return '已中断'
+  return label[row.category ?? row.outcome]
+}
 const openDetail = () => {
   detailId.value = current.value.requestId
   current.value = null
@@ -259,7 +278,7 @@ const load = async () => {
         search: search.value,
         page: page.value,
         kind: type.value === 'samples' ? 'samples' : 'incidents',
-        category: ['billing', 'request', 'health'].includes(type.value) ? type.value : ''
+        category: ['billing', 'request', 'health', 'unmetered'].includes(type.value) ? type.value : ''
       })
     )
     if (run === seq) data.value = result

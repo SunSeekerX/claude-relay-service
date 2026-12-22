@@ -12,6 +12,14 @@ afterEach(() => {
   pricingService.pricingData = original
 })
 
+test('Bedrock 5.6 admission uses only exact regional or unprefixed Claude pricing', () => {
+  const exact = { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6 }
+  const options = { allowEstimate: false }
+  pricingService.pricingData = { 'claude-sonnet-5-6': exact, 'claude-sonnet-5': { input_cost_per_token: 3e-6 } }
+  expect(pricingService.getModelPricing('global.anthropic.claude-sonnet-5-6', options)).toBe(exact)
+  expect(pricingService.getModelPricing('global.anthropic.claude-sonnet-5-99', options)).toBeNull()
+})
+
 test.each(['claude-fable-5-2', 'anthropic.claude-mythos-5-2'])(
   'prices %s without fuzzy matching an older model',
   (model) => {

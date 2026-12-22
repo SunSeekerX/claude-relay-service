@@ -68,7 +68,10 @@ const pump = () => {
 
 export const runLocalTokenizer = (payload, { timeoutMs = tokenizerConfig.countTimeoutMs } = {}) =>
   new Promise((resolve, reject) => {
-    const bytes = payload.texts.reduce((sum, text) => sum + Buffer.byteLength(text), 0)
+    const bytes = payload.texts.reduce(
+      (sum, text) => sum + Buffer.byteLength(text),
+      Buffer.byteLength(payload.outputText ?? ''),
+    )
     if (bytes > tokenizerConfig.maxTextBytes || pendingBytes + bytes > tokenizerConfig.maxPendingBytes) {
       reject(new Error('本地计数文本超过资源预算'))
       return

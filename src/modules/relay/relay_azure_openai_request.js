@@ -19,9 +19,10 @@ export const buildAzureOpenAIRequest = (account, endpoint, body = {}) => {
     'Content-Type': 'application/json',
     ...(account.authType === 'entra' ? { Authorization: `Bearer ${account.apiKey}` } : { 'api-key': account.apiKey }),
   }
-  return {
-    url,
-    headers,
-    body: { ...body, model: v1 || endpoint === 'responses' ? model : body.model?.replace(/^azure\//, '') },
+  const payload = { ...body, model: v1 || endpoint === 'responses' ? model : body.model?.replace(/^azure\//, '') }
+  // Azure deployment 在 2024-09-01-preview 引入 stream_options.include_usage。
+  if (endpoint === 'chat/completions' && body.stream === true && (v1 || version >= '2024-09-01-preview')) {
+    payload.stream_options = { ...body.stream_options, include_usage: true }
   }
+  return { url, headers, body: payload }
 }

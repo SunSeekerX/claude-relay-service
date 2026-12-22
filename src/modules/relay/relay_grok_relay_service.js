@@ -19,6 +19,9 @@ import { CodexToOpenAIConverter } from './relay_codex_to_openai.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import {
   buildClientError,
+  buildGatewayClientError,
+  buildResponsesEventError,
+  resolveClientProtocol,
   buildAnthropicClientErrorBody,
   bilingualizeResponsesSseFrame,
   summarizeErrorForLog,
@@ -27,10 +30,16 @@ import {
   isClientActionableUpstreamError,
 } from '../../common/client_error_builder.js'
 import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
-import { ResponsesStreamState, isResponsesRateLimitError } from './relay_responses_stream_state.js'
+import {
+  ResponsesStreamState,
+  hasReportedTokenUsage,
+  isResponsesRateLimitError,
+} from './relay_responses_stream_state.js'
+import { chatClientFrame, estimateChatCompletion } from './relay_chat_usage.js'
 import { requestDetailService } from './relay_request_detail_service.js'
 import { modelPromoService, PROMO_SNAPSHOT } from '../pricing/pricing_model_promo_service.js'
 import { pricingService } from '../pricing/pricing_service.js'
+import { hasGrokChargeDetails } from '../pricing/pricing_grok_tool_pricing.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { createStreamBackpressure, isStreamWritable } from '../../common/stream_helper.js'
@@ -43,6 +52,23 @@ import { isNonProtocolUpstreamBody, handleNonProtocolUpstream } from './relay_up
 import * as grokProtocol from './relay_grok_protocol.js'
 import { adaptResponsesTools, requiresResponsesToolAdapter } from './relay_responses_tools.js'
 import * as claudeResponses from './translator/relay_translator_claude_responses.js'
+
+const buildGrokUsage = (usage, endpoint, mediaBilling, estimate) => {
+  const tokens = estimate ?? normalizeOpenAITokenUsage(usage ?? {})
+  // xAI 原生 Chat 将推理单列，部分兼容渠道已合入 completion_tokens。保留原始回报供复核。
+  const reasoning = Number(usage?.completion_tokens_details?.reasoning_tokens)
+  if (
+    endpoint === 'chat' &&
+    usage?.completion_tokens !== undefined &&
+    reasoning > 0 &&
+    (usage.total_tokens === undefined ||
+      Number(usage.total_tokens) === tokens.totalInputTokens + tokens.outputTokens + reasoning)
+  ) {
+    tokens.outputTokens += reasoning
+  }
+  return buildTokenUsagePayload({ ...tokens, rawUsage: usage, extras: mediaBilling })
+}
+
 /**
  * Grok / xAI 转发服务
  * OpenAI 兼容 chat/completions + responses；AbortController 清理；usage 捕获
@@ -193,7 +219,41 @@ class GrokRelayService {
     this.defaultTimeout = config.proxy?.timeout || 600000
   }
 
+  sendError(req, res, error, fallbackStatus = 500) {
+    logger.error('[GrokRelay] request failed', { requestId: req.requestId, error: summarizeErrorForLog(error) })
+    if (res.headersSent) {
+      return
+    }
+    const result =
+      error.response || (!error.statusCode && fallbackStatus === 502)
+        ? buildClientError({
+            statusCode: error.response?.status ?? 502,
+            protocol: resolveClientProtocol(req),
+            upstreamBody: error.response?.data,
+          })
+        : buildGatewayClientError({
+            req,
+            statusCode: error.statusCode ?? fallbackStatus,
+            type: error.type,
+            code: error.statusCode ? error.code : null,
+            param: error.param,
+            message: grokProtocol.getGrokGatewayMessage(error),
+          })
+    res.status(result.statusCode).json(result.body)
+  }
+
   async relayChatCompletions(req, res, apiKeyData, sessionHash = null) {
+    // DEC_20261222_194430 拒绝无法查询结果和结算的 Grok 延迟任务。
+    if (req.body.deferred === true) {
+      const error = buildGatewayClientError({
+        statusCode: 400,
+        protocol: 'openai',
+        code: 'unsupported_parameter',
+        param: 'deferred',
+        message: '当前不支持延迟生成，请移除 deferred / Deferred generation is not supported. Omit deferred.',
+      })
+      return res.status(error.statusCode).json(error.body)
+    }
     return this._relay(req, res, apiKeyData, sessionHash, 'chat')
   }
 
@@ -655,13 +715,15 @@ class GrokRelayService {
           accountId: account.id,
           statusCode: response.status,
         })
-        return res.status(501).json({
-          error: {
-            type: 'unsupported_operation',
-            code: 'compact_not_supported',
-            message: 'The selected provider does not support native Responses compaction',
-          },
+        const clientError = buildGatewayClientError({
+          req,
+          statusCode: 501,
+          type: 'unsupported_operation',
+          code: 'compact_not_supported',
+          message:
+            '当前渠道不支持原生 Responses 压缩 / The selected provider does not support native Responses compaction.',
         })
+        return res.status(clientError.statusCode).json(clientError.body)
       }
 
       if (response.status === 429) {
@@ -835,38 +897,17 @@ class GrokRelayService {
           originalChatModel,
           originalClaudeModel: req._grokMessagesOriginalModel,
           isCompact: endpointKind === 'responses_compact',
+          effectiveEndpointKind,
           endpointKind,
           toolAdapter,
         },
       )
     } catch (error) {
-      console.error(error)
       if (error.name === 'AbortError' || error.code === 'ERR_CANCELED') {
         logger.info('[GrokRelay] client aborted')
         return
       }
-      logger.error(`[GrokRelay] error: ${error.message}`)
-      if (!res.headersSent) {
-        // 本地调度/绑定错误：直接透传 statusCode/code/type
-        // 禁止走 buildClientError——它会把 401/403 归一化成 502，抹掉 binding_error 语义
-        if (error.statusCode && !error.response) {
-          res.status(error.statusCode).json({
-            error: {
-              message: error.message,
-              type: error.type || (error.statusCode >= 500 ? 'server_error' : 'api_error'),
-              code: error.code || undefined,
-            },
-          })
-        } else {
-          // 上游/传输错误：走 buildClientError 归一化脱敏
-          const clientError = buildClientError({
-            statusCode: error.response?.status || 502,
-            protocol: 'openai',
-            upstreamBody: error.response?.data || { error: { message: error.message } },
-          })
-          res.status(clientError.statusCode).json(clientError.body)
-        }
-      }
+      this.sendError(req, res, error, 502)
     } finally {
       try {
         if (videoReservation && !videoReservation.linked) {
@@ -990,6 +1031,9 @@ class GrokRelayService {
   // 从媒体响应/请求推断非 token 计费量（张数、视频秒、分辨率/质量、输入媒体）
   _buildMediaBillingUsage(data, req, endpointKind) {
     const kind = String(endpointKind || '')
+    if (!kind.startsWith('images') && !kind.startsWith('videos')) {
+      return null
+    }
     const body = req?.body || {}
     const usage = req?._crsVideoSettlement?.billingUsage ? JSON.parse(req._crsVideoSettlement.billingUsage) : {}
 
@@ -1143,8 +1187,13 @@ class GrokRelayService {
     }
 
     const failed = data?.type === 'error' || Boolean(data?.error)
+    const clientError =
+      failed && !conversionFailed && !options.reverseBridgeToClaudeMessages
+        ? buildResponsesEventError(response.data)
+        : null
     const statusCode =
-      failed && response.status < 400 ? (isResponsesRateLimitError(data.error) ? 429 : 502) : response.status
+      clientError?.statusCode ??
+      (failed && response.status < 400 ? (isResponsesRateLimitError(data.error) ? 429 : 502) : response.status)
     const failure = failed
       ? {
           errorCode: conversionFailed
@@ -1153,16 +1202,21 @@ class GrokRelayService {
           errorMessage: conversionFailed ? extractSafeMessage(data) : extractSafeMessage(response.data),
         }
       : {}
-    if (failed && !conversionFailed && !options.reverseBridgeToClaudeMessages) {
-      data = buildClientError({
-        statusCode,
-        protocol: 'openai',
-        upstreamBody: data,
-      }).body
+    if (clientError) {
+      data = clientError.body
     }
-    const usage = response.data?.usage ?? null
+    req._crsUpstreamResponseId = response.data?.id
+    req._crsUpstreamServiceTier = response.data?.service_tier
     const billingEndpoint = options.endpointKind === 'video_status' ? 'videos_generations' : options.endpointKind
     const mediaBilling = this._buildMediaBillingUsage(response.data, req, billingEndpoint)
+    const endpoint = options.effectiveEndpointKind
+    const reported = response.data?.usage
+    const hasTokens = hasReportedTokenUsage(reported)
+    const usage = hasTokens || mediaBilling || hasGrokChargeDetails(reported) ? reported : null
+    const estimate =
+      endpoint === 'chat' && statusCode === 200 && !hasTokens
+        ? await estimateChatCompletion(req, data?.model ?? requestedModel, data)
+        : null
     const videoSubmission =
       ['videos_generations', 'videos_edits', 'videos_extensions'].includes(options.endpointKind) &&
       Boolean(req._crsVideoTaskId)
@@ -1178,14 +1232,8 @@ class GrokRelayService {
       })
     }
     // 媒体：即使上游不回 usage，也要按张数/秒落账
-    if (apiKeyData?.id && billMedia && (usage || mediaBilling)) {
-      // Grok/xAI 官方：chat 用 completion_tokens_details.reasoning_tokens，
-      // responses 用 output_tokens_details.reasoning_tokens，均为 output 子集，不可再加一遍
-      const usagePayload = buildTokenUsagePayload({
-        ...normalizeOpenAITokenUsage(usage ?? {}),
-        rawUsage: usage || {},
-        extras: billMedia ? mediaBilling || null : null,
-      })
+    if (apiKeyData?.id && billMedia && (usage || mediaBilling || estimate)) {
+      const usagePayload = buildGrokUsage(usage, endpoint, mediaBilling, estimate)
       const billModel = this._resolveBillingModel(
         data?.model,
         requestedModel || req._crsVideoSettlement?.model,
@@ -1205,6 +1253,7 @@ class GrokRelayService {
           'grok',
           createRequestDetailMeta(req, {
             ...failure,
+            ...estimate,
             statusCode,
             stream: false,
             [PROMO_SNAPSHOT]: snapshot,
@@ -1248,30 +1297,26 @@ class GrokRelayService {
     res.status(response.status)
     const reverseClaude = Boolean(options.reverseBridgeToClaudeMessages)
     const reverseBridge = Boolean(options.reverseBridgeToChat)
-    // Claude Messages 桥：Anthropic SSE；Chat 桥 / 透传：OpenAI SSE
-    if (reverseClaude) {
-      res.setHeader('Content-Type', 'text/event-stream')
-      res.setHeader('Cache-Control', 'no-cache')
-      res.setHeader('Connection', 'keep-alive')
-      res.setHeader('X-Accel-Buffering', 'no')
-    } else {
-      res.setHeader('Content-Type', 'text/event-stream')
-      res.setHeader('Cache-Control', 'no-cache')
-      res.setHeader('Connection', 'keep-alive')
-    }
+    res.setHeader('Content-Type', 'text/event-stream')
+    res.setHeader('Cache-Control', 'no-cache')
+    res.setHeader('Connection', 'keep-alive')
+    res.setHeader('X-Accel-Buffering', 'no')
     applyFilteredResponseHeaders(res, response.headers)
 
     const parser = new IncrementalSSEParser()
     const upstreamState = new ResponsesStreamState({
       model: requestedModel,
       protocol: options.effectiveEndpointKind === 'chat' ? 'chat' : 'responses',
+      choices: req.body.n,
     })
+    let chargeDetails = null
     let transportError = null
     let bridgeError = null
     let chatDoneSent = false
     let clientGone = Boolean(req?._crsClientGone)
     const converter = reverseBridge ? new CodexToOpenAIConverter() : null
-    const streamState = reverseBridge ? converter.createStreamState() : null
+    const includeUsage = req.body.stream_options?.include_usage === true
+    const streamState = reverseBridge ? converter.createStreamState(includeUsage) : null
     const claudeState = reverseClaude ? claudeResponses.createClaudeFromResponsesStreamState() : null
     if (claudeState) {
       claudeState.model = options.originalClaudeModel || requestedModel || ''
@@ -1301,6 +1346,9 @@ class GrokRelayService {
     }
 
     const processFrame = async (frame) => {
+      if (upstreamState.terminalType || upstreamState.sawDone) {
+        return
+      }
       if (req?._crsClientGone) {
         clientGone = true
       }
@@ -1311,13 +1359,14 @@ class GrokRelayService {
       if (parsedEvent.type === 'invalid') {
         throw new Error('Invalid JSON in an upstream SSE event')
       }
-      if (upstreamState.terminalType) {
-        return
-      }
-      if (parsedEvent.type === 'done') {
+      if (parsedEvent.type === 'done' && upstreamState.protocol === 'chat') {
         upstreamState.sawDone = true
       } else if (parsedEvent.type === 'data') {
         upstreamState.observe(parsedEvent.data)
+        const reported = parsedEvent.data?.response?.usage ?? parsedEvent.data?.usage
+        if (hasGrokChargeDetails(reported)) {
+          chargeDetails = reported
+        }
       }
       if (clientGone || res.destroyed || bridgeError) {
         return
@@ -1325,12 +1374,18 @@ class GrokRelayService {
       if (!reverseBridge && !reverseClaude) {
         if (options.toolAdapter && parsedEvent.type === 'data') {
           for (const event of options.toolAdapter.restoreEvent(parsedEvent.data)) {
-            await writeClientChunk(
-              bilingualizeResponsesSseFrame(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
-            )
+            const output = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
+            await writeClientChunk(upstreamState.error ? bilingualizeResponsesSseFrame(output) : output)
           }
         } else {
-          await writeClientChunk(bilingualizeResponsesSseFrame(frame))
+          const output = upstreamState.error
+            ? bilingualizeResponsesSseFrame(frame)
+            : upstreamState.protocol === 'chat'
+              ? chatClientFrame(frame, parsedEvent.data, includeUsage)
+              : frame
+          if (output !== null) {
+            await writeClientChunk(output)
+          }
         }
       } else if (parsedEvent.type === 'data') {
         if (reverseBridge) {
@@ -1368,7 +1423,7 @@ class GrokRelayService {
         for (const frame of parser.feedFrames(chunk)) {
           await processFrame(frame)
         }
-        if (upstreamState.terminalType) {
+        if (upstreamState.terminalType || upstreamState.sawDone) {
           break
         }
       }
@@ -1381,6 +1436,8 @@ class GrokRelayService {
     }
     const hadTerminal = Boolean(upstreamState.terminalType)
     const result = upstreamState.finish(transportError)
+    req._crsUpstreamResponseId = upstreamState.responseId
+    req._crsUpstreamServiceTier = upstreamState.serviceTier
     req._crsProtocolTerminal = upstreamState.terminalType
     if (bridgeError) {
       result.statusCode = 502
@@ -1391,7 +1448,7 @@ class GrokRelayService {
     if (!clientGone && !res.destroyed && !res.writableEnded) {
       if (reverseClaude) {
         await writeClaudeEvents(claudeResponses.finishClaudeFromResponsesStream(claudeState, upstreamState.error))
-      } else if (!hadTerminal && result.clientError) {
+      } else if (!hadTerminal && result.clientError && !bridgeError) {
         if (reverseBridge) {
           const chatError = buildClientError({
             statusCode: result.statusCode,
@@ -1436,15 +1493,13 @@ class GrokRelayService {
           .catch((error) => logger.error('Failed to record Grok stream rate limit', error))
       }
 
-      const usageData = upstreamState.usage
+      const usageData = upstreamState.usage ?? chargeDetails
       const mediaBilling = this._buildMediaBillingUsage(null, req, options.endpointKind)
+      const estimate = clientGone || res.destroyed || bridgeError ? null : await upstreamState.estimateChatUsage(req)
       req._crsUsageDetailHandled = true
-      if (apiKeyData?.id && (usageData || mediaBilling)) {
-        const usagePayload = buildTokenUsagePayload({
-          ...normalizeOpenAITokenUsage(usageData ?? {}),
-          rawUsage: usageData || {},
-          extras: mediaBilling || null,
-        })
+      if (apiKeyData?.id && (usageData || mediaBilling || estimate)) {
+        req._crsRecordRelayResult?.({ ...result, hasUsage: true, final: true })
+        const usagePayload = buildGrokUsage(usageData, options.effectiveEndpointKind, mediaBilling, estimate)
         const billModel = this._resolveBillingModel(upstreamState.model, requestedModel, options.endpointKind)
         await apiKeyService
           .recordUsage(
@@ -1453,13 +1508,10 @@ class GrokRelayService {
             billModel,
             account.id,
             'grok',
-            createRequestDetailMeta(req, { ...result, stream: true }),
+            createRequestDetailMeta(req, { ...result, ...estimate, stream: true }),
           )
           .catch((e) => console.error(e))
-      } else if (!usageData && !mediaBilling) {
-        logger.warn(
-          `[Grok] stream ended without usageData accountId=${account?.id} model=${upstreamState.model ?? requestedModel} clientGone=${clientGone}`,
-        )
+      } else if (!usageData && !mediaBilling && !estimate) {
         await requestDetailService.captureUnmeteredRequest(req, {
           apiKeyId: apiKeyData?.id,
           accountId: account.id,

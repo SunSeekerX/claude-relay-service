@@ -13,6 +13,7 @@ import { claudeConsoleRelayService } from './relay_claude_console_relay_service.
 import { bedrockRelayService } from './relay_bedrock_relay_service.js'
 import { ccrRelayService } from './relay_ccr_relay_service.js'
 import { sanitizeClaudeBodyFallbacks } from './translator/relay_translator_body_sanitize.js'
+import { rejectForcedClaudeToolChoice } from './translator/relay_translator_thinking.js'
 import { bedrockAccountService } from '../account/account_bedrock_service.js'
 import { unifiedClaudeScheduler } from './relay_unified_claude_scheduler.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
@@ -34,7 +35,6 @@ import {
 import { tryDedicatedBindingCrossProtocol } from './relay_messages_gateway.js'
 import { listTranslators, initTranslatorRegistry } from './translator/relay_translator_index.js'
 import { normalizeClaudeCodeToolsInRequest } from './relay_claude_code_tool_schemas.js'
-import { getAppVersion } from '../../common/common_helper.js'
 import { countAnthropicEstimate, anthropicEstimateResponse } from '../tokenizer/tokenizer_service.js'
 
 export const apiRoutes = express.Router()
@@ -47,11 +47,13 @@ const sendBedrockFailure = (res, error) => {
     error.clientError ??
     buildGatewayClientError({
       protocol: 'anthropic',
-      statusCode: error.code === 'model_not_allowed' ? 403 : 500,
+      statusCode: error.param === 'tool_choice' ? 400 : error.code === 'model_not_allowed' ? 403 : 500,
       message:
-        error.code === 'model_not_allowed'
-          ? '当前 API Key 或账号不支持该模型 / This model is not allowed for the current API key or account.'
-          : '服务暂时不可用，请稍后重试 / Service temporarily unavailable. Please retry later.',
+        error.param === 'tool_choice'
+          ? error.message
+          : error.code === 'model_not_allowed'
+            ? '当前 API Key 或账号不支持该模型 / This model is not allowed for the current API key or account.'
+            : '服务暂时不可用，请稍后重试 / Service temporarily unavailable. Please retry later.',
     })
   if (res.headersSent) {
     return res.end(`event: error\ndata: ${JSON.stringify(failure.body)}\n\n`)
@@ -287,22 +289,12 @@ export const handleMessagesRequest = async (req, res) => {
       )
     }
 
+    if (!req._crsResponsesProvider) {
+      rejectForcedClaudeToolChoice(req.body.model, req.body.tool_choice)
+    }
+
     // 检查是否为流式请求
     const isStream = req.body.stream === true
-
-    // 临时修复新版本客户端，删除context_management字段，避免报错
-    // if (req.body.context_management) {
-    // delete req.body.context_management
-    // }
-
-    // 遍历tools数组，删除input_examples字段
-    // if (req.body.tools && Array.isArray(req.body.tools)) {
-    // req.body.tools.forEach((tool) => {
-    // if (tool && typeof tool === 'object' && tool.input_examples) {
-    // delete tool.input_examples
-    // }
-    // })
-    // }
 
     logger.debug(`Processing ${isStream ? 'stream' : 'non-stream'} request for key: ${req.apiKey.name}`)
 
@@ -1264,6 +1256,7 @@ export const handleMessagesRequest = async (req, res) => {
       // 尝试解析JSON响应并提取usage信息
       try {
         const jsonData = JSON.parse(response.body)
+        req._crsUpstreamResponseId = jsonData?.id
         req._crsProtocolTerminal =
           response.statusCode >= 400 || jsonData?.type === 'error'
             ? 'error'
@@ -1275,11 +1268,8 @@ export const handleMessagesRequest = async (req, res) => {
           logger.info(
             `Parsed Claude API error response status=${response.statusCode} message=${extractSafeMessage(jsonData) || 'n/a'}`,
           )
-        } else {
-          if (logger.isDebugEnabled()) {
-            logger.debug('Parsed Claude API response:', JSON.stringify(jsonData, null, 2))
-          }
         }
+        const bridgeResult = response.statusCode < 400 ? req._crsObserveResponsesProviderMessage?.(jsonData) : null
 
         // 从Claude API响应中提取usage信息（完整的token分类体系）
         if (jsonData.usage && jsonData.usage.input_tokens !== undefined && jsonData.usage.output_tokens !== undefined) {
@@ -1344,6 +1334,7 @@ export const handleMessagesRequest = async (req, res) => {
               requestBody: _requestBodyNonStream,
               stream: false,
               statusCode: response.statusCode,
+              ...bridgeResult,
             }),
           )
 
@@ -1410,6 +1401,16 @@ export const handleMessagesRequest = async (req, res) => {
     return undefined
   } catch (error) {
     let handledError = error
+    if (error.param === 'tool_choice' && !res.headersSent) {
+      return res.status(400).json(
+        buildGatewayClientError({
+          protocol: 'anthropic',
+          statusCode: 400,
+          code: error.code,
+          message: error.message,
+        }).body,
+      )
+    }
     if (error.code === 'model_not_allowed' && !res.headersSent) {
       return res.status(403).json(modelAccessErrorBody(req, error))
     }
@@ -1558,28 +1559,6 @@ apiRoutes.get('/v1/models', authenticateApiKey, async (req, res) => {
         buildGatewayClientError({ req, statusCode: 500, message: '获取模型列表失败 / Failed to retrieve models.' })
           .body,
       )
-  }
-})
-
-// 健康检查端点
-apiRoutes.get('/health', async (req, res) => {
-  try {
-    const healthStatus = await claudeRelayService.healthCheck()
-
-    res.status(healthStatus.healthy ? 200 : 503).json({
-      status: healthStatus.healthy ? 'healthy' : 'unhealthy',
-      service: 'claude-relay-service',
-      version: getAppVersion(),
-      ...healthStatus,
-    })
-  } catch (error) {
-    logger.error('Health check error:', error)
-    res.status(503).json({
-      status: 'unhealthy',
-      service: 'claude-relay-service',
-      error: error.message,
-      timestamp: new Date().toISOString(),
-    })
   }
 })
 

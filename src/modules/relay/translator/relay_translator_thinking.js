@@ -63,6 +63,45 @@ export const convertBudgetToLevel = (budget) => {
   return { ok: true, level: ThinkingLevel.xhigh }
 }
 
+export const supportsGeminiThinkingLevel = (model) =>
+  /^gemini-(?:[34](?:\.\d+)?-|helium(?:-|$)|pro-agent$|pro-latest$)/.test(model)
+
+export const geminiThinkingConfig = (modelId, effort) => {
+  const model = modelId.replace(/^models\//, '').toLowerCase()
+  const persistent = effort === 'persistent'
+  if (!supportsGeminiThinkingLevel(model)) {
+    if (!model.startsWith('gemini-2.5-')) {
+      return null
+    }
+    const budget =
+      persistent && model.startsWith('gemini-2.5-flash-lite')
+        ? 1024
+        : convertLevelToBudget(persistent || effort === 'ultra' ? 'high' : effort).budget
+    return { thinkingBudget: budget }
+  }
+
+  const xhigh = /^gemini-(?:4-(?:neon|hydrogen)|helium)(?:-|$)/.test(model)
+  if (persistent) {
+    // Persistent 在目标默认档上提高一级，已达上限则保留最高档。
+    const lite = /^gemini-3\.(?:1|5)-flash-lite/.test(model)
+    return { thinkingLevel: xhigh ? 'XHIGH' : lite ? 'LOW' : 'HIGH' }
+  }
+  let level = effort === 'none' ? 'minimal' : effort
+  if (['xhigh', 'max', 'ultra'].includes(level)) {
+    level = xhigh ? 'xhigh' : 'high'
+  }
+  if (level === 'minimal' && /^gemini-(?:4-|3\.8-flash|3(?:\.1)?-pro|pro-)/.test(model)) {
+    level = 'low'
+  }
+  if (level === 'medium' && model.startsWith('gemini-3-pro')) {
+    level = 'high'
+  }
+  if (/^gemini-3\.1-flash(?:-lite)?-image/.test(model)) {
+    level = ['minimal', 'low'].includes(level) ? 'minimal' : 'high'
+  }
+  return { thinkingLevel: level.toUpperCase() }
+}
+
 // DEC_20261001_114137 Claude 模型 thinking 能力（对齐 Claude Code 2.1.280 内置目录）
 // adaptiveOnly：rejects_disabled_thinking；betweenTools：Sonnet 5.5 关闭语义；xhigh：xhigh_effort
 const normalizeClaudeModelId = (modelId) =>
@@ -72,18 +111,35 @@ const normalizeClaudeModelId = (modelId) =>
     .replace(/^(us|eu|apac|global)\./, '')
     .replace(/^anthropic\./, '')
 
-const ADAPTIVE_ONLY_MODEL_RE = /claude-(opus-5-5|sonnet-5-5|fable-5(?:-[12])?|mythos-5-[12])(?![-.]?\d)/
+const CLAUDE_56_MODEL_RE = /claude-(?:opus|sonnet)-5-6(?![-.]?\d)/
+const ADAPTIVE_ONLY_MODEL_RE = /claude-(opus-5-[56]|sonnet-5-[56]|fable-5(?:-[12])?|mythos-5-[12])(?![-.]?\d)/
 const BETWEEN_TOOLS_MODEL_RE = /claude-sonnet-5-5(?![-.]?\d)/
 const HAIKU_ADAPTIVE_MODEL_RE = /claude-haiku-5-5(?![-.]?\d)/
 const XHIGH_EFFORT_MODEL_RE =
-  /claude-(opus-4-7|opus-4-8|opus-5|opus-5-5|sonnet-5|sonnet-5-5|haiku-5-5|fable-5(?:-[12])?|mythos-5(?:-[12])?)(?![-.]?\d)/
+  /claude-(opus-4-[78]|(?:opus|sonnet)-5(?:-[56])?|haiku-5-5|fable-5(?:-[12])?|mythos-5(?:-[12])?)(?![-.]?\d)/
 
 export const getClaudeThinkingCapabilities = (modelId) => {
   const model = normalizeClaudeModelId(modelId)
   return {
     adaptiveOnly: ADAPTIVE_ONLY_MODEL_RE.test(model),
+    claude56: CLAUDE_56_MODEL_RE.test(model),
     betweenTools: BETWEEN_TOOLS_MODEL_RE.test(model),
     xhighEffort: XHIGH_EFFORT_MODEL_RE.test(model),
+  }
+}
+
+// DEC_20261222_202129 Claude 5.6 不降级强制工具选择，转发前按客户端协议返回 400。
+export const rejectForcedClaudeToolChoice = (model, choice) => {
+  if (choice !== 'required' && !['tool', 'any', 'function', 'custom'].includes(choice?.type)) {
+    return
+  }
+  if (CLAUDE_56_MODEL_RE.test(normalizeClaudeModelId(model))) {
+    throw Object.assign(
+      new Error(
+        'Claude 5.6 不支持强制调用工具，请将 tool_choice 设为 auto 或 none / Claude 5.6 requires tool_choice auto or none.',
+      ),
+      { statusCode: 400, code: 'unsupported_parameter', param: 'tool_choice' },
+    )
   }
 }
 
@@ -106,7 +162,7 @@ export const normalizeClaudeThinkingForModel = (body, modelId) => {
     return body
   }
   const type = String(body.thinking.type || '').toLowerCase()
-  if (type === 'disabled') {
+  if (type === 'disabled' || (capabilities.claude56 && type === 'between_tools')) {
     if (!capabilities.adaptiveOnly) {
       return body
     }
@@ -116,7 +172,7 @@ export const normalizeClaudeThinkingForModel = (body, modelId) => {
     }
     return body
   }
-  if (type === 'enabled') {
+  if (type === 'enabled' || (type === 'adaptive' && body.thinking.budget_tokens !== undefined)) {
     const effort = budgetToAdaptiveEffort(body.thinking.budget_tokens)
     const { budget_tokens: _budgetTokens, type: _type, ...rest } = body.thinking
     body.thinking = { ...rest, type: 'adaptive' }
@@ -198,7 +254,7 @@ export const responsesEffortToClaudeThinking = (effort, modelId) => {
   const model = normalizeClaudeModelId(modelId)
   if (level === 'disabled' || level === 'persistent') {
     // DEC_20261212_170655 Persistent 跨协议转换取目标默认档的上一档，最高档封顶。
-    if (/claude-(opus-5-5|haiku-5-5)(?![-.]?\d)/.test(model)) {
+    if (/claude-(opus-5-[56]|sonnet-5-6|haiku-5-5)(?![-.]?\d)/.test(model)) {
       level = 'high'
     } else if (getClaudeThinkingCapabilities(model).xhighEffort) {
       level = 'xhigh'

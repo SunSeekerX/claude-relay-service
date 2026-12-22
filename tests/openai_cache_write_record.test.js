@@ -37,7 +37,6 @@ const { opsBuffer } = await import('../src/modules/relay/relay_ops_metrics.js')
 test('unexpected unpriced service tier preserves upstream evidence, does not charge and raises a billing incident', async () => {
   const original = pricingService.pricingData
   const group = jest.spyOn(apiKeyService, '_recordBoundGroupCost').mockResolvedValue(undefined)
-  const publish = jest.spyOn(apiKeyService, '_publishUsageRecordEvent').mockResolvedValue(undefined)
   const rate = jest.spyOn(apiKeyService, 'calculateRatedCost')
   try {
     opsBuffer.drain()
@@ -103,7 +102,6 @@ test('unexpected unpriced service tier preserves upstream evidence, does not cha
     ])
   } finally {
     group.mockRestore()
-    publish.mockRestore()
     rate.mockRestore()
     pricingService.pricingData = original
     jest.clearAllMocks()
@@ -117,7 +115,6 @@ test('actual usage recording charges once and propagates TTL through quota stati
     .spyOn(apiKeyService, 'calculateRatedCost')
     .mockImplementation(async (_key, _service, cost) => cost * 2)
   const group = jest.spyOn(apiKeyService, '_recordBoundGroupCost').mockResolvedValue(undefined)
-  const publish = jest.spyOn(apiKeyService, '_publishUsageRecordEvent').mockResolvedValue(undefined)
   const opus = jest.spyOn(apiKeyService, 'recordOpusCost').mockResolvedValue(undefined)
   try {
     pricingService.pricingData = {
@@ -206,7 +203,7 @@ test('actual usage recording charges once and propagates TTL through quota stati
     expect(redis.incrementAccountUsage.mock.calls[0].at(-1)).toEqual({ ttl_30m_tokens: 3000, ttl_12h_tokens: 4000 })
   } finally {
     pricingService.pricingData = originalPricing
-    for (const spy of [rate, group, publish, opus]) {
+    for (const spy of [rate, group, opus]) {
       spy.mockRestore()
     }
   }
