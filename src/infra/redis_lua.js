@@ -262,6 +262,33 @@ local count = redis.call('INCR', KEYS[1])
 if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return count
 `,
+  // API Key 自助续期原子 CAS 写入（冷却判定以当前配置 + lastSelfRenewalAt CAS 为唯一权威，避免缩短冷却天数后受旧 TTL 阻塞）
+  // KEYS[1]=apikey:<id>, KEYS[2]=apikey:self_renewal:cooldown:<id>
+  // ARGV[1]=expectedApiKeyHash('' 表示跳过凭据匹配), ARGV[2]=actorKind('key'|'user'), ARGV[3]=actorId
+  // ARGV[4]=expectedExpiresAt, ARGV[5]=nextExpiresAt, ARGV[6]=nowIso, ARGV[7]=keyTtlSeconds, ARGV[8]=cooldownSeconds, ARGV[9]=expectedLastSelfRenewalAt
+  apiKeySelfRenewal: `
+if redis.call('EXISTS', KEYS[1]) == 0 then return 'not_found' end
+if redis.call('HGET', KEYS[1], 'isDeleted') == 'true' then return 'not_found' end
+if ARGV[1] ~= '' and redis.call('HGET', KEYS[1], 'apiKey') ~= ARGV[1] then return 'changed' end
+if redis.call('HGET', KEYS[1], 'isActive') ~= 'true' then return 'disabled' end
+local owner = redis.call('HGET', KEYS[1], 'userId') or ''
+if ARGV[2] == 'key' and owner ~= '' then return 'owner_required' end
+if ARGV[2] == 'user' and owner ~= ARGV[3] then return 'forbidden' end
+local currentExpiresAt = redis.call('HGET', KEYS[1], 'expiresAt') or ''
+if currentExpiresAt ~= ARGV[4] then return 'conflict' end
+local currentLastRenewal = redis.call('HGET', KEYS[1], 'lastSelfRenewalAt') or ''
+if currentLastRenewal ~= ARGV[9] then return 'conflict' end
+redis.call('HSET', KEYS[1], 'expiresAt', ARGV[5], 'lastSelfRenewalAt', ARGV[6], 'updatedAt', ARGV[6])
+local keyTtl = tonumber(ARGV[7]) or 0
+if keyTtl > 0 then redis.call('EXPIRE', KEYS[1], keyTtl) end
+local cooldownSeconds = tonumber(ARGV[8]) or 0
+if cooldownSeconds > 0 then
+  redis.call('SET', KEYS[2], ARGV[6], 'EX', cooldownSeconds)
+else
+  redis.call('DEL', KEYS[2])
+end
+return 'ok'
+`,
   grokAccount: {
     recordQuota: `
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
@@ -329,7 +356,10 @@ local indexType = redis.call('TYPE', KEYS[2]).ok
 if indexType ~= 'none' and indexType ~= 'zset' then return redis.error_reply('Invalid API key last-used index type') end
 redis.call('HSET', KEYS[1], 'lastUsedAt', ARGV[1])
 redis.call('ZADD', KEYS[2], ARGV[2], ARGV[3])
-redis.call('EXPIRE', KEYS[1], ARGV[4])
+local minTtl = tonumber(ARGV[4]) or 0
+if minTtl > 0 and redis.call('TTL', KEYS[1]) < minTtl then
+  redis.call('EXPIRE', KEYS[1], minTtl)
+end
 return 1
 `,
     addTotalCostLimit: costLimitChangeLua(false),
@@ -391,9 +421,33 @@ return 1
 `,
   },
   upstream: {
-    // 跨账户全局错误历史原子写入 + 分批有界裁剪 + TTL 续期
+    // 单账户错误历史原子写入 + 容量裁剪 + 尾部过期清理 + TTL 续期
+    // KEYS[1]=listKey
+    // ARGV[1]=entryJson, ARGV[2]=maxEntries, ARGV[3]=ttlSeconds, ARGV[4]=cutoffIso
+    appendErrorHistoryAccount: `
+redis.call('LPUSH', KEYS[1], ARGV[1])
+local maxEntries = tonumber(ARGV[2])
+if maxEntries and maxEntries > 0 then
+  redis.call('LTRIM', KEYS[1], 0, maxEntries - 1)
+end
+local cutoffIso = ARGV[4]
+if cutoffIso and cutoffIso ~= '' then
+  for _ = 1, redis.call('LLEN', KEYS[1]) do
+    local tail = redis.call('LINDEX', KEYS[1], -1)
+    local t = string.match(tail, '"time":"([^"]+)"')
+    if not t or t >= cutoffIso then break end
+    redis.call('RPOP', KEYS[1])
+  end
+end
+local ttl = tonumber(ARGV[3])
+if ttl and ttl > 0 then
+  redis.call('EXPIRE', KEYS[1], ttl)
+end
+return 1
+`,
+    // 跨账户全局错误历史原子写入 + 按年龄/容量有界裁剪 + TTL 续期
     // KEYS[1]=index(ZSet), KEYS[2]=items(Hash)
-    // ARGV[1]=id, ARGV[2]=scoreMs, ARGV[3]=payload, ARGV[4]=maxEntries, ARGV[5]=ttlSeconds, ARGV[6]=onlyIfAbsent('1'|'0')
+    // ARGV[1]=id, ARGV[2]=scoreMs, ARGV[3]=payload, ARGV[4]=maxEntries, ARGV[5]=ttlSeconds, ARGV[6]=onlyIfAbsent('1'|'0'), ARGV[7]=minScoreMs(可选)
     appendErrorHistoryGlobal: `
 local id = ARGV[1]
 local score = tonumber(ARGV[2])
@@ -401,8 +455,18 @@ local payload = ARGV[3]
 local maxEntries = tonumber(ARGV[4])
 local ttl = tonumber(ARGV[5])
 local onlyIfAbsent = ARGV[6] == '1'
+local minScoreMs = tonumber(ARGV[7])
 if onlyIfAbsent and redis.call('HEXISTS', KEYS[2], id) == 1 then
   return 0
+end
+if minScoreMs and minScoreMs > 0 then
+  local maxExpired = '(' .. ARGV[7]
+  while true do
+    local expiredIds = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', maxExpired, 'LIMIT', 0, 100)
+    if #expiredIds == 0 then break end
+    redis.call('ZREM', KEYS[1], unpack(expiredIds))
+    redis.call('HDEL', KEYS[2], unpack(expiredIds))
+  end
 end
 redis.call('ZADD', KEYS[1], score, id)
 redis.call('HSET', KEYS[2], id, payload)

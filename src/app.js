@@ -20,6 +20,7 @@ import { pricingService } from './modules/pricing/pricing_service.js'
 import { modelPromoService, PROMO_SNAPSHOT } from './modules/pricing/pricing_model_promo_service.js'
 import { cacheMonitor } from './common/cache_monitor.js'
 import { getSafeMessage } from './common/error_sanitizer.js'
+import { buildGatewayClientError, writeHttpUpgradeError } from './common/client_error_builder.js'
 import * as migrations from './infra/migration_runner.js'
 import { apiRoutes } from './modules/relay/relay_api_routes.js'
 import { namedRoutes } from './modules/relay/relay_routing_dispatch.js'
@@ -591,7 +592,7 @@ export class Application {
         }
       })
 
-      // 404：管理面 code/msg；中转/其它面保持旧 {error,message}，禁止给协议客户端套管理信封
+      // 404：管理面 code/msg；中转/其它面输出标准协议 error 信封，禁止给协议客户端套管理信封
       this.app.use('/{*splat}', (req, res) => {
         const requestPath = (req.originalUrl || '').split('?')[0]
         const isManagement =
@@ -601,15 +602,22 @@ export class Application {
           requestPath.startsWith('/apiStats') ||
           (requestPath.startsWith('/payment') && !requestPath.startsWith('/payment/webhook'))
         if (isManagement) {
+          const adminSurface = requestPath.startsWith('/admin') || requestPath.startsWith('/web')
           return res.status(404).json({
             code: 404,
-            msg: `接口不存在：${req.originalUrl}`,
+            msg: adminSurface
+              ? `接口不存在：${req.originalUrl}`
+              : `接口不存在：${req.originalUrl} / Endpoint not found: ${req.originalUrl}`,
           })
         }
-        return res.status(404).json({
-          error: 'Not Found',
-          message: `Route ${req.originalUrl} not found`,
+        const gatewayError = buildGatewayClientError({
+          req,
+          statusCode: 404,
+          type: 'not_found_error',
+          code: 'route_not_found',
+          message: `请求路径不存在 (${requestPath})，请检查接口地址或 Base URL 配置 / Route ${requestPath} not found. Please check your endpoint path or base URL.`,
         })
+        return res.status(404).json(gatewayError.body)
       })
 
       // 错误处理
@@ -751,20 +759,8 @@ export class Application {
     if (!this.server) {
       return
     }
-    const writeSocketError = (socket, status, message) => {
-      try {
-        const body = message || ''
-        socket.write(
-          `HTTP/1.1 ${status} Error\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
-        )
-      } catch (_) {
-        /*ignore */
-      }
-      try {
-        socket.destroy()
-      } catch (_) {
-        /*ignore */
-      }
+    const writeSocketError = (socket, req, status, message, code = null) => {
+      writeHttpUpgradeError(socket, { req, statusCode: status, code, message })
     }
 
     this.server.on('upgrade', async (req, socket, head) => {
@@ -791,7 +787,13 @@ export class Application {
         const isRealtimeWs = codexRealtime.isRealtimeWebSocketPath(pathname)
 
         if (!isRealtimeWs && !isResponsesWs) {
-          writeSocketError(socket, 404, 'Not Found')
+          writeSocketError(
+            socket,
+            req,
+            404,
+            `WebSocket 路径不存在 (${pathname}) / WebSocket route ${pathname} not found.`,
+            'route_not_found',
+          )
           return
         }
 
@@ -820,7 +822,7 @@ export class Application {
         releaseAuth = auth.release || releaseAuth
         if (!auth.ok) {
           await releaseAuth()
-          writeSocketError(socket, auth.status || 401, auth.message || 'Unauthorized')
+          writeSocketError(socket, req, auth.status || 401, auth.message || '认证失败 / Unauthorized.', auth.code)
           return
         }
         const apiKeyData = auth.keyData
@@ -840,7 +842,7 @@ export class Application {
           assertModelAccess(apiKeyData, handshakeModel)
         } catch (error) {
           await releaseAuth()
-          writeSocketError(socket, 403, error.message)
+          writeSocketError(socket, req, error.statusCode || 403, error.message, error.code || 'model_not_allowed')
           return
         }
         const validateWsModel = createWsModelAccessGuard(apiKeyData, handshakeModel)
@@ -936,7 +938,13 @@ export class Application {
             const binding = await codexRealtime.getRealtimeCallBinding(callId)
             if (!binding || !binding.accountId) {
               await releaseAuth()
-              writeSocketError(socket, 404, 'Realtime call not found or expired')
+              writeSocketError(
+                socket,
+                req,
+                404,
+                'Realtime 会话不存在或已过期 / Realtime call not found or expired.',
+                'realtime_call_not_found',
+              )
               return
             }
             if (!binding.apiKeyId || binding.apiKeyId !== apiKeyData.id) {
@@ -944,7 +952,13 @@ export class Application {
                 `[${wsKind}] call_id hijack blocked callId=${callId} key=${apiKeyData.id} owner=${binding.apiKeyId || '-'}`,
               )
               await releaseAuth()
-              writeSocketError(socket, 403, 'Realtime call does not belong to this API key')
+              writeSocketError(
+                socket,
+                req,
+                403,
+                '该 Realtime 会话不属于当前 API Key / Realtime call does not belong to this API key.',
+                'realtime_call_forbidden',
+              )
               return
             }
             ;({ accountId } = binding)
@@ -965,7 +979,8 @@ export class Application {
               // Responses/Realtime 握手尽量带 model，避免共享池选到不支持模型的账户
               boundModel,
               { deferGroupAdmission: isResponsesWs },
-            )(({ accountId } = selected))
+            )
+            ;({ accountId } = selected)
             if (selected.accountType && selected.accountType !== 'openai') {
               throw new Error(`${wsKind} requires OpenAI OAuth account`)
             }
@@ -986,7 +1001,13 @@ export class Application {
         } catch (selectError) {
           console.error(selectError)
           await releaseAuth()
-          writeSocketError(socket, 503, 'Service Unavailable')
+          writeSocketError(
+            socket,
+            req,
+            503,
+            '当前无可用上游账户，请稍后重试 / No available upstream accounts, please retry later.',
+            'service_unavailable',
+          )
           return
         }
 
@@ -1320,7 +1341,13 @@ export class Application {
         } catch (releaseError) {
           console.error(releaseError)
         }
-        writeSocketError(socket, 500, 'Internal Server Error')
+        writeSocketError(
+          socket,
+          req,
+          500,
+          'WebSocket 服务内部异常，请稍后重试 / Internal server error during WebSocket setup.',
+          'internal_server_error',
+        )
       }
     })
   }

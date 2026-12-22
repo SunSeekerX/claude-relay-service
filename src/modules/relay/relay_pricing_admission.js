@@ -44,8 +44,8 @@ const missingPrice = (ultrafast) =>
   Object.assign(
     new Error(
       ultrafast
-        ? 'Ultrafast pricing is unavailable for this model.'
-        : 'No pricing is configured for this model. Contact the administrator before retrying.',
+        ? '该模型暂未配置极速档（Ultrafast）计费价格 / Ultrafast pricing is unavailable for this model.'
+        : '该模型暂未配置计费价格，请联系管理员后再试 / No pricing is configured for this model. Contact the administrator before retrying.',
     ),
     {
       statusCode: 400,

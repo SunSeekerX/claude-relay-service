@@ -457,7 +457,7 @@ class QuotaCardService {
         }
         const transaction = client.multi()
         if (Object.keys(updates).length > 0) {
-          apiKeyService.queueEntitlementUpdate(transaction, apiKeyId, updates)
+          apiKeyService.queueEntitlementUpdate(transaction, keyData, updates)
         }
         transaction.hset(cardKey, {
           status: 'redeemed',
@@ -561,7 +561,7 @@ class QuotaCardService {
         }
         const transaction = client.multi()
         if (Object.keys(updates).length > 0) {
-          apiKeyService.queueEntitlementUpdate(transaction, data.apiKeyId, updates)
+          apiKeyService.queueEntitlementUpdate(transaction, keyData, updates)
         }
         const now = new Date().toISOString()
         transaction.hset(recordKey, {

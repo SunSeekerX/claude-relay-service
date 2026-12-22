@@ -30,6 +30,7 @@ export const SOURCE_OPTIONS = [
   { value: 'quota_card', label: '额度卡', icon: 'i-lucide-ticket' },
   { value: 'payment_order', label: '支付订单', icon: 'i-lucide-credit-card' },
   { value: 'expiration', label: '过期/激活', icon: 'i-lucide-clock' },
+  { value: 'self_renewal', label: '自助续期', icon: 'i-lucide-calendar-plus' },
   { value: 'system', label: '系统', icon: 'i-lucide-cpu' }
 ]
 
@@ -115,6 +116,7 @@ const SOURCE_LABELS = {
   quota_card: '额度卡',
   payment_order: '支付订单',
   expiration: '过期/激活',
+  self_renewal: '自助续期',
   system: '系统'
 }
 
@@ -137,8 +139,7 @@ export const actionLabel = (action) => ACTION_META[action]?.label || action || '
 export const actionIcon = (action) => ACTION_META[action]?.icon || 'i-lucide-arrow-left-right'
 
 export const actionBadgeClass = (action) =>
-  ACTION_META[action]?.badgeClass ||
-  'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'
+  ACTION_META[action]?.badgeClass || 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'
 
 export const sourceLabel = (source) => SOURCE_LABELS[source] || source || ''
 
@@ -166,9 +167,7 @@ export const formatBalance = (value) => {
 export const formatSignedMoney = (value) => {
   const num = Number(value)
   if (!Number.isFinite(num) || num === 0) return ''
-  return num > 0
-    ? `+$${formatNumberTrimmed(num)}`
-    : `-$${formatNumberTrimmed(Math.abs(num))}`
+  return num > 0 ? `+$${formatNumberTrimmed(num)}` : `-$${formatNumberTrimmed(Math.abs(num))}`
 }
 
 export const formatDeltaMoney = (value) => {
@@ -235,13 +234,16 @@ export const formatAmountBadge = (item) => {
   }
 
   const net = Number(item.netAmount)
-  if (item.netAmount !== null && item.netAmount !== undefined && Number.isFinite(net) && net !== 0) {
+  if (
+    item.netAmount !== null &&
+    item.netAmount !== undefined &&
+    Number.isFinite(net) &&
+    net !== 0
+  ) {
     return {
       text: formatSignedMoney(net),
       toneClass:
-        net > 0
-          ? 'text-emerald-600 dark:text-emerald-400'
-          : 'text-rose-600 dark:text-rose-400'
+        net > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
     }
   }
 
@@ -278,9 +280,7 @@ export const formatAmountBadge = (item) => {
       return {
         text: formatSignedMoney(diff),
         toneClass:
-          diff > 0
-            ? 'text-emerald-600 dark:text-emerald-400'
-            : 'text-rose-600 dark:text-rose-400'
+          diff > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
       }
     }
     return { text: '限额调整', toneClass: 'text-amber-600 dark:text-amber-400' }
@@ -293,8 +293,14 @@ export const buildFieldChanges = (item) => {
   if (!item) return []
   const action = item.action
 
-  if (action === 'add_cost_limit' || action === 'deduct_cost_limit' || action === 'quota_card_redeem' || action === 'quota_card_revoke') {
-    const hasBeforeAfter = item.before?.totalCostLimit !== undefined || item.after?.totalCostLimit !== undefined
+  if (
+    action === 'add_cost_limit' ||
+    action === 'deduct_cost_limit' ||
+    action === 'quota_card_redeem' ||
+    action === 'quota_card_revoke'
+  ) {
+    const hasBeforeAfter =
+      item.before?.totalCostLimit !== undefined || item.after?.totalCostLimit !== undefined
     if (hasBeforeAfter) {
       return [
         {
@@ -334,8 +340,7 @@ export const buildFieldChanges = (item) => {
       ]
     }
     const signed = formatSignedMoney(item.delta?.amount)
-    const verb =
-      action === 'prepaid_refund' || action === 'prepaid_manual_debit' ? '扣减' : '入账'
+    const verb = action === 'prepaid_refund' || action === 'prepaid_manual_debit' ? '扣减' : '入账'
     return [
       {
         label: '预付费余额',

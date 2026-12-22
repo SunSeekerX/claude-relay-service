@@ -19,8 +19,8 @@
         <div class="as-card__actions">
           <button
             v-if="loginDirty"
-            :disabled="loginSaving || loginLoading"
             class="config-revert-pill"
+            :disabled="loginSaving || loginLoading"
             type="button"
             @click="revertLogin"
           >
@@ -32,7 +32,9 @@
             type="button"
             @click="loadLogin"
           >
-            <i :class="loginLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'" />
+            <i
+              :class="loginLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'"
+            />
             刷新
           </button>
           <button
@@ -129,8 +131,8 @@
         <div class="as-card__actions">
           <button
             v-if="presetsDirty"
-            :disabled="presetsSaving || presetsLoading"
             class="config-revert-pill"
+            :disabled="presetsSaving || presetsLoading"
             type="button"
             @click="revertPresets"
           >
@@ -143,7 +145,9 @@
             @click="loadPresets"
           >
             <i
-              :class="presetsLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'"
+              :class="
+                presetsLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'
+              "
             />
             刷新
           </button>
@@ -190,6 +194,189 @@
         </fieldset>
       </div>
     </section>
+
+    <!-- 卡片 3：API Key 自助续期 -->
+    <section
+      class="as-card"
+      :class="{
+        'is-config-error': Boolean(selfRenewalError),
+        'is-config-pending': !selfRenewalError && selfRenewalDirty,
+        'is-config-active': !selfRenewalError && !selfRenewalDirty && selfRenewal.enabled
+      }"
+    >
+      <header class="as-card__head">
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <h3 class="as-card__title">API Key 自助续期</h3>
+          <span
+            class="rounded-full px-2.5 py-0.5 text-sm font-medium"
+            :class="
+              selfRenewal.enabled
+                ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
+                : 'bg-gray-200/70 text-gray-600 dark:bg-gray-700 dark:text-gray-300'
+            "
+          >
+            {{ selfRenewal.enabled ? `已开启 · +${selfRenewal.renewalDays} 天` : '已关闭（默认）' }}
+          </span>
+        </div>
+        <div class="as-card__actions">
+          <button
+            v-if="selfRenewalDirty"
+            class="config-revert-pill"
+            :disabled="selfRenewalSaving || selfRenewalLoading"
+            type="button"
+            @click="revertSelfRenewal"
+          >
+            待保存 · 还原 ↺
+          </button>
+          <button
+            class="btn btn-secondary h-8 px-3 text-sm"
+            :disabled="selfRenewalLoading || selfRenewalSaving"
+            type="button"
+            @click="loadSelfRenewal"
+          >
+            <i
+              :class="
+                selfRenewalLoading ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-refresh-cw'
+              "
+            />
+            刷新
+          </button>
+          <button
+            class="btn btn-primary h-8 px-3 text-sm"
+            :disabled="
+              !selfRenewalReady || selfRenewalLoading || selfRenewalSaving || !selfRenewalDirty
+            "
+            type="button"
+            @click="saveSelfRenewal"
+          >
+            <i
+              :class="selfRenewalSaving ? 'i-lucide-loader-circle animate-spin' : 'i-lucide-save'"
+            />
+            {{ selfRenewalSaving ? '保存中...' : '保存' }}
+          </button>
+        </div>
+      </header>
+
+      <div class="as-card__body">
+        <p v-if="selfRenewalLoading && !selfRenewalReady" class="t-text-secondary" role="status">
+          正在加载自助续期设置...
+        </p>
+        <p v-if="selfRenewalError" class="mb-3 text-red-600 dark:text-red-400" role="alert">
+          {{ selfRenewalError }}
+        </p>
+
+        <form @submit.prevent="saveSelfRenewal">
+          <fieldset
+            class="space-y-4 border-0 p-0"
+            :disabled="!selfRenewalReady || selfRenewalLoading || selfRenewalSaving"
+          >
+            <div class="flex flex-wrap items-center gap-3">
+              <SegmentedTabs
+                :disabled="!selfRenewalReady || selfRenewalLoading || selfRenewalSaving"
+                :model-value="selfRenewal.enabled ? 'enabled' : 'disabled'"
+                :tabs="selfRenewalModeTabs"
+                @update:model-value="(mode) => (selfRenewal.enabled = mode === 'enabled')"
+              />
+            </div>
+
+            <div class="as-custom-box">
+              <div class="flex flex-wrap items-center gap-3">
+                <label class="flex items-center gap-2">
+                  <span class="font-medium t-text">单次续期</span>
+                  <div class="as-input-group">
+                    <input
+                      v-model.number="selfRenewal.renewalDays"
+                      aria-label="单次续期天数"
+                      class="form-input as-hours-input text-sm"
+                      max="3650"
+                      min="1"
+                      required
+                      step="1"
+                      type="number"
+                    />
+                    <span class="as-input-unit text-sm">天</span>
+                  </div>
+                </label>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    v-for="days in [7, 15, 30, 60, 90]"
+                    :key="`renew-${days}`"
+                    class="as-preset-pill text-sm"
+                    :class="{ 'is-active': selfRenewal.renewalDays === days }"
+                    type="button"
+                    @click="selfRenewal.renewalDays = days"
+                  >
+                    +{{ days }} 天
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-3">
+                <label class="flex items-center gap-2">
+                  <span class="font-medium t-text">冷却间隔</span>
+                  <div class="as-input-group">
+                    <input
+                      v-model.number="selfRenewal.cooldownDays"
+                      aria-label="续期冷却天数"
+                      class="form-input as-hours-input text-sm"
+                      max="365"
+                      min="0"
+                      required
+                      step="1"
+                      type="number"
+                    />
+                    <span class="as-input-unit text-sm">天</span>
+                  </div>
+                </label>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    v-for="days in [0, 1, 7, 14, 30]"
+                    :key="`cool-${days}`"
+                    class="as-preset-pill text-sm"
+                    :class="{ 'is-active': selfRenewal.cooldownDays === days }"
+                    type="button"
+                    @click="selfRenewal.cooldownDays = days"
+                  >
+                    {{ days === 0 ? '无冷却' : `${days} 天` }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-3">
+                <label class="flex items-center gap-2">
+                  <span class="font-medium t-text">有效期上限</span>
+                  <div class="as-input-group">
+                    <input
+                      v-model.number="selfRenewal.maxExpiryDays"
+                      aria-label="最大剩余有效期天数"
+                      class="form-input as-hours-input text-sm"
+                      max="36500"
+                      min="0"
+                      required
+                      step="1"
+                      type="number"
+                    />
+                    <span class="as-input-unit text-sm">天</span>
+                  </div>
+                </label>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    v-for="days in [0, 30, 90, 180, 365]"
+                    :key="`cap-${days}`"
+                    class="as-preset-pill text-sm"
+                    :class="{ 'is-active': selfRenewal.maxExpiryDays === days }"
+                    type="button"
+                    @click="selfRenewal.maxExpiryDays = days"
+                  >
+                    {{ days === 0 ? '不限上限' : `最多 ${days} 天` }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </fieldset>
+        </form>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -201,7 +388,9 @@ import {
   getAdminLoginSettingsApi,
   saveAdminLoginSettingsApi,
   getApiKeyQuickAdjustSettingsApi,
-  saveApiKeyQuickAdjustSettingsApi
+  saveApiKeyQuickAdjustSettingsApi,
+  getApiKeySelfRenewalSettingsApi,
+  saveApiKeySelfRenewalSettingsApi
 } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { showToast } from '@/libs/tools'
@@ -209,6 +398,11 @@ import { showToast } from '@/libs/tools'
 const loginModeTabs = [
   { key: 'default', label: '沿用默认' },
   { key: 'custom', label: '自定义时长' }
+]
+
+const selfRenewalModeTabs = [
+  { key: 'disabled', label: '关闭（默认）' },
+  { key: 'enabled', label: '开启自助续期' }
 ]
 
 const controller = new AbortController()
@@ -227,6 +421,18 @@ const presetsError = ref('')
 const presets = ref({ costPresets: [], extendPresets: [] })
 const presetsBaseline = ref('')
 
+const selfRenewalLoading = ref(false)
+const selfRenewalSaving = ref(false)
+const selfRenewalReady = ref(false)
+const selfRenewalError = ref('')
+const selfRenewal = ref({
+  enabled: false,
+  renewalDays: 30,
+  cooldownDays: 7,
+  maxExpiryDays: 90
+})
+const selfRenewalBaseline = ref('')
+
 const loginSnapshot = () =>
   JSON.stringify({
     mode: loginMode.value,
@@ -236,6 +442,9 @@ const loginSnapshot = () =>
 const loginDirty = computed(() => loginReady.value && loginSnapshot() !== loginBaseline.value)
 const presetsDirty = computed(
   () => presetsReady.value && JSON.stringify(presets.value) !== presetsBaseline.value
+)
+const selfRenewalDirty = computed(
+  () => selfRenewalReady.value && JSON.stringify(selfRenewal.value) !== selfRenewalBaseline.value
 )
 
 const loginDurationHint = computed(() => {
@@ -280,6 +489,16 @@ const revertPresets = () => {
   }
 }
 
+const revertSelfRenewal = () => {
+  if (selfRenewalSaving.value || selfRenewalLoading.value || !selfRenewalBaseline.value) return
+  try {
+    selfRenewal.value = JSON.parse(selfRenewalBaseline.value)
+    selfRenewalError.value = ''
+  } catch {
+    // ignore malformed snapshot
+  }
+}
+
 const loadLogin = async () => {
   loginLoading.value = true
   loginError.value = ''
@@ -314,6 +533,25 @@ const loadPresets = async () => {
     presetsError.value = error.message
   } finally {
     presetsLoading.value = false
+  }
+}
+
+const loadSelfRenewal = async () => {
+  selfRenewalLoading.value = true
+  selfRenewalError.value = ''
+  try {
+    const response = await getApiKeySelfRenewalSettingsApi({ signal: controller.signal })
+    if (controller.signal.aborted) return
+    if (!isOk(response)) throw new Error(msgOf(response, '加载自助续期设置失败'))
+    selfRenewal.value = { ...response.data }
+    selfRenewalBaseline.value = JSON.stringify(selfRenewal.value)
+    selfRenewalReady.value = true
+  } catch (error) {
+    if (controller.signal.aborted) return
+    selfRenewalReady.value = false
+    selfRenewalError.value = error.message
+  } finally {
+    selfRenewalLoading.value = false
   }
 }
 
@@ -365,9 +603,46 @@ const savePresets = async () => {
   }
 }
 
+const saveSelfRenewal = async () => {
+  if (!selfRenewalReady.value || selfRenewalLoading.value || selfRenewalSaving.value) return
+  const { renewalDays, cooldownDays, maxExpiryDays } = selfRenewal.value
+  if (!Number.isSafeInteger(renewalDays) || renewalDays < 1 || renewalDays > 3650) {
+    selfRenewalError.value = '单次续期天数须为 1 至 3650 之间的整数'
+    showToast(selfRenewalError.value, 'error')
+    return
+  }
+  if (!Number.isSafeInteger(cooldownDays) || cooldownDays < 0 || cooldownDays > 365) {
+    selfRenewalError.value = '冷却间隔天数须为 0 至 365 之间的整数'
+    showToast(selfRenewalError.value, 'error')
+    return
+  }
+  if (!Number.isSafeInteger(maxExpiryDays) || maxExpiryDays < 0 || maxExpiryDays > 36500) {
+    selfRenewalError.value = '有效期上限天数须为 0 至 36500 之间的整数'
+    showToast(selfRenewalError.value, 'error')
+    return
+  }
+  selfRenewalSaving.value = true
+  selfRenewalError.value = ''
+  try {
+    const response = await saveApiKeySelfRenewalSettingsApi(selfRenewal.value, {
+      signal: controller.signal
+    })
+    if (controller.signal.aborted) return
+    if (!isOk(response)) throw new Error(msgOf(response, '保存自助续期设置失败'))
+    selfRenewal.value = { ...response.data }
+    selfRenewalBaseline.value = JSON.stringify(selfRenewal.value)
+    showToast('自助续期设置已保存', 'success')
+  } catch (error) {
+    if (!controller.signal.aborted) selfRenewalError.value = error.message
+  } finally {
+    selfRenewalSaving.value = false
+  }
+}
+
 onMounted(() => {
   loadLogin()
   loadPresets()
+  loadSelfRenewal()
 })
 onBeforeUnmount(() => controller.abort())
 </script>
@@ -465,7 +740,10 @@ html.dark .as-dirty-badge {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    color 0.15s ease,
+    background-color 0.15s ease;
 }
 .as-preset-pill:hover {
   color: var(--text-primary);

@@ -11,11 +11,16 @@ export const lastResponsesEffortUpdate = (input) =>
 export const rejectResponsesBackground = (body) => {
   // DEC_20261212_170501 Responses 后台生成在可持续跟踪和结算之前明确拒绝。
   if (body?.background === true) {
-    throw Object.assign(new Error('Background Responses are unavailable. Omit background or set it to false.'), {
-      statusCode: 400,
-      code: 'unsupported_parameter',
-      param: 'background',
-    })
+    throw Object.assign(
+      new Error(
+        '暂不支持 Responses 后台异步模式，请移除 background 参数或设为 false / Background Responses are unavailable. Omit background or set it to false.',
+      ),
+      {
+        statusCode: 400,
+        code: 'unsupported_parameter',
+        param: 'background',
+      },
+    )
   }
 }
 

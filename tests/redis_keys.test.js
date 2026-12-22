@@ -1,5 +1,5 @@
 import { RedisKeys, TTL, LIMITS } from '../src/infra/redis_key.js'
-import { TTL as isolatedTTL } from '../src/infra/redis_key.js'
+import { config } from '../config/config.js'
 // Redis key 集中注册表的回归防线:锁定每个 builder 的逐字输出、TTL/LIMITS 数值、派生 TTL 的 fallback 分支。
 // 红线: builder 生成的字符串必须与重构前硬编码逐字节一致。任一断言变红 = 行为变更被捕获。
 
@@ -322,34 +322,26 @@ describe('TTL 参数派生(纯函数)', () => {
   })
 })
 
-// 派生 TTL 读 config: 用 isolateModules + doMock 注入不同 config,验证 fallback 分支。
-// 关键: getConfig 延迟求值 + _config 缓存,必须在 isolateModules 回调【内】求值,mock 才生效、缓存才隔离。
+// TTL 延迟读取同一份配置，测试结束立即恢复原有值。
 describe('TTL config 派生 fallback', () => {
-  const withTTL = (configObj, fn, env = {}) => {
-    const saved = {}
-    for (const k of Object.keys(env)) {
-      saved[k] = process.env[k]
-      process.env[k] = env[k]
-    }
-    let result
-    jest.isolateModules(() => {
-      jest.doMock('../config/config', () => configObj)
-      result = fn(isolatedTTL)
-    })
-    for (const k of Object.keys(env)) {
-      if (saved[k] === undefined) {
-        delete process.env[k]
+  const withTTL = (overrides, fn, env = {}) => {
+    const saved = { session: config.session, system: config.system, upstreamError: config.upstreamError }
+    const original503 = process.env.UPSTREAM_ERROR_503_TTL_SECONDS
+    try {
+      config.session = overrides.session
+      config.system = overrides.system
+      config.upstreamError = overrides.upstreamError
+      process.env.UPSTREAM_ERROR_503_TTL_SECONDS = env.UPSTREAM_ERROR_503_TTL_SECONDS ?? ''
+      return fn(TTL)
+    } finally {
+      Object.assign(config, saved)
+      if (original503 === undefined) {
+        delete process.env.UPSTREAM_ERROR_503_TTL_SECONDS
       } else {
-        process.env[k] = saved[k]
+        process.env.UPSTREAM_ERROR_503_TTL_SECONDS = original503
       }
     }
-    return result
   }
-
-  afterEach(() => {
-    jest.resetModules()
-    jest.clearAllMocks()
-  })
 
   test('stickySession: 默认 1h vs 配置 2h', () => {
     expect(withTTL({}, (t) => t.stickySession())).toBe(3600)
@@ -431,6 +423,9 @@ describe('补漏 builder(各 agent 报告后补充)', () => {
     expect(RedisKeys.apiKey.changeHistoryIndex).toBe('apikey:change_history_all:index')
     expect(RedisKeys.apiKey.changeHistoryItems).toBe('apikey:change_history_all:items')
     expect(RedisKeys.apiKey.changeHistoryRevoked).toBe('apikey:change_history_all:revoked')
+    expect(RedisKeys.apiKey.selfRenewalSettings).toBe('apikey:settings:self_renewal')
+    expect(RedisKeys.apiKey.selfRenewalCooldown('k')).toBe('apikey:self_renewal:cooldown:k')
+    expect(RedisKeys.apiKey.selfRenewalRate('1.2.3.4')).toBe('apikey:self_renewal:rate:1.2.3.4')
   })
   test('builder("") 派生前缀(PROXY_BINDABLE_STORES / ACCOUNT_TYPE_CONFIG 用)', () => {
     expect(RedisKeys.accounts.claude('')).toBe('claude:account:')
@@ -456,10 +451,10 @@ describe('LIMITS', () => {
     expect(LIMITS.balanceTx).toBe(1000)
     expect(LIMITS.waitTimesPerKey).toBe(500)
     expect(LIMITS.waitTimesGlobal).toBe(2000)
-    expect(LIMITS.billingEventsStream).toBe(100000)
+    expect(LIMITS.billingEventsStream).toBe(10000)
     expect(LIMITS.apiKeyChangeHistory).toBe(200)
     expect(LIMITS.apiKeyChangeHistoryAll).toBe(5000)
     expect(LIMITS.adminAudit).toBe(10000)
-    expect(LIMITS.errorHistoryAll).toBe(5000)
+    expect(LIMITS.errorHistoryAll).toBe(1000)
   })
 })

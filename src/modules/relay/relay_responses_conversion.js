@@ -776,7 +776,7 @@ export class ProviderResponsesState {
       response.error = {
         type: 'api_error',
         code: this.error.code ?? 'upstream_error',
-        message: 'Provider response failed',
+        message: '跨协议上游响应失败，请稍后重试 / Provider response failed, please retry later.',
       }
     }
     if (incomplete && !this.error) {

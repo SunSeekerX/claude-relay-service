@@ -362,3 +362,5 @@ export class IncrementalSSEParser {
     this.decoder = new StringDecoder('utf8')
   }
 }
+
+IncrementalSSEParser.parseFrame = parseSSEEvent

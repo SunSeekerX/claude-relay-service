@@ -6,7 +6,7 @@ import { RedisLua } from '../../infra/redis_lua.js'
 import { runMarker } from '../../infra/migration_runner.js'
 import { logger } from '../../common/logger.js'
 import { badRequest, forbidden, notFound, tooManyRequests } from '../../common/http_result.js'
-import { getApiKeyStatus, isApiKeyDeleted, isApiKeyExpired } from './apikey_status.js'
+import { getApiKeyStatus, isApiKeyDeleted } from './apikey_status.js'
 import { computeApiKeyCandidateHashes, looksLikeApiKeySecret, resolveApiKeyBySecret } from './apikey_lookup.js'
 
 export const CHANGE_HISTORY_MIGRATION_ID = 'apikey_change_history_global_v1'
@@ -34,6 +34,7 @@ export const VALID_CHANGE_HISTORY_SOURCES = Object.freeze([
   'quota_card',
   'payment_order',
   'expiration',
+  'self_renewal',
   'system',
 ])
 
@@ -1158,13 +1159,13 @@ export const queryCustomerQuotaHistory = async ({ apiKey, ip, page = 1, pageSize
     }
   }
 
+  // 只读额度变动流水：允许自然过期（未删除、未手动禁用）的 Key 自查历史
   const authorized = (key) =>
     Boolean(
       key?.id &&
       !isApiKeyDeleted(key) &&
       key.apiKey === matchedHash &&
-      (key.isActive === 'true' || key.isActive === true) &&
-      !isApiKeyExpired(key),
+      (key.isActive === 'true' || key.isActive === true),
     )
 
   if (!authorized(current)) {

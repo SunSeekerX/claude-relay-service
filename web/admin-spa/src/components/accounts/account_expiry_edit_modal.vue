@@ -18,10 +18,7 @@
               <i class="i-lucide-clock text-white" />
             </div>
             <div>
-              <h3 class="text-xl font-bold text-gray-900 dark:text-gray-100">修改到期时间</h3>
-              <p class="text-sm text-gray-600 dark:text-gray-400">
-                为 "{{ account.name || 'Account' }}" 设置新的到期时间
-              </p>
+              <h3 class="text-xl font-bold text-gray-900 dark:text-gray-100">修改到期时间 · {{ account.name || 'Account' }}</h3>
             </div>
           </div>
           <button

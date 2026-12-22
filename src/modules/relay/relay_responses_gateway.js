@@ -2,18 +2,23 @@ import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
 import { LIMITS } from '../../infra/redis_key.js'
 import { hasPermission } from '../../common/compat_permissions.js'
+import {
+  buildGatewayClientError,
+  ensureBilingualMessage,
+  extractSafeMessage,
+  extractUpstreamErrorCode,
+} from '../../common/client_error_builder.js'
 import { logger } from '../../common/logger.js'
 import { IncrementalSSEParser } from './relay_sse_parser.js'
 import {
   buildResponsesProviderRequest,
   ProviderResponsesState,
-  responsesConversionError
+  responsesConversionError,
 } from './relay_responses_conversion.js'
 
 const compactPrompt =
   'Summarize this conversation so another assistant can continue it. Preserve the user requests, decisions, facts, file paths, tool results, unresolved errors, and pending work. Return only a concise factual summary; do not execute tools or continue the task.'
-const sse = (events) =>
-  events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+const sse = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
 export const responsesContextScope = (req, provider) =>
   crypto
     .createHash('sha256')
@@ -29,9 +34,9 @@ export const responsesContextScope = (req, provider) =>
                 req.apiKey.claudeAccountId,
                 req.apiKey.claudeConsoleAccountId,
                 req.apiKey.bedrockAccountId,
-                req.apiKey.ccrAccountId
-              ])
-      ])
+                req.apiKey.ccrAccountId,
+              ]),
+      ]),
     )
     .digest('hex')
 
@@ -67,6 +72,11 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
       return
     }
     if (res.headersSent) {
+      const status = error.statusCode ?? error.status ?? 502
+      const bridgeMessage =
+        status < 500 && error?.message
+          ? ensureBilingualMessage(error.message, { statusCode: status, code: error.code ?? 'provider_bridge_error' })
+          : '跨协议桥接响应失败，请稍后重试 / Provider response failed, please retry later.'
       return originalEnd(
         sse([
           activeState.event('response.failed', {
@@ -78,29 +88,33 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
               status: 'failed',
               output: [],
               usage: activeState.usage,
-              error: { code: 'provider_bridge_error', message: 'Provider response failed' }
-            }
-          })
-        ])
+              error: { code: error.code ?? 'provider_bridge_error', message: bridgeMessage },
+            },
+          }),
+        ]),
       )
     }
-    return res.status(error.statusCode ?? error.status ?? 502).json({
-      error: {
-        type:
-          (error.statusCode ?? error.status ?? 502) < 500 ? 'invalid_request_error' : 'api_error',
-        code: error.code ?? 'provider_bridge_error',
-        message:
-          (error.statusCode ?? error.status ?? 502) < 500
-            ? error.message
-            : 'Provider response failed'
-      }
+    const status = error.statusCode ?? error.status ?? 502
+    const gatewayError = buildGatewayClientError({
+      req,
+      protocol: 'openai',
+      statusCode: status,
+      type: status < 500 ? 'invalid_request_error' : 'api_error',
+      code: error.code ?? 'provider_bridge_error',
+      message:
+        status < 500 && error?.message
+          ? error.message
+          : '跨协议桥接响应失败，请稍后重试 / Provider response failed, please retry later.',
     })
+    return res.status(gatewayError.statusCode).json(gatewayError.body)
   }
   try {
     if (!hasPermission(req.apiKey.permissions, provider)) {
       throw Object.assign(
-        new Error('This API key does not have permission for the target provider'),
-        { statusCode: 403 }
+        new Error(
+          `当前 API Key 无权访问目标渠道 (${provider}) / This API key does not have permission for the target provider (${provider}).`,
+        ),
+        { statusCode: 403, code: 'permission_denied' },
       )
     }
     const source = { ...originalBody }
@@ -125,14 +139,11 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
       if (!parent) {
         throw responsesConversionError(
           'Previous response is unavailable; resend the full input context',
-          'previous_response_not_found'
+          'previous_response_not_found',
         )
       }
     }
-    const delta =
-      typeof source.input === 'string'
-        ? [{ role: 'user', content: source.input }]
-        : (source.input ?? [])
+    const delta = typeof source.input === 'string' ? [{ role: 'user', content: source.input }] : (source.input ?? [])
     if (!Array.isArray(delta)) {
       throw responsesConversionError('input must be text or an array')
     }
@@ -140,14 +151,10 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
     if (source.tools === undefined && parent?.tools) {
       source.tools = parent.tools
     }
-    if (
-      source.store !== false &&
-      Buffer.byteLength(JSON.stringify(source)) > LIMITS.responsesContextBytes
-    ) {
-      throw Object.assign(
-        new Error('Responses context exceeds the storage budget; use store:false with full input'),
-        { statusCode: 413 }
-      )
+    if (source.store !== false && Buffer.byteLength(JSON.stringify(source)) > LIMITS.responsesContextBytes) {
+      throw Object.assign(new Error('Responses context exceeds the storage budget; use store:false with full input'), {
+        statusCode: 413,
+      })
     }
     const compact = /\/responses\/compact\/?$/.test(req.path)
     if (compact) {
@@ -164,10 +171,8 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
       const result = {
         statusCode: response.status === 'failed' ? 502 : 200,
         errorCode: response.error?.code ?? (incompleteReason ? 'response_incomplete' : null),
-        errorMessage:
-          response.error?.message ??
-          (incompleteReason ? `Response incomplete: ${incompleteReason}` : null),
-        protocolTerminal: `response.${response.status}`
+        errorMessage: response.error?.message ?? (incompleteReason ? `Response incomplete: ${incompleteReason}` : null),
+        protocolTerminal: `response.${response.status}`,
       }
       req._crsProtocolTerminal = result.protocolTerminal
       if (response.status !== 'completed') {
@@ -179,7 +184,7 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
           requestId: req.requestId,
           provider,
           error: state.error,
-          finishReason: state.stopReason
+          finishReason: state.stopReason,
         })
       }
       return result
@@ -195,10 +200,10 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
           nonStreamError = error
           state.error = {
             code: 'provider_conversion_error',
-            message: 'Provider response could not be converted'
+            message: 'Provider response could not be converted',
           }
           nonStreamResult = {
-            response: { status: 'failed', error: state.error, usage: state.usage }
+            response: { status: 'failed', error: state.error, usage: state.usage },
           }
         }
       }
@@ -219,9 +224,9 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
         state.id,
         {
           input: [...source.input, ...response.output],
-          ...(source.tools ? { tools: source.tools } : {})
+          ...(source.tools ? { tools: source.tools } : {}),
         },
-        settings.retentionHours
+        settings.retentionHours,
       )
     }
     const renderCompact = (response) => {
@@ -246,10 +251,10 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
             type: 'message',
             role: 'assistant',
             status: 'completed',
-            content: [{ type: 'output_text', text, annotations: [] }]
-          }
+            content: [{ type: 'output_text', text, annotations: [] }],
+          },
         ],
-        usage: response.usage
+        usage: response.usage,
       }
     }
     let writingJson = false
@@ -266,16 +271,20 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
       writingJson = true
       if (res.statusCode >= 400 || data?.error || data?.type === 'error') {
         restore()
-        if (res.statusCode < 400) {
-          res.statusCode = 502
-        }
-        return originalJson({
-          error: {
-            type: res.statusCode < 500 ? 'invalid_request_error' : 'api_error',
-            code: 'provider_request_failed',
-            message: 'Provider request failed'
-          }
-        })
+        const status = res.statusCode >= 400 ? res.statusCode : 502
+        res.statusCode = status
+        const safeMsg = extractSafeMessage(data)
+        const errCode = extractUpstreamErrorCode(data) || 'provider_request_failed'
+        return originalJson(
+          buildGatewayClientError({
+            req,
+            protocol: 'openai',
+            statusCode: status,
+            type: status === 429 ? 'rate_limit_error' : status < 500 ? 'invalid_request_error' : 'api_error',
+            code: errCode,
+            message: safeMsg || '跨协议上游请求失败，请稍后重试 / Provider request failed, please retry later.',
+          }).body,
+        )
       }
       const finish = async () => {
         if (!nonStreamResult) {
@@ -309,7 +318,7 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
           req._crsBridgeFailure = {
             statusCode: 502,
             errorCode: 'provider_conversion_error',
-            errorMessage: 'Provider output could not be converted'
+            errorMessage: 'Provider output could not be converted',
           }
           done?.()
           return true
@@ -329,8 +338,7 @@ export const relayResponsesViaProvider = async (req, res, { provider, handle }) 
           return res
         }
         ended = true
-        const done =
-          typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback
+        const done = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback
         const finish = async () => {
           if (!started) {
             started = true

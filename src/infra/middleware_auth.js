@@ -38,6 +38,8 @@ import { sendModelDiscovery } from '../modules/relay/relay_model_discovery.js'
 import { runWithRelayRoute } from '../modules/relay/relay_route_context.js'
 import { applyRouteModel } from '../modules/relay/relay_route_model.js'
 import { routeErrorBody } from '../modules/relay/relay_routing_errors.js'
+import { buildGatewayClientError, formatApiKeyAuthError } from '../common/client_error_builder.js'
+import { apiKeySelfRenewalSettingsService } from '../modules/apikey/apikey_self_renewal_settings_service.js'
 
 // 管理 JSON 面 vs 中转/运维面划分
 // 用 originalUrl（去 query）匹配前缀，避免子路由 req.path 变成相对路径导致误判
@@ -527,19 +529,29 @@ export const authenticateApiKey = async (req, res, next) => {
 
     if (!apiKey) {
       logger.security(`Missing API key attempt from ${req.ip || 'unknown'}`)
-      return res.status(401).json({
-        error: 'Missing API key',
-        message: 'Please provide an API key in the x-api-key, x-goog-api-key, or Authorization header',
-      })
+      const authError = formatApiKeyAuthError('Missing API key')
+      return res.status(authError.statusCode).json(
+        buildGatewayClientError({
+          req,
+          statusCode: authError.statusCode,
+          code: authError.code,
+          message: authError.message,
+        }).body,
+      )
     }
 
     // 基本API Key格式验证
     if (typeof apiKey !== 'string' || apiKey.length < 10 || apiKey.length > 512) {
       logger.security(`Invalid API key format from ${req.ip || 'unknown'}`)
-      return res.status(401).json({
-        error: 'Invalid API key format',
-        message: 'API key format is invalid',
-      })
+      const authError = formatApiKeyAuthError('Invalid API key format')
+      return res.status(authError.statusCode).json(
+        buildGatewayClientError({
+          req,
+          statusCode: authError.statusCode,
+          code: authError.code,
+          message: authError.message,
+        }).body,
+      )
     }
 
     // 验证API Key（带缓存优化）
@@ -548,10 +560,17 @@ export const authenticateApiKey = async (req, res, next) => {
     if (!validation.valid) {
       const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
       logger.security(`Invalid API key attempt: ${validation.error} from ${clientIP}`)
-      return res.status(401).json({
-        error: 'Invalid API key',
-        message: validation.error,
-      })
+      const selfRenewalEnabled =
+        validation.error === 'API key has expired' ? await apiKeySelfRenewalSettingsService.isEnabledSafe() : false
+      const authError = formatApiKeyAuthError(validation.error, { selfRenewalEnabled })
+      return res.status(authError.statusCode).json(
+        buildGatewayClientError({
+          req,
+          statusCode: authError.statusCode,
+          code: authError.code,
+          message: authError.message,
+        }).body,
+      )
     }
 
     const routeFormat = getRequestRouteFormat(req)
@@ -587,7 +606,13 @@ export const authenticateApiKey = async (req, res, next) => {
       const status = error.statusCode ?? 500
       return res
         .status(status)
-        .json(routeErrorBody(req, status, error.statusCode ? error.message : '调用入口配置不可用'))
+        .json(
+          routeErrorBody(
+            req,
+            status,
+            error.statusCode ? error.message : '调用入口配置不可用 / Entry route configuration is unavailable.',
+          ),
+        )
     }
 
     const tokenCountRequest = isTokenCountRequest(req)
@@ -596,9 +621,16 @@ export const authenticateApiKey = async (req, res, next) => {
         rejectResponsesBackground(req.body)
       } catch (error) {
         req._relayOpsCode = 'background'
-        return res.status(400).json({
-          error: { type: 'invalid_request_error', code: error.code, param: error.param, message: error.message },
-        })
+        return res.status(400).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 400,
+            type: 'invalid_request_error',
+            code: error.code,
+            param: error.param,
+            message: error.message,
+          }).body,
+        )
       }
     }
     const responsesTokenCount = /\/responses\/input_tokens\/?(?:\?.*)?$/.test(req.originalUrl ?? req.path ?? '')
@@ -628,12 +660,19 @@ export const authenticateApiKey = async (req, res, next) => {
         logger.security(
           `Client restriction failed for key: ${validation.keyData.id} (${validation.keyData.name}) from ${clientIP}`,
         )
-        return res.status(403).json({
-          error: 'Client not allowed',
-          message: 'Your client is not authorized to use this API key',
-          allowedClients: validation.keyData.allowedClients,
-          userAgent: validationResult.userAgent,
-        })
+        return res.status(403).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 403,
+            type: 'permission_error',
+            code: 'client_not_allowed',
+            message: '当前客户端无权使用此 API Key / Your client is not authorized to use this API key.',
+            extra: {
+              allowedClients: validation.keyData.allowedClients,
+              userAgent: validationResult.userAgent,
+            },
+          }).body,
+        )
       }
 
       if (validationResult.matchedClient === 'claude_code') {
@@ -675,12 +714,16 @@ export const authenticateApiKey = async (req, res, next) => {
               logger.api(
                 `Claude Code client validation failed (global: ${globalClaudeCodeOnly}, key: ${keyClaudeCodeOnly}) from ${clientIP}`,
               )
-              return res.status(403).json({
-                error: {
-                  type: 'client_validation_error',
-                  message: 'This endpoint only accepts requests from Claude Code CLI',
-                },
-              })
+              return res.status(403).json(
+                buildGatewayClientError({
+                  req,
+                  statusCode: 403,
+                  type: 'permission_error',
+                  code: 'client_validation_error',
+                  message:
+                    '该端点仅接受 Claude Code CLI 客户端请求 / This endpoint only accepts requests from Claude Code CLI.',
+                }).body,
+              )
             }
 
             logger.debug(`Claude Code client validated (global: ${globalClaudeCodeOnly}, key: ${keyClaudeCodeOnly})`)
@@ -700,10 +743,7 @@ export const authenticateApiKey = async (req, res, next) => {
           throw error
         }
         req._relayOpsCode = error.code
-        const payload = routeErrorBody(req, error.statusCode, error.message)
-        if (payload.error?.code === 'relay_route_error') {
-          payload.error.code = error.code
-        }
+        const payload = routeErrorBody(req, error.statusCode, error.message, error.code)
         return res.status(error.statusCode).json(payload)
       }
     }
@@ -796,12 +836,20 @@ export const authenticateApiKey = async (req, res, next) => {
           )
           // 建议客户端在短暂延迟后重试（并发场景下通常很快会有槽位释放）
           res.set('Retry-After', '1')
-          return res.status(429).json({
-            error: 'Concurrency limit exceeded',
-            message: `Too many concurrent requests. Limit: ${concurrencyLimit} concurrent requests`,
-            currentConcurrency: currentConcurrency - 1,
-            concurrencyLimit,
-          })
+          return res.status(429).json(
+            buildGatewayClientError({
+              req,
+              statusCode: 429,
+              type: 'rate_limit_error',
+              code: 'concurrency_limit_exceeded',
+              retryAfterSeconds: 1,
+              message: `并发请求数已达上限（上限 ${concurrencyLimit}），请稍后重试 / Too many concurrent requests (limit: ${concurrencyLimit}). Please retry later.`,
+              extra: {
+                currentConcurrency: currentConcurrency - 1,
+                concurrencyLimit,
+              },
+            }).body,
+          )
         }
 
         // 4. 计算最大排队数
@@ -834,18 +882,26 @@ export const authenticateApiKey = async (req, res, next) => {
           // 返回 429 + Retry-After，让客户端稍后重试
           const retryAfterSeconds = 30
           res.set('Retry-After', String(retryAfterSeconds))
-          return res.status(429).json({
-            error: 'Queue overloaded',
-            message: `Queue is overloaded. Estimated wait time (${overloadCheck.estimatedWaitMs}ms) exceeds threshold. Limit: ${concurrencyLimit} concurrent requests, queue: ${currentQueueCount}/${maxQueueSize}. Please retry later.`,
-            currentConcurrency: concurrencyLimit,
-            concurrencyLimit,
-            queueCount: currentQueueCount,
-            maxQueueSize,
-            estimatedWaitMs: overloadCheck.estimatedWaitMs,
-            timeoutMs: overloadCheck.timeoutMs,
-            queueTimeoutMs: queueConfig.concurrentRequestQueueTimeoutMs,
-            retryAfterSeconds,
-          })
+          return res.status(429).json(
+            buildGatewayClientError({
+              req,
+              statusCode: 429,
+              type: 'rate_limit_error',
+              code: 'queue_overloaded',
+              retryAfterSeconds,
+              message: `并发等待队列繁忙（预计等待 ${overloadCheck.estimatedWaitMs}ms，并发上限 ${concurrencyLimit}，队列 ${currentQueueCount}/${maxQueueSize}），请稍后重试 / Request queue is overloaded (estimated wait ${overloadCheck.estimatedWaitMs}ms, limit: ${concurrencyLimit}, queue: ${currentQueueCount}/${maxQueueSize}). Please retry later.`,
+              extra: {
+                currentConcurrency: concurrencyLimit,
+                concurrencyLimit,
+                queueCount: currentQueueCount,
+                maxQueueSize,
+                estimatedWaitMs: overloadCheck.estimatedWaitMs,
+                timeoutMs: overloadCheck.timeoutMs,
+                queueTimeoutMs: queueConfig.concurrentRequestQueueTimeoutMs,
+                retryAfterSeconds,
+              },
+            }).body,
+          )
         }
 
         // 5. 尝试进入排队（原子操作：先增加再检查，避免竞态条件）
@@ -868,16 +924,24 @@ export const authenticateApiKey = async (req, res, next) => {
             // 队列已满，建议客户端在排队超时时间后重试
             const retryAfterSeconds = Math.ceil(queueConfig.concurrentRequestQueueTimeoutMs / 1000)
             res.set('Retry-After', String(retryAfterSeconds))
-            return res.status(429).json({
-              error: 'Concurrency queue full',
-              message: `Too many requests waiting in queue. Limit: ${concurrencyLimit} concurrent requests, queue: ${newQueueCount - 1}/${maxQueueSize}, timeout: ${retryAfterSeconds}s`,
-              currentConcurrency: concurrencyLimit,
-              concurrencyLimit,
-              queueCount: newQueueCount - 1,
-              maxQueueSize,
-              queueTimeoutMs: queueConfig.concurrentRequestQueueTimeoutMs,
-              retryAfterSeconds,
-            })
+            return res.status(429).json(
+              buildGatewayClientError({
+                req,
+                statusCode: 429,
+                type: 'rate_limit_error',
+                code: 'concurrency_queue_full',
+                retryAfterSeconds,
+                message: `并发排队人数已满（并发上限 ${concurrencyLimit}，队列 ${newQueueCount - 1}/${maxQueueSize}），请稍后重试 / Concurrency wait queue is full (limit: ${concurrencyLimit}, queue: ${newQueueCount - 1}/${maxQueueSize}). Please retry later.`,
+                extra: {
+                  currentConcurrency: concurrencyLimit,
+                  concurrencyLimit,
+                  queueCount: newQueueCount - 1,
+                  maxQueueSize,
+                  queueTimeoutMs: queueConfig.concurrentRequestQueueTimeoutMs,
+                  retryAfterSeconds,
+                },
+              }).body,
+            )
           }
 
           // 6. 已成功进入排队，记录统计并开始等待槽位
@@ -939,10 +1003,16 @@ export const authenticateApiKey = async (req, res, next) => {
               logger.error(
                 `Redis error during queue wait for key: ${validation.keyData.id} (${validation.keyData.name})`,
               )
-              return res.status(503).json({
-                error: 'Service temporarily unavailable',
-                message: 'Failed to acquire concurrency slot due to internal error',
-              })
+              return res.status(503).json(
+                buildGatewayClientError({
+                  req,
+                  statusCode: 503,
+                  type: 'server_error',
+                  code: 'service_unavailable',
+                  message:
+                    '服务暂时不可用（并发槽位获取异常），请稍后重试 / Service temporarily unavailable while acquiring concurrency slot. Please retry later.',
+                }).body,
+              )
             }
             // 排队超时（使用 api 级别，与其他排队日志保持一致）
             logger.api(
@@ -957,16 +1027,24 @@ export const authenticateApiKey = async (req, res, next) => {
             const timeoutSeconds = Math.ceil(queueConfig.concurrentRequestQueueTimeoutMs / 1000)
             const retryAfterSeconds = Math.max(5, Math.min(30, Math.ceil(timeoutSeconds / 2)))
             res.set('Retry-After', String(retryAfterSeconds))
-            return res.status(429).json({
-              error: 'Queue timeout',
-              message: `Request timed out waiting for concurrency slot. Limit: ${concurrencyLimit} concurrent requests, maxQueue: ${maxQueueSize}, Queue timeout: ${timeoutSeconds}s, waited: ${slot.waitTimeMs}ms`,
-              currentConcurrency: concurrencyLimit,
-              concurrencyLimit,
-              maxQueueSize,
-              queueTimeoutMs: queueConfig.concurrentRequestQueueTimeoutMs,
-              waitTimeMs: slot.waitTimeMs,
-              retryAfterSeconds,
-            })
+            return res.status(429).json(
+              buildGatewayClientError({
+                req,
+                statusCode: 429,
+                type: 'rate_limit_error',
+                code: 'queue_timeout',
+                retryAfterSeconds,
+                message: `等待并发槽位超时（已等待 ${slot.waitTimeMs}ms，并发上限 ${concurrencyLimit}），请稍后重试 / Timed out waiting for concurrency slot (waited ${slot.waitTimeMs}ms, limit: ${concurrencyLimit}). Please retry later.`,
+                extra: {
+                  currentConcurrency: concurrencyLimit,
+                  concurrencyLimit,
+                  maxQueueSize,
+                  queueTimeoutMs: queueConfig.concurrentRequestQueueTimeoutMs,
+                  waitTimeMs: slot.waitTimeMs,
+                  retryAfterSeconds,
+                },
+              }).body,
+            )
           }
 
           // 8. 排队成功，slot.acquired 表示已在 waitForConcurrencySlot 中获取到槽位
@@ -1273,14 +1351,21 @@ export const authenticateApiKey = async (req, res, next) => {
           `Rate limit exceeded (requests) for key: ${validation.keyData.id} (${validation.keyData.name}), requests: ${currentRequests}/${rateLimitRequests}`,
         )
 
-        return res.status(429).json({
-          error: 'Rate limit exceeded',
-          message: `已达到请求次数限制 (${rateLimitRequests} 次)，将在 ${remainingMinutes} 分钟后重置`,
-          currentRequests,
-          requestLimit: rateLimitRequests,
-          resetAt: resetTime.toISOString(),
-          remainingMinutes,
-        })
+        return res.status(429).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 429,
+            type: 'rate_limit_error',
+            code: 'rate_limit_exceeded',
+            message: `已达到请求次数限制 (${rateLimitRequests} 次)，将在约 ${remainingMinutes} 分钟后重置 / Request rate limit (${rateLimitRequests} requests) reached, resets in ~${remainingMinutes} min.`,
+            extra: {
+              currentRequests,
+              requestLimit: rateLimitRequests,
+              resetAt: resetTime.toISOString(),
+              remainingMinutes,
+            },
+          }).body,
+        )
       }
 
       if (limitStatus === 2) {
@@ -1291,14 +1376,21 @@ export const authenticateApiKey = async (req, res, next) => {
           `Rate limit exceeded (tokens) for key: ${validation.keyData.id} (${validation.keyData.name}), tokens: ${currentTokens}/${tokenLimit}`,
         )
 
-        return res.status(429).json({
-          error: 'Rate limit exceeded',
-          message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在 ${remainingMinutes} 分钟后重置`,
-          currentTokens,
-          tokenLimit,
-          resetAt: resetTime.toISOString(),
-          remainingMinutes,
-        })
+        return res.status(429).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 429,
+            type: 'rate_limit_error',
+            code: 'rate_limit_exceeded',
+            message: `已达到 Token 使用限制 (${tokenLimit} tokens)，将在约 ${remainingMinutes} 分钟后重置 / Token usage limit (${tokenLimit} tokens) reached, resets in ~${remainingMinutes} min.`,
+            extra: {
+              currentTokens,
+              tokenLimit,
+              resetAt: resetTime.toISOString(),
+              remainingMinutes,
+            },
+          }).body,
+        )
       }
 
       if (limitStatus === 3) {
@@ -1311,14 +1403,21 @@ export const authenticateApiKey = async (req, res, next) => {
           }), cost: $${currentCost.toFixed(2)}/$${rateLimitCost}`,
         )
 
-        return res.status(429).json({
-          error: 'Rate limit exceeded',
-          message: `已达到费用限制 ($${rateLimitCost})，将在 ${remainingMinutes} 分钟后重置`,
-          currentCost,
-          costLimit: rateLimitCost,
-          resetAt: resetTime.toISOString(),
-          remainingMinutes,
-        })
+        return res.status(429).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 429,
+            type: 'rate_limit_error',
+            code: 'rate_limit_exceeded',
+            message: `已达到窗口费用限制 ($${rateLimitCost})，将在约 ${remainingMinutes} 分钟后重置 / Window cost limit ($${rateLimitCost}) reached, resets in ~${remainingMinutes} min.`,
+            extra: {
+              currentCost,
+              costLimit: rateLimitCost,
+              resetAt: resetTime.toISOString(),
+              remainingMinutes,
+            },
+          }).body,
+        )
       }
 
       // 增加请求计数（Lua 路径已原子 INCR）
@@ -1349,14 +1448,16 @@ export const authenticateApiKey = async (req, res, next) => {
       const prepaidBalance = await balanceLedger.get(validation.keyData.id)
       if (prepaidBalance <= 0) {
         logger.security(`Prepaid balance exhausted for key: ${validation.keyData.id}`)
-        return res.status(402).json({
-          error: {
+        return res.status(402).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 402,
             type: 'insufficient_quota',
-            message: '预付费余额不足，请充值',
             code: 'prepaid_balance_exhausted',
-          },
-          balance: prepaidBalance,
-        })
+            message: '预付费余额已用尽，请先充值 / Prepaid balance exhausted. Please recharge.',
+            extra: { balance: prepaidBalance },
+          }).body,
+        )
       }
     }
 
@@ -1373,16 +1474,20 @@ export const authenticateApiKey = async (req, res, next) => {
         )
 
         // 使用 402 Payment Required 而非 429，避免客户端自动重试
-        return res.status(402).json({
-          error: {
+        return res.status(402).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 402,
             type: 'insufficient_quota',
-            message: `已达到每日费用限制 ($${dailyCostLimit})`,
             code: 'daily_cost_limit_exceeded',
-          },
-          currentCost: dailyCost,
-          costLimit: dailyCostLimit,
-          resetAt: new Date(new Date().setHours(24, 0, 0, 0)).toISOString(),
-        })
+            message: `已达到每日费用限制 ($${dailyCostLimit}) / Daily cost limit ($${dailyCostLimit}) exceeded.`,
+            extra: {
+              currentCost: dailyCost,
+              costLimit: dailyCostLimit,
+              resetAt: new Date(new Date().setHours(24, 0, 0, 0)).toISOString(),
+            },
+          }).body,
+        )
       }
 
       // 记录当前费用使用情况
@@ -1406,15 +1511,19 @@ export const authenticateApiKey = async (req, res, next) => {
         )
 
         // 使用 402 Payment Required 而非 429，避免客户端自动重试
-        return res.status(402).json({
-          error: {
+        return res.status(402).json(
+          buildGatewayClientError({
+            req,
+            statusCode: 402,
             type: 'insufficient_quota',
-            message: `已达到总费用限制 ($${totalCostLimit})`,
             code: 'total_cost_limit_exceeded',
-          },
-          currentCost: totalCost,
-          costLimit: totalCostLimit,
-        })
+            message: `已达到总费用限制 ($${totalCostLimit}) / Total cost limit ($${totalCostLimit}) exceeded.`,
+            extra: {
+              currentCost: totalCost,
+              costLimit: totalCostLimit,
+            },
+          }).body,
+        )
       }
 
       logger.debug(
@@ -1448,16 +1557,20 @@ export const authenticateApiKey = async (req, res, next) => {
           const resetDate = redis.getNextResetTime(resetDay, resetHour)
 
           // 使用 402 Payment Required 而非 429，避免客户端自动重试
-          return res.status(402).json({
-            error: {
+          return res.status(402).json(
+            buildGatewayClientError({
+              req,
+              statusCode: 402,
               type: 'insufficient_quota',
-              message: `已达到 Claude 模型周费用限制 ($${weeklyOpusCostLimit})`,
               code: 'weekly_opus_cost_limit_exceeded',
-            },
-            currentCost: weeklyOpusCost,
-            costLimit: weeklyOpusCostLimit,
-            resetAt: resetDate.toISOString(),
-          })
+              message: `已达到 Claude 模型周费用限制 ($${weeklyOpusCostLimit}) / Weekly Claude model cost limit ($${weeklyOpusCostLimit}) exceeded.`,
+              extra: {
+                currentCost: weeklyOpusCost,
+                costLimit: weeklyOpusCostLimit,
+                resetAt: resetDate.toISOString(),
+              },
+            }).body,
+          )
         }
 
         // 记录当前 Claude 费用使用情况
@@ -1564,10 +1677,15 @@ export const authenticateApiKey = async (req, res, next) => {
       url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
     })
 
-    return res.status(500).json({
-      error: 'Authentication error',
-      message: 'Internal server error during authentication',
-    })
+    return res.status(500).json(
+      buildGatewayClientError({
+        req,
+        statusCode: 500,
+        type: 'server_error',
+        code: 'authentication_internal_error',
+        message: '认证过程发生内部错误，请稍后重试 / Internal server error during authentication. Please retry later.',
+      }).body,
+    )
   } finally {
     finishRequestTiming(req, 'authentication')
     if (authErrored && typeof concurrencyCleanup === 'function') {
@@ -1662,19 +1780,19 @@ export const authenticateUser = async (req, res, next) => {
   const startTime = Date.now()
 
   try {
-    // 安全提取用户session token，支持多种方式
+    // 优先读取显式用户令牌 x-user-token / userToken cookie，避免同浏览器登录管理后台时被管理员 Authorization 头覆盖
     const sessionToken =
-      req.headers['authorization']?.replace(/^Bearer\s+/i, '') || req.cookies?.userToken || req.headers['x-user-token']
+      req.headers['x-user-token'] || req.cookies?.userToken || req.headers['authorization']?.replace(/^Bearer\s+/i, '')
 
     if (!sessionToken) {
       logger.security(`Missing user session token attempt from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, 'Please login to access this resource')
+      return sendAuthFail(res, 401, '请先登录用户账号 / Please sign in to access this resource.')
     }
 
     // 基本token格式验证
     if (typeof sessionToken !== 'string' || sessionToken.length < 32 || sessionToken.length > 128) {
       logger.security(`Invalid user session token format from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, 'Session token format is invalid')
+      return sendAuthFail(res, 401, '登录会话凭证格式无效 / Session token format is invalid.')
     }
 
     // 验证用户会话
@@ -1682,7 +1800,7 @@ export const authenticateUser = async (req, res, next) => {
 
     if (!sessionValidation) {
       logger.security(`Invalid user session token attempt from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, 'Invalid or expired user session')
+      return sendAuthFail(res, 401, '登录会话无效或已过期，请重新登录 / Invalid or expired user session.')
     }
 
     const { session, user } = sessionValidation
@@ -1690,7 +1808,11 @@ export const authenticateUser = async (req, res, next) => {
     // 检查用户是否被禁用
     if (!user.isActive) {
       logger.security(`Disabled user login attempt: ${user.username} from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 403, 'Your account has been disabled. Please contact administrator.')
+      return sendAuthFail(
+        res,
+        403,
+        '您的用户账号已被停用，请联系管理员 / Your account has been disabled. Please contact administrator.',
+      )
     }
 
     // 设置用户信息（只包含必要信息）
@@ -1719,7 +1841,11 @@ export const authenticateUser = async (req, res, next) => {
       url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
     })
 
-    return sendAuthFail(res, 500, 'Internal server error during user authentication')
+    return sendAuthFail(
+      res,
+      500,
+      '用户认证服务内部错误，请稍后重试 / Internal server error during user authentication.',
+    )
   }
 }
 
@@ -2298,55 +2424,72 @@ export const errorHandler = (error, req, res, _next) => {
 
   res.setHeader('X-Request-ID', requestId)
 
-  // 管理 JSON 面：统一 { code, msg, requestId }
+  // 管理 JSON 面：统一 { code, msg, requestId }；/admin 与 /web 保持中文，公开与用户面使用中英双语
   if (management) {
+    const requestPath = stripQuery(req?.originalUrl || req?.url || '')
+    const adminSurface = requestPath.startsWith('/admin') || requestPath.startsWith('/web')
     let msg
     if (statusCode === 400 && (error?.name === 'SyntaxError' || error?.type === 'entity.parse.failed')) {
-      msg = '请求格式错误'
+      msg = adminSurface ? '请求格式错误' : '请求体 JSON 格式错误 / Invalid JSON request body.'
     } else if (statusCode < 500) {
-      msg = error?.message || '请求失败'
+      const raw = error?.message || (adminSurface ? '请求失败' : '请求失败 / Request failed.')
+      msg = adminSurface
+        ? raw
+        : buildGatewayClientError({ statusCode, protocol: 'openai', message: raw }).body.error.message
     } else if (isDevelopment && error?.message) {
       msg = error.message
     } else {
-      msg = '服务器内部错误'
+      msg = adminSurface ? '服务器内部错误' : '服务器内部错误，请稍后重试 / Internal server error, please retry later.'
     }
-    return sendError(res, error, { msg, requestId, fallbackStatus: statusCode })
+    return sendError(res, error, {
+      msg,
+      requestId,
+      fallbackStatus: statusCode,
+      ...(!adminSurface
+        ? { serverMsg: '服务器内部错误，请稍后重试 / Internal server error, please retry later.' }
+        : {}),
+    })
   }
 
-  // 非管理面（中转/webhook/health 等）：保持旧形，禁止套 code/msg 管理信封
-  let errorMessage = 'Internal Server Error'
-  let userMessage = 'Something went wrong'
+  // 非管理面（中转协议等）：按入站协议输出标准嵌套 error 信封 + 中英双语文案
+  let code = 'internal_server_error'
+  let userMessage = '服务器内部错误，请稍后重试 / Something went wrong. Please retry later.'
   if (statusCode === 400) {
-    errorMessage = 'Bad Request'
-    userMessage =
-      error?.name === 'SyntaxError' || error?.type === 'entity.parse.failed'
-        ? 'Invalid JSON body'
-        : error?.message || 'Invalid request'
+    const isJsonSyntax = error?.name === 'SyntaxError' || error?.type === 'entity.parse.failed'
+    code = isJsonSyntax ? 'invalid_json' : error?.code || 'invalid_request_error'
+    userMessage = isJsonSyntax
+      ? '请求体 JSON 格式无效 / Invalid JSON body.'
+      : error?.message || '请求参数无效 / Invalid request.'
   } else if (statusCode === 413) {
-    errorMessage = 'Payload Too Large'
-    userMessage = 'Request body size exceeds limit'
+    code = 'payload_too_large'
+    userMessage = '请求体大小超出限制 / Request body size exceeds limit.'
   } else if (statusCode === 408) {
-    errorMessage = 'Request Timeout'
-    userMessage = 'Request took too long to process'
+    code = 'request_timeout'
+    userMessage = '请求处理超时，请稍后重试 / Request took too long to process.'
   } else if (statusCode === 503) {
-    errorMessage = 'Service Unavailable'
-    userMessage = 'Service temporarily unavailable'
+    code = 'service_unavailable'
+    userMessage = '服务暂时不可用，请稍后重试 / Service temporarily unavailable, please retry later.'
   } else if (isDevelopment && error?.message) {
     userMessage = error.message
   }
 
-  const errorResponse = {
-    error: errorMessage,
-    message: isDevelopment && error?.message ? error.message : userMessage,
+  const extra = {
     requestId,
     timestamp: new Date().toISOString(),
   }
   if (isDevelopment) {
-    errorResponse.stack = error?.stack
-    errorResponse.url = httpAccessLog.sanitizeUrlForLog(req.originalUrl)
-    errorResponse.method = req.method
+    extra.stack = error?.stack
+    extra.url = httpAccessLog.sanitizeUrlForLog(req.originalUrl)
+    extra.method = req.method
   }
-  return res.status(statusCode).json(errorResponse)
+  const gatewayError = buildGatewayClientError({
+    req,
+    statusCode,
+    code,
+    message: isDevelopment && error?.message ? error.message : userMessage,
+    extra,
+  })
+  return res.status(gatewayError.statusCode).json(gatewayError.body)
 }
 
 // 全局速率限制中间件（延迟初始化）
@@ -2431,13 +2574,25 @@ export const requestSizeLimit = (req, res, next) => {
   if (contentLength > maxSize) {
     logger.security(`Request too large: ${contentLength} bytes from ${req.ip}`)
     if (isManagementJsonPath(req)) {
-      return sendAuthFail(res, 413, 'Request body size exceeds limit')
+      const requestPath = stripQuery(req?.originalUrl || req?.url || '')
+      const adminSurface = requestPath.startsWith('/admin') || requestPath.startsWith('/web')
+      return sendAuthFail(
+        res,
+        413,
+        adminSurface
+          ? `请求体大小超出限制（上限 ${MAX_SIZE_MB}MB）`
+          : `请求体大小超出限制（上限 ${MAX_SIZE_MB}MB） / Request body size exceeds limit (${MAX_SIZE_MB}MB).`,
+      )
     }
-    return res.status(413).json({
-      error: 'Payload Too Large',
-      message: 'Request body size exceeds limit',
-      limit: `${MAX_SIZE_MB}MB`,
-    })
+    return res.status(413).json(
+      buildGatewayClientError({
+        req,
+        statusCode: 413,
+        code: 'payload_too_large',
+        message: `请求体大小超出限制（上限 ${MAX_SIZE_MB}MB） / Request body size exceeds limit (${MAX_SIZE_MB}MB).`,
+        extra: { limit: `${MAX_SIZE_MB}MB` },
+      }).body,
+    )
   }
 
   return next()

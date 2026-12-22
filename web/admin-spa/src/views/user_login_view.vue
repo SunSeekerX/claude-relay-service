@@ -19,9 +19,6 @@
         <h2 class="mt-3 text-center text-xl font-extrabold text-gray-900 dark:text-white">
           用户登录
         </h2>
-        <p class="mt-1 text-center text-sm text-gray-600 dark:text-gray-400">
-          登录您的账号以管理 API Key 与用量统计
-        </p>
       </div>
 
       <div class="rounded-xl border border-gray-200 bg-white px-4 py-5 shadow dark:border-gray-700 dark:bg-gray-800 dark:shadow-xl sm:px-5">

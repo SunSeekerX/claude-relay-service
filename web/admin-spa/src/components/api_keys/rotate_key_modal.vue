@@ -1,19 +1,15 @@
 <template>
   <button
     v-if="mode === 'key' && (apiKey || pending)"
-    class="btn btn-secondary px-3 py-2 text-sm"
+    class="btn btn-secondary px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+    :disabled="disabled && !pending"
+    :title="disabled && !pending ? disabledTitle : ''"
     type="button"
     @click="open()"
   >
     {{ pending ? '恢复换 Key 结果' : '更换 Key' }}
   </button>
-  <AppDialog
-    :closable="!busy"
-    :model-value="visible"
-    size="lg"
-    title="更换 API Key"
-    @close="close"
-  >
+  <AppDialog :closable="!busy" :model-value="visible" size="lg" title="更换 API Key" @close="close">
     <div class="space-y-3 text-sm text-gray-700 dark:text-gray-200">
       <template v-if="newKey">
         <div
@@ -29,11 +25,7 @@
         >
           <div class="mb-2 flex items-center justify-between gap-2">
             <span class="text-sm font-medium text-gray-600 dark:text-gray-300">新的 API Key</span>
-            <button
-              class="btn btn-primary h-8 px-3 text-sm"
-              type="button"
-              @click="copyNewKey"
-            >
+            <button class="btn btn-primary h-8 px-3 text-sm" type="button" @click="copyNewKey">
               <i :class="copied ? 'i-lucide-check mr-1.5' : 'i-lucide-copy mr-1.5'" />
               {{ copied ? '已复制' : '复制新 Key' }}
             </button>
@@ -73,7 +65,10 @@
         <p v-if="mode === 'key'" class="text-gray-500 dark:text-gray-400">
           账号所属 Key 请登录账号管理页进行操作。
         </p>
-        <p v-if="error" class="rounded-lg bg-red-50 px-3 py-2 text-red-600 dark:bg-red-900/20 dark:text-red-400">
+        <p
+          v-if="error"
+          class="rounded-lg bg-red-50 px-3 py-2 text-red-600 dark:bg-red-900/20 dark:text-red-400"
+        >
           {{ error }}
         </p>
       </template>
@@ -98,7 +93,9 @@ import { isOk, msgOf } from '@/libs/http_envelope'
 
 const props = defineProps({
   mode: { type: String, default: 'key' },
-  apiKey: { type: String, default: '' }
+  apiKey: { type: String, default: '' },
+  disabled: { type: Boolean, default: false },
+  disabledTitle: { type: String, default: '' }
 })
 const emit = defineEmits(['rotated'])
 

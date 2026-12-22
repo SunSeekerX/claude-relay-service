@@ -18,7 +18,12 @@ import { config } from '../../../config/config.js'
 import crypto from 'node:crypto'
 import { LRUCache } from '../../common/lru_cache.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
-import { buildClientError, extractSafeMessage, summarizeErrorForLog } from '../../common/client_error_builder.js'
+import {
+  buildClientError,
+  extractSafeMessage,
+  summarizeErrorForLog,
+  bilingualizeResponsesSseFrame,
+} from '../../common/client_error_builder.js'
 import { sanitizeOpenAICapacityShedForClient, rewriteCapacityShedSseFrame } from './relay_openai_capacity_shed.js'
 import { applyOpenAIServiceTierAlias } from './relay_openai_compact_v2.js'
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
@@ -492,7 +497,7 @@ class OpenAIResponsesRelayService {
         res.setHeader('Retry-After', '1')
         return res.status(429).json({
           error: {
-            message: 'Concurrent request limit reached, please retry later',
+            message: '并发请求数已达上限，请稍后重试 / Concurrent request limit reached, please retry later.',
             type: 'rate_limit_error',
             code: 'rate_limit_exceeded',
             param: null,
@@ -686,7 +691,7 @@ class OpenAIResponsesRelayService {
       const event = parseSSEEvent(frame)
       observeEvents([event])
       if (!clientGone && !res.destroyed) {
-        const rewritten = rewriteCapacityShedSseFrame(frame)
+        const rewritten = bilingualizeResponsesSseFrame(rewriteCapacityShedSseFrame(frame))
         const writable = writeParsedSSEFrame(req, res, rewritten, event)
         if (rewritten.includes('"error"') || rewritten.includes('server_error')) {
           res._responseBody = res._responseBody || copyLogSnippet(rewritten)
@@ -738,7 +743,8 @@ class OpenAIResponsesRelayService {
       const resetSeconds = Number(rateLimitErrorData?.resets_in_seconds)
       const rateLimitResetsInSeconds = Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds : null
       if (!hadTerminal && result.clientError && !clientGone && !res.destroyed) {
-        if (!res.write(`data: ${JSON.stringify(result.clientError)}\n\n`)) {
+        const prefix = result.clientError.type === 'response.failed' ? 'event: response.failed\n' : ''
+        if (!res.write(`${prefix}data: ${JSON.stringify(result.clientError)}\n\n`)) {
           clientGone ||= !(await backpressure.waitForDrain())
         }
       }

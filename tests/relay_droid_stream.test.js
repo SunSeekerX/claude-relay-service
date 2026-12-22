@@ -12,13 +12,14 @@ import { buildClientError } from '../src/common/client_error_builder.js'
 import { createRequestDetailMeta, resolveOpenAIServiceTier } from '../src/modules/relay/relay_request_detail_helper.js'
 
 test.each([
-  ['comm', true],
-  ['openai', true],
-  ['anthropic', true],
-  ['openai', false],
+  ['comm', true, null],
+  ['openai', true, null],
+  ['anthropic', true, null],
+  ['openai', false, null],
+  ['openai', false, { type: 'error', code: 'rate_limit_exceeded', message: 'Slow down' }],
 ])(
   'Droid %s reads fragmented native SSE once and preserves its real terminal (complete=%s)',
-  async (dialect, complete) => {
+  async (dialect, complete, failure) => {
     let events
     if (dialect === 'anthropic') {
       events = [
@@ -57,7 +58,8 @@ test.each([
     )
     const start = source.indexOf('  async _handleStreamRequest(')
     const method = source.slice(start, source.indexOf('  async _recordUsageFromStreamData(', start))
-    const upstream = Readable.from([...wire].map((byte) => Buffer.from([byte])))
+    const input = failure ? Buffer.concat([wire, Buffer.from(`data: ${JSON.stringify(failure)}\n\n`)]) : wire
+    const upstream = Readable.from([...input].map((byte) => Buffer.from([byte])))
     upstream.statusCode = 200
     upstream.complete = true
     const service = new vm.Script(`({${method}})`).runInNewContext({
@@ -104,7 +106,14 @@ test.each([
       { model: 'test', ...(dialect !== 'anthropic' ? { service_tier: 'priority' } : {}) },
       dialect,
     )
-    expect(result.statusCode).toBe(complete ? 200 : 502)
+    expect(result.statusCode).toBe(failure ? 429 : complete ? 200 : 502)
+    if (failure) {
+      const terminal = Buffer.concat(chunks).subarray(wire.length).toString()
+      const [event] = new IncrementalSSEParser().feed(terminal)
+      expect(event.data.type).toBe('response.failed')
+      expect(event.data.response.error.code).toBe(failure.code)
+      expect(event.data.response.error.message).toContain(' / ')
+    }
     expect(service._recordUsageFromStreamData).toHaveBeenCalledTimes(1)
     expect(service._recordUsageFromStreamData.mock.calls[0][5]).toBe(dialect)
     expect(Buffer.concat(chunks).subarray(0, wire.length).equals(wire)).toBe(true)

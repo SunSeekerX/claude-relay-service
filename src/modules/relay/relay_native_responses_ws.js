@@ -7,7 +7,12 @@ import {
 import { createWsFrameSniffer, parseWsClientMessage } from '../../common/gateway_ws_frame_sniffer.js'
 import { connectWebSocketUpstream } from '../../common/gateway_ws_upstream.js'
 import { authenticateApiKeyForUpgrade } from '../../common/gateway_ws_api_key_auth.js'
-import { buildClientError, buildWebSocketClientError, summarizeErrorForLog } from '../../common/client_error_builder.js'
+import {
+  buildClientError,
+  buildWebSocketClientError,
+  summarizeErrorForLog,
+  writeHttpUpgradeError,
+} from '../../common/client_error_builder.js'
 import { logger } from '../../common/logger.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { createResponsesWsBilling } from './relay_responses_ws_billing.js'
@@ -35,7 +40,12 @@ export const handleNativeResponsesWebSocket = async (
     acquireConcurrency: false,
   })
   if (!auth.ok) {
-    socket.end(`HTTP/1.1 ${auth.status} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+    writeHttpUpgradeError(socket, {
+      req,
+      statusCode: auth.status,
+      code: auth.code,
+      message: auth.message,
+    })
     return
   }
   let account = null
@@ -88,9 +98,14 @@ export const handleNativeResponsesWebSocket = async (
     if (error || incomplete) {
       sendError(
         error ??
-          Object.assign(new Error('Upstream closed before a terminal response event'), {
-            code: 'upstream_stream_incomplete',
-          }),
+          Object.assign(
+            new Error(
+              '上游连接在收到终止响应事件前提前关闭，请重试 / Upstream closed before a terminal response event.',
+            ),
+            {
+              code: 'upstream_stream_incomplete',
+            },
+          ),
       )
     }
     close(error).catch((closeError) => logger.error(`${label} WebSocket close failed`, closeError))

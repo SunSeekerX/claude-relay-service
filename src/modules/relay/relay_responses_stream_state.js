@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { buildClientError, extractSafeMessage, extractUpstreamErrorCode } from '../../common/client_error_builder.js'
 
 const TERMINAL_EVENTS = new Set([
@@ -45,6 +46,9 @@ export class ResponsesStreamState {
   constructor({ model = null, protocol = 'responses' } = {}) {
     this.model = model
     this.protocol = protocol
+    this.responseId = null
+    this.createdAt = null
+    this.sequenceNumber = -1
     this.usage = null
     this.serviceTier = null
     this.terminalType = null
@@ -58,7 +62,16 @@ export class ResponsesStreamState {
     if (!event || typeof event !== 'object' || this.terminalType) {
       return
     }
+    if (Number.isInteger(event.sequence_number) && event.sequence_number > this.sequenceNumber) {
+      this.sequenceNumber = event.sequence_number
+    }
     const response = event.response ?? event
+    if (typeof response.id === 'string' && response.id) {
+      this.responseId = response.id
+    }
+    if (Number.isInteger(response.created_at) && response.created_at > 0) {
+      this.createdAt = response.created_at
+    }
     if (typeof response.model === 'string' && response.model) {
       this.model = response.model
     }
@@ -73,7 +86,7 @@ export class ResponsesStreamState {
         (choice) => choice.finish_reason !== null && choice.finish_reason !== undefined,
       )
     }
-    const upstreamError = event.response?.error ?? event.error
+    const upstreamError = event.response?.error ?? event.error ?? (event.type === 'error' ? event : null)
     if (upstreamError) {
       this.error = typeof upstreamError === 'object' ? upstreamError : { message: String(upstreamError) }
     }
@@ -93,8 +106,8 @@ export class ResponsesStreamState {
         this.error = {
           code: transportError ? 'upstream_stream_error' : 'upstream_stream_incomplete',
           message: transportError
-            ? 'Upstream stream ended with a transport error'
-            : 'Upstream stream ended before a terminal response event',
+            ? '上游流式连接异常中断，请重试 / Upstream stream ended with a transport error.'
+            : '上游流式响应未完整结束，请重试 / Upstream stream ended before a terminal response event.',
         }
       }
     }
@@ -108,24 +121,45 @@ export class ResponsesStreamState {
     }
     if (this.terminalType === 'response.incomplete') {
       const limited = ['max_output_tokens', 'max_tokens', 'steered', 'interrupted'].includes(this.incompleteReason)
+      const reason = extractSafeMessage(String(this.incompleteReason ?? 'unknown'))
       return {
         statusCode: limited ? 200 : 502,
         errorCode: 'response_incomplete',
-        errorMessage: `Response incomplete: ${extractSafeMessage(String(this.incompleteReason ?? 'unknown'))}`,
+        errorMessage: `响应未完整结束 (${reason}) / Response incomplete: ${reason}`,
         clientError: null,
       }
     }
     const statusCode = isResponsesRateLimitError(this.error) ? 429 : 502
+    const errorCode = extractUpstreamErrorCode({ error: this.error }) || 'response_failed'
     const clientError = buildClientError({
       statusCode,
       protocol: 'openai',
       upstreamBody: { error: this.error },
     })
+    const wireError =
+      this.protocol === 'chat'
+        ? clientError.body
+        : {
+            type: 'response.failed',
+            sequence_number: this.sequenceNumber + 1,
+            response: {
+              id: this.responseId || `resp_${crypto.randomUUID().replace(/-/g, '')}`,
+              object: 'response',
+              created_at: this.createdAt ?? Math.floor(Date.now() / 1000),
+              ...(this.model ? { model: this.model } : {}),
+              status: 'failed',
+              output: [],
+              error: {
+                code: errorCode === 'response_failed' ? clientError.body.error.code || 'server_error' : errorCode,
+                message: clientError.body.error.message,
+              },
+            },
+          }
     return {
       statusCode,
-      errorCode: extractUpstreamErrorCode({ error: this.error }) || 'response_failed',
-      errorMessage: extractSafeMessage({ error: this.error }) || 'Upstream response failed',
-      clientError: clientError.body,
+      errorCode,
+      errorMessage: extractSafeMessage({ error: this.error }) || clientError.body.error.message,
+      clientError: wireError,
     }
   }
 }

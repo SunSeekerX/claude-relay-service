@@ -256,7 +256,13 @@ export const config = {
     timeoutTtlSeconds: parseInt(env.UPSTREAM_ERROR_TIMEOUT_TTL_SECONDS) || 300, // 504超时暂停秒数
     // 上游 retry-after 派生的暂停时长上限（秒）。周级限额的 retry-after 可达数天，
     // 若不钳制会把账号整整下线数天。长时限额应由账号级/模型级限流桶承担。
-    maxCustomTtlSeconds: parseInt(env.UPSTREAM_ERROR_MAX_CUSTOM_TTL_SECONDS) || 1800
+    maxCustomTtlSeconds: parseInt(env.UPSTREAM_ERROR_MAX_CUSTOM_TTL_SECONDS) || 1800,
+    // DEC_20261217_123148 错误历史默认单账户 500 条/全局 1000 条/TTL 3 天，正文截断 4KB/头 2KB
+    errorHistoryMaxEntries: parseInt(env.ERROR_HISTORY_MAX_ENTRIES) || 500,
+    errorHistoryTtlDays: parseInt(env.ERROR_HISTORY_TTL_DAYS) || 3,
+    errorHistoryRequestBodyMaxBytes: parseInt(env.ERROR_HISTORY_REQUEST_BODY_MAX) || 4096,
+    errorHistoryResponseBodyMaxBytes: parseInt(env.ERROR_HISTORY_RESPONSE_BODY_MAX) || 4096,
+    errorHistoryHeadersMaxBytes: parseInt(env.ERROR_HISTORY_HEADERS_MAX) || 2048
   }
 }
 

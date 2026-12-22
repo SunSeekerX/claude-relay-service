@@ -3,6 +3,8 @@ import { ldapService } from './user_ldap_service.js'
 import { userService } from './user_service.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { queryCustomerCredentialHistory } from '../apikey/apikey_credential_history.js'
+import { selfRenewApiKey, buildPublicSelfRenewalStatus } from '../apikey/apikey_self_renewal_service.js'
+import { apiKeySelfRenewalSettingsService } from '../apikey/apikey_self_renewal_settings_service.js'
 import { logger } from '../../common/logger.js'
 import { config } from '../../../config/config.js'
 import { inputValidator } from '../../common/input_validator.js'
@@ -48,6 +50,22 @@ router.post(
       ip: req.ip,
     })
   }),
+)
+
+router.post(
+  '/api-keys/:keyId/self-renew',
+  authenticateUser,
+  asyncRoute('自助续期失败', (req) =>
+    selfRenewApiKey({
+      keyId: req.params.keyId,
+      actor: {
+        kind: 'user',
+        id: req.user.id,
+        name: req.user.username,
+        ip: req.ip,
+      },
+    }),
+  ),
 )
 
 // 配置登录速率限制
@@ -227,7 +245,12 @@ router.get(
   authenticateUser,
   asyncRoute('Failed to retrieve API keys', async (req) => {
     const { includeDeleted = 'false' } = req.query
-    const apiKeys = await apiKeyService.getUserApiKeys(req.user.id, includeDeleted === 'true')
+    const [apiKeys, selfRenewalSettings] = await Promise.all([
+      apiKeyService.getUserApiKeys(req.user.id, includeDeleted === 'true'),
+      apiKeySelfRenewalSettingsService
+        .getSettings()
+        .catch(() => ({ enabled: false, renewalDays: 30, cooldownDays: 7, maxExpiryDays: 90 })),
+    ])
 
     // 移除敏感信息并格式化usage数据
     const safeApiKeys = apiKeys.map((key) => {
@@ -261,6 +284,8 @@ router.get(
         createdAt: key.createdAt,
         lastUsedAt: key.lastUsedAt,
         expiresAt: key.expiresAt,
+        lastSelfRenewalAt: key.lastSelfRenewalAt || null,
+        selfRenewal: buildPublicSelfRenewalStatus(key, selfRenewalSettings, { forLoggedInOwner: true }),
         usage: flatUsage,
         dailyCost: key.dailyCost,
         dailyCostLimit: key.dailyCostLimit,
@@ -279,6 +304,7 @@ router.get(
     return {
       apiKeys: safeApiKeys,
       total: safeApiKeys.length,
+      selfRenewalSettings,
     }
   }),
 )

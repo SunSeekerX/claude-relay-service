@@ -22,9 +22,6 @@
               <h3 class="truncate text-lg font-semibold text-gray-900 dark:text-gray-100">
                 {{ accountName || '错误历史' }}
               </h3>
-              <p class="text-sm text-gray-500 dark:text-gray-400">
-                上游错误记录 · 可筛选 / 分页 / 导出
-              </p>
             </div>
           </div>
           <div class="flex shrink-0 flex-wrap items-center justify-end gap-2">
@@ -108,7 +105,8 @@
           <p>
             · 每条尽量采集请求 URL / 头 / 体与响应头 / 体（已脱敏截断）；流式中断仅含已收到部分。
           </p>
-          <p>· 历史默认最多保留最近 3 天、每账户 5000 条（upstreamError 可配）。导出全部会截断过大请求/响应字段，条数硬顶 20000。</p>
+          <p v-if="retention">· 保留最近 {{ retention.days }} 天、每账户最多 {{ retention.maxEntries }} 条记录。</p>
+          <p>· 导出全部会截断过大请求/响应字段，条数硬顶 20000。</p>
         </div>
 
         <!-- 列表 -->
@@ -313,6 +311,7 @@ const loading = ref(false)
 const clearing = ref(false)
 const showClearConfirm = ref(false)
 const list = ref([])
+const retention = ref(null)
 const total = ref(0)
 const currentPage = ref(1)
 const pageSize = ref(20)
@@ -362,6 +361,7 @@ const fetchHistory = async () => {
       return
     }
     const payload = dataOf(res)
+    retention.value = payload?.retention
     // 兼容旧数组形状（防中途热更后端未起）
     if (Array.isArray(payload)) {
       list.value = payload

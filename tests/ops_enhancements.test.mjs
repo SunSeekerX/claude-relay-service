@@ -271,18 +271,48 @@ const createFakeRedisClient = () => {
       return ['0', allKeys().filter((k) => matchPattern(k, pattern))]
     },
     async eval(script, numKeys, ...args) {
+      if (script === RedisLua.upstream.appendErrorHistoryAccount) {
+        assert.equal(numKeys, 1)
+        const [listKey, entry, maxEntriesRaw, , cutoffIso] = args
+        const list = ensureList(listKey)
+        list.unshift(String(entry))
+        const maxEntries = Number(maxEntriesRaw)
+        if (maxEntries > 0 && list.length > maxEntries) {
+          list.length = maxEntries
+        }
+        if (cutoffIso) {
+          while (list.length > 0) {
+            const match = String(list[list.length - 1]).match(/"time":"([^"]+)"/)
+            if (!match || match[1] >= cutoffIso) break
+            list.pop()
+          }
+        }
+        return 1
+      }
       if (
         script === RedisLua.upstream.appendErrorHistoryGlobal ||
         script === RedisLua.adminAudit.append ||
         script === RedisLua.apiKey.appendChangeHistoryGlobal
       ) {
         assert.equal(numKeys, 2)
-        const [indexKey, itemsKey, id, scoreRaw, payload, maxEntriesRaw, , onlyIfAbsent] = args
+        const [indexKey, itemsKey, id, scoreRaw, payload, maxEntriesRaw, , arg6, arg7] = args
+        const onlyIfAbsent = script === RedisLua.upstream.appendErrorHistoryGlobal ? arg6 : null
+        const minScoreMs = Number(
+          script === RedisLua.upstream.appendErrorHistoryGlobal ? arg7 : script === RedisLua.adminAudit.append ? arg6 : 0,
+        )
         const itemsHash = ensureHash(itemsKey)
         if (onlyIfAbsent === '1' && itemsHash.has(id)) {
           return 0
         }
         const z = ensureZSet(indexKey)
+        if (minScoreMs > 0) {
+          for (const [member, score] of [...z.entries()]) {
+            if (score < minScoreMs) {
+              z.delete(member)
+              itemsHash.delete(member)
+            }
+          }
+        }
         z.set(String(id), Number(scoreRaw))
         itemsHash.set(String(id), String(payload))
         const maxEntries = Number(maxEntriesRaw)

@@ -4,7 +4,11 @@ import { URL } from 'node:url'
 import { logger } from './logger.js'
 import { createWsFrameSniffer, createWsClientTextRewriter } from './gateway_ws_frame_sniffer.js'
 import { encodeWsFrame } from './gateway_ws_endpoint.js'
-import { buildWebSocketClientError } from './client_error_builder.js'
+import {
+  buildWebSocketClientError,
+  writeHttpUpgradeError,
+  writeUpstreamHttpUpgradeError,
+} from './client_error_builder.js'
 // 原生 HTTP Upgrade 隧道：把客户端 WebSocket 接到上游 wss/ws
 // 不引入 ws 包；鉴权与上游头由调用方构造
 // 支持：账户代理 agent、握手超时主动关闭、上游文本帧嗅探（计费）
@@ -58,19 +62,7 @@ export const proxyWebSocketUpgrade = (
   }
 
   const failClient = (statusCode, message) => {
-    try {
-      const body = message || ''
-      socket.write(
-        `HTTP/1.1 ${statusCode} Error\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
-      )
-    } catch (_) {
-      /* ignore */
-    }
-    try {
-      socket.destroy()
-    } catch (_) {
-      /* ignore */
-    }
+    writeHttpUpgradeError(socket, { req, statusCode, message })
     settle(new Error(message || `upgrade failed ${statusCode}`))
   }
 
@@ -261,7 +253,7 @@ export const proxyWebSocketUpgrade = (
               error: {
                 type: denied ? 'permission_error' : 'invalid_request_error',
                 code: denied ? error.code : 'invalid_request_error',
-                message: denied ? error.message : 'Invalid WebSocket request',
+                message: denied ? error.message : 'WebSocket 请求格式无效 / Invalid WebSocket request.',
               },
             }),
           ),
@@ -353,22 +345,31 @@ export const proxyWebSocketUpgrade = (
   upstreamReq.on('response', (upRes) => {
     logger.warn(`[WsProxy] upstream refused upgrade status=${upRes.statusCode}`)
     const bodyChunks = []
-    upRes.on('data', (c) => bodyChunks.push(c))
+    let collectedBytes = 0
+    const MAX_ERR_BYTES = 64 * 1024
+    upRes.on('data', (c) => {
+      if (collectedBytes < MAX_ERR_BYTES) {
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c)
+        const slice = buf.subarray(0, MAX_ERR_BYTES - collectedBytes)
+        bodyChunks.push(slice)
+        collectedBytes += slice.length
+      }
+    })
     upRes.on('end', () => {
-      const body = Buffer.concat(bodyChunks)
-      try {
-        socket.write(
-          `HTTP/1.1 ${upRes.statusCode || 502} ${upRes.statusMessage || 'Error'}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\n\r\n`,
-        )
-        socket.write(body)
-      } catch (_) {
-        /* ignore */
+      const rawText = Buffer.concat(bodyChunks).toString('utf8')
+      let upstreamBody = rawText
+      if (rawText.trim()) {
+        try {
+          upstreamBody = JSON.parse(rawText)
+        } catch {
+          upstreamBody = rawText
+        }
       }
-      try {
-        socket.destroy()
-      } catch (_) {
-        /* ignore */
-      }
+      writeUpstreamHttpUpgradeError(socket, {
+        req,
+        statusCode: upRes.statusCode || 502,
+        upstreamBody,
+      })
       settle(new Error(`upstream refused upgrade status=${upRes.statusCode}`))
     })
   })

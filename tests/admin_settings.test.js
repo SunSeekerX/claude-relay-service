@@ -42,6 +42,8 @@ const { RedisKeys, TTL } = await import('../src/infra/redis_key.js')
 const { adminLoginSettingsService } = await import('../src/modules/admin/admin_login_settings_service.js')
 const { apiKeyQuickAdjustSettingsService } =
   await import('../src/modules/apikey/apikey_quick_adjust_settings_service.js')
+const { apiKeySelfRenewalSettingsService } =
+  await import('../src/modules/apikey/apikey_self_renewal_settings_service.js')
 const { router: settingsRouter } = await import('../src/modules/admin/admin_settings_routes.js')
 const { router: webRouter } = await import('../src/modules/admin/admin_web_routes.js')
 const { authenticateAdmin, authenticateUserOrAdmin } = await import('../src/infra/middleware_auth.js')
@@ -79,10 +81,24 @@ describe('admin settings persistence and authorization', () => {
     const scanClient = {
       scan: jest
         .fn()
-        .mockResolvedValueOnce(['0', [RedisKeys.apiKey.byId('fixture'), RedisKeys.apiKey.quickAdjustSettings]])
         .mockResolvedValueOnce([
           '0',
-          [RedisKeys.apiKey.byId('fixture'), RedisKeys.apiKey.quickAdjustSettings, RedisKeys.adminLogin.settings],
+          [
+            RedisKeys.apiKey.byId('fixture'),
+            RedisKeys.apiKey.quickAdjustSettings,
+            RedisKeys.apiKey.selfRenewalSettings,
+            RedisKeys.apiKey.selfRenewalCooldown('fixture'),
+          ],
+        ])
+        .mockResolvedValueOnce([
+          '0',
+          [
+            RedisKeys.apiKey.byId('fixture'),
+            RedisKeys.apiKey.quickAdjustSettings,
+            RedisKeys.apiKey.selfRenewalSettings,
+            RedisKeys.apiKey.selfRenewalCooldown('fixture'),
+            RedisKeys.adminLogin.settings,
+          ],
         ]),
     }
     const store = { client: scanClient, getClientSafe: () => scanClient }
@@ -97,6 +113,12 @@ describe('admin settings persistence and authorization', () => {
     expect(await apiKeyQuickAdjustSettingsService.getSettings()).toEqual({
       costPresets: [10, 50, 100, 200, 300, 500, 1000],
       extendPresets: [7, 30, 90, 180, 365],
+    })
+    expect(await apiKeySelfRenewalSettingsService.getSettings()).toEqual({
+      enabled: false,
+      renewalDays: 30,
+      cooldownDays: 7,
+      maxExpiryDays: 90,
     })
     expect(client.set).not.toHaveBeenCalled()
     const result = await login()
@@ -118,11 +140,32 @@ describe('admin settings persistence and authorization', () => {
   })
 
   it('requires authentication for both reads and writes', async () => {
-    for (const path of ['/admin/login-settings', '/admin/api-key-quick-adjust-settings']) {
+    for (const path of [
+      '/admin/login-settings',
+      '/admin/api-key-quick-adjust-settings',
+      '/admin/api-key-self-renewal-settings',
+    ]) {
       await request(app).get(path).expect(401)
       await request(app).put(path).send({}).expect(401)
     }
     expect(client.set).not.toHaveBeenCalled()
+  })
+
+  it('saves and validates API Key self-renewal settings', async () => {
+    const payload = { enabled: true, renewalDays: 15, cooldownDays: 3, maxExpiryDays: 60 }
+    const saved = await auth(request(app).put('/admin/api-key-self-renewal-settings')).send(payload).expect(200)
+    expect(saved.body.data).toEqual(payload)
+    const read = await auth(request(app).get('/admin/api-key-self-renewal-settings')).expect(200)
+    expect(read.body.data).toEqual(payload)
+
+    for (const invalid of [
+      { enabled: 'true', renewalDays: 30, cooldownDays: 7, maxExpiryDays: 90 },
+      { enabled: true, renewalDays: 0, cooldownDays: 7, maxExpiryDays: 90 },
+      { enabled: true, renewalDays: 30, cooldownDays: -1, maxExpiryDays: 90 },
+      { enabled: true, renewalDays: 30, cooldownDays: 7, maxExpiryDays: -5 },
+    ]) {
+      await auth(request(app).put('/admin/api-key-self-renewal-settings')).send(invalid).expect(400)
+    }
   })
 
   it('saves custom order, decimal amounts and empty lists without restoring defaults', async () => {

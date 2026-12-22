@@ -1,14 +1,13 @@
-const capacityErrorBody = (req) => {
-  const path = (req.originalUrl ?? req.url).split('?')[0]
-  const message = 'Server request capacity reached, please retry later'
-  if (req.headers['anthropic-version'] || /\/messages(?:\/count_tokens)?$/.test(path)) {
-    return { type: 'error', error: { type: 'overloaded_error', message } }
-  }
-  if (/\/v1(?:beta)?\/(?:models\/|interactions)|\/v1internal[:/]/.test(path)) {
-    return { error: { code: 503, status: 'UNAVAILABLE', message } }
-  }
-  return { error: { type: 'server_error', code: 'server_overloaded', message, param: null } }
-}
+import { buildGatewayClientError } from '../common/client_error_builder.js'
+
+const capacityErrorBody = (req) =>
+  buildGatewayClientError({
+    req,
+    statusCode: 503,
+    type: 'server_error',
+    code: 'server_overloaded',
+    message: '服务器在途请求容量已达上限，请稍后重试 / Server request capacity reached, please retry later.',
+  }).body
 
 export const createRequestResourceBudget = ({ maxRequests, maxBodyBytes, maxInflightBodyBytes }) => {
   const exceedsBodyBudget = (bytes) => maxInflightBodyBytes > 0 && bytes > maxInflightBodyBytes

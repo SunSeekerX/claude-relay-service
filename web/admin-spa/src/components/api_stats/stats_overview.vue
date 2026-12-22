@@ -21,9 +21,19 @@
             >
               {{ statsData.name }}
             </button>
-            <span class="overview-status" :class="{ 'is-inactive': !statsData.isActive }">{{
-              statsData.isActive ? '活跃' : '已停用'
-            }}</span>
+            <span
+              class="overview-status"
+              :class="{
+                'is-inactive': !statsData.isActive || isApiKeyExpired(statsData.expiresAt)
+              }"
+              >{{
+                !statsData.isActive
+                  ? '已停用'
+                  : isApiKeyExpired(statsData.expiresAt)
+                    ? '已过期'
+                    : '活跃'
+              }}</span
+            >
           </template>
           <button
             v-if="showTimelineButton"
@@ -68,7 +78,7 @@
           </div>
           <div>
             <dt>到期</dt>
-            <dd>
+            <dd class="flex flex-wrap items-center gap-2">
               <template v-if="statsData.expirationMode === 'activation' && !statsData.isActivated"
                 ><span class="overview-warning">未激活</span>，首次使用后
                 {{ statsData.activationDays || (statsData.activationUnit === 'hours' ? 24 : 30) }}
@@ -85,6 +95,21 @@
                 ></template
               >
               <template v-else>永不过期</template>
+
+              <template v-if="statsData.selfRenewal?.enabled">
+                <button
+                  class="btn btn-primary h-7 px-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-55"
+                  :disabled="!canPublicSelfRenew || selfRenewing"
+                  :title="selfRenewDisabledText"
+                  type="button"
+                  @click="handlePublicSelfRenew"
+                >
+                  {{ selfRenewing ? '续期中...' : `续期 +${statsData.selfRenewal.renewalDays}天` }}
+                </button>
+                <span v-if="selfRenewDisabledText" class="text-sm text-gray-500 dark:text-gray-400">
+                  {{ selfRenewDisabledText }}
+                </span>
+              </template>
             </dd>
           </div>
           <div v-if="hasServiceRates">
@@ -261,7 +286,8 @@ const {
   multiKeyMode,
   aggregatedStats,
   individualStats,
-  invalidKeys
+  invalidKeys,
+  testApiKey
 } = storeToRefs(apiStatsStore)
 
 const topContributors = computed(() => {
@@ -291,6 +317,52 @@ const calculateContribution = (stat) => {
 const formatExpireDate = (dateString) => {
   if (!dateString) return ''
   return formatLocalDateTime(dateString, 'YYYY-MM-DD HH:mm') || ''
+}
+
+const selfRenewing = ref(false)
+const selfRenewDisabledText = computed(() => {
+  const renewal = statsData.value?.selfRenewal
+  if (!renewal?.enabled) return ''
+  if (renewal.disabledReason === 'requires_user_login') return '已绑定账号，请登录用户中心续期'
+  if (renewal.disabledReason === 'pending_activation') return '未激活无需续期'
+  if (renewal.disabledReason === 'no_expiry') return '永不过期无需续期'
+  if (renewal.disabledReason === 'max_expiry_reached') {
+    return `已达有效期上限（${renewal.maxExpiryDays}天）`
+  }
+  if (renewal.disabledReason === 'cooldown' && renewal.nextRenewalAt) {
+    return `冷却中 · 下次可续期 ${formatExpireDate(renewal.nextRenewalAt)}`
+  }
+  if (renewal.disabledReason === 'key_disabled') return 'Key 已禁用'
+  if (!testApiKey.value) return '请输入完整 API Key 查询后再续期'
+  return ''
+})
+const canPublicSelfRenew = computed(() =>
+  Boolean(
+    statsData.value?.selfRenewal?.canRenew && testApiKey.value && !selfRenewDisabledText.value
+  )
+)
+
+const handlePublicSelfRenew = async () => {
+  if (!canPublicSelfRenew.value || selfRenewing.value) return
+  selfRenewing.value = true
+  try {
+    const { selfRenewKeyPublicApi } = await import('@/libs/http_apis')
+    const { isOk, msgOf } = await import('@/libs/http_envelope')
+    const { showToast } = await import('@/libs/tools')
+    const res = await selfRenewKeyPublicApi(testApiKey.value)
+    if (isOk(res)) {
+      showToast(`自助续期成功，新到期时间：${formatExpireDate(res.data?.expireAfter)}`, 'success')
+      await apiStatsStore.queryStats()
+    } else {
+      showToast(msgOf(res, '自助续期失败'), 'error')
+      await apiStatsStore.queryStats()
+    }
+  } catch (err) {
+    const { showToast } = await import('@/libs/tools')
+    showToast(err?.message || '自助续期失败', 'error')
+  } finally {
+    selfRenewing.value = false
+  }
 }
 
 const isApiKeyExpired = (expiresAt) => {

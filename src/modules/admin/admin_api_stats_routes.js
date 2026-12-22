@@ -7,6 +7,9 @@ import { apiKeyService } from '../apikey/apikey_service.js'
 import { isApiKeyDeleted, isApiKeyExpired } from '../apikey/apikey_status.js'
 import { rotateCredential, queryCustomerCredentialHistory } from '../apikey/apikey_credential_history.js'
 import { queryCustomerQuotaHistory } from '../apikey/apikey_change_history_service.js'
+import { selfRenewApiKey, buildPublicSelfRenewalStatus } from '../apikey/apikey_self_renewal_service.js'
+import { apiKeySelfRenewalSettingsService } from '../apikey/apikey_self_renewal_settings_service.js'
+import { formatApiKeyAuthError } from '../../common/client_error_builder.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
@@ -59,6 +62,14 @@ router.post(
   asyncRoute('更换 Key 失败', (req) => {
     const { apiKey, requestId } = parseObjectBody(req.body, '更换 Key')
     return rotateCredential({ apiKey, requestId, actor: { kind: 'key', ip: req.ip } })
+  }),
+)
+
+router.post(
+  '/api/self-renew-key',
+  asyncRoute('自助续期失败', (req) => {
+    const { apiKey } = parseObjectBody(req.body, '自助续期')
+    return selfRenewApiKey({ apiKey, actor: { kind: 'key', ip: req.ip } })
   }),
 )
 
@@ -140,13 +151,18 @@ router.post(
       throw badRequest('API Key 格式无效')
     }
 
-    // 验证API Key（使用不触发激活的验证方法）
-    const validation = await apiKeyService.validateApiKeyForStats(apiKey)
+    // 验证API Key（只读统计查询链路：放行自然过期的 Key 以便加载统计面板执行自助续期或兑换时间卡，不影响支付与连通测试）
+    const validation = await apiKeyService.validateApiKeyForStats(apiKey, { allowExpired: true })
 
     if (!validation.valid) {
       const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
       logger.security(`Invalid API key in get-key-id: ${validation.error} from ${clientIP}`)
-      throw unauthorized(validation.error || 'Invalid API key')
+      if (validation.keyName) {
+        throw forbidden(`${validation.error} / API Key "${validation.keyName}" is disabled.`, {
+          data: { keyName: validation.keyName },
+        })
+      }
+      throw unauthorized(formatApiKeyAuthError(validation.error).message)
     }
 
     const { keyData } = validation
@@ -180,19 +196,17 @@ router.post(
 
       if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
         logger.security(`API key not found for ID: ${apiId} from ${req.ip || 'unknown'}`)
-        throw notFound('The specified API key does not exist')
+        throw notFound('指定的 API Key 不存在 / The specified API key does not exist.')
       }
 
-      // 检查是否激活
-      if (keyData.isActive !== 'true') {
-        const keyName = keyData.name || 'Unknown'
-        throw forbidden(`API Key "${keyName}" 已被禁用`, { data: { keyName } })
-      }
-
-      // 检查是否过期
-      if (isApiKeyExpired(keyData)) {
-        const keyName = keyData.name || 'Unknown'
-        throw forbidden(`API Key "${keyName}" 已过期`, { data: { keyName } })
+      const readable = await apiKeyService.validateKeyReadableForStats(keyData)
+      if (!readable.valid) {
+        if (readable.keyName) {
+          throw forbidden(`API Key "${readable.keyName}" 已被禁用 / API Key "${readable.keyName}" is disabled.`, {
+            data: { keyName: readable.keyName },
+          })
+        }
+        throw forbidden(formatApiKeyAuthError(readable.error).message)
       }
 
       keyId = apiId
@@ -251,13 +265,18 @@ router.post(
         throw badRequest('API Key 格式无效')
       }
 
-      // 验证API Key（使用不触发激活的验证方法）
-      const validation = await apiKeyService.validateApiKeyForStats(apiKey)
+      // 验证API Key（只读统计查询链路：放行自然过期 Key）
+      const validation = await apiKeyService.validateApiKeyForStats(apiKey, { allowExpired: true })
 
       if (!validation.valid) {
         const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
         logger.security(`Invalid API key in user stats query: ${validation.error} from ${clientIP}`)
-        throw unauthorized(validation.error || 'Invalid API key')
+        if (validation.keyName) {
+          throw forbidden(`${validation.error} / API Key "${validation.keyName}" is disabled.`, {
+            data: { keyName: validation.keyName },
+          })
+        }
+        throw unauthorized(formatApiKeyAuthError(validation.error).message)
       }
 
       const { keyData: validatedKeyData } = validation
@@ -493,14 +512,21 @@ router.post(
       await Promise.allSettled(accountDetailTasks)
     }
 
+    const selfRenewalSettings = await apiKeySelfRenewalSettingsService
+      .getSettings()
+      .catch(() => ({ enabled: false, renewalDays: 30, cooldownDays: 7, maxExpiryDays: 90 }))
+    const expiredNow = isApiKeyExpired(fullKeyData)
+
     // 构建响应数据（只返回该API Key自己的信息，确保不泄露其他信息）
     return {
       id: keyId,
       name: fullKeyData.name,
       description: fullKeyData.description || keyData.description || '',
-      isActive: true, // 如果能通过validateApiKey验证，说明一定是激活的
+      isActive: true, // 通过只读校验说明未被手动禁用
+      isExpired: expiredNow,
       createdAt: fullKeyData.createdAt || keyData.createdAt,
       expiresAt: fullKeyData.expiresAt || keyData.expiresAt,
+      selfRenewal: buildPublicSelfRenewalStatus(fullKeyData, selfRenewalSettings),
       // 添加激活相关字段
       expirationMode: fullKeyData.expirationMode || 'fixed',
       isActivated: fullKeyData.isActivated === true || fullKeyData.isActivated === 'true',
@@ -617,15 +643,17 @@ router.get(
 
     const keyData = await redis.getApiKey(apiId)
     if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
-      throw notFound('The specified API key does not exist')
+      throw notFound('指定的 API Key 不存在 / The specified API key does not exist.')
     }
 
-    if (keyData.isActive !== 'true') {
-      throw forbidden(`API Key "${keyData.name || 'Unknown'}" 已被禁用`)
-    }
-
-    if (isApiKeyExpired(keyData)) {
-      throw forbidden(`API Key "${keyData.name || 'Unknown'}" 已过期`)
+    const readable = await apiKeyService.validateKeyReadableForStats(keyData)
+    if (!readable.valid) {
+      if (readable.keyName) {
+        throw forbidden(`API Key "${readable.keyName}" 已被禁用 / API Key "${readable.keyName}" is disabled.`, {
+          data: { keyName: readable.keyName },
+        })
+      }
+      throw forbidden(formatApiKeyAuthError(readable.error).message)
     }
 
     const rawRecords = await redis.getUsageRecords(apiId, 5000)
@@ -881,7 +909,7 @@ router.post(
       },
     }
 
-    // 并行查询所有 API Key 数据（复用单key查询逻辑）
+    // 并行查询所有 API Key 数据（与单 Key 只读统计一致：放行自然过期未禁用的 Key，确保与 batch-model-stats 口径严格对齐）
     const results = await Promise.allSettled(
       apiIds.map(async (apiId) => {
         const keyData = await redis.getApiKey(apiId)
@@ -890,15 +918,11 @@ router.post(
           return { error: 'Not found', apiId }
         }
 
-        // 检查是否激活
-        if (keyData.isActive !== 'true') {
+        const readable = await apiKeyService.validateKeyReadableForStats(keyData)
+        if (!readable.valid) {
           return { error: 'Disabled', apiId }
         }
-
-        // 检查是否过期
-        if (isApiKeyExpired(keyData)) {
-          return { error: 'Expired', apiId }
-        }
+        const expired = isApiKeyExpired(keyData)
 
         // 复用单key查询的逻辑：获取使用统计
         const usage = await redis.getUsageStats(apiId)
@@ -910,7 +934,8 @@ router.post(
           apiId,
           name: keyData.name,
           description: keyData.description || '',
-          isActive: true,
+          isActive: !expired,
+          isExpired: expired,
           createdAt: keyData.createdAt,
           usage: usage.total || {},
           dailyStats: {
@@ -937,11 +962,13 @@ router.post(
       }),
     )
 
-    // 处理结果并聚合
+    // 处理结果并聚合（已过期但未禁用未删除的 Key 纳入历史用量汇总，activeKeys 仅统计未过期的有效 Key）
     results.forEach((result) => {
       if (result.status === 'fulfilled' && result.value && !result.value.error) {
         const stats = result.value
-        aggregated.activeKeys++
+        if (stats.isActive) {
+          aggregated.activeKeys++
+        }
 
         // 聚合总使用量
         if (stats.usage) {
@@ -978,7 +1005,8 @@ router.post(
         individualStats.push({
           apiId: stats.apiId,
           name: stats.name,
-          isActive: true,
+          isActive: stats.isActive,
+          isExpired: stats.isExpired,
           usage: stats.usage,
           dailyUsage: {
             ...stats.dailyStats,
@@ -1022,6 +1050,25 @@ router.post(
       throw badRequest('单次最多查询 30 个 API Key')
     }
 
+    const uuidRegex = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+    const invalidIds = apiIds.filter((id) => typeof id !== 'string' || !uuidRegex.test(id))
+    if (invalidIds.length > 0) {
+      throw badRequest(`Invalid API IDs: ${invalidIds.join(', ')}`)
+    }
+
+    // 过滤出与 batch-stats 同一可读集合（排除不存在、已删除、已禁用、所属用户停用，保留自然过期），确保汇总与模型明细严格一致
+    const readableFlags = await Promise.all(
+      apiIds.map(async (apiId) => {
+        const keyData = await redis.getApiKey(apiId)
+        if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
+          return false
+        }
+        const readable = await apiKeyService.validateKeyReadableForStats(keyData)
+        return readable.valid
+      }),
+    )
+    const eligibleApiIds = apiIds.filter((_, index) => readableFlags[index])
+
     const _client = redis.getClientSafe()
     const tzDate = redis.getDateInTimezone()
     const today = redis.getDateStringInTimezone()
@@ -1029,9 +1076,9 @@ router.post(
 
     const modelUsageMap = new Map()
 
-    // 并行查询所有 API Key 的模型统计
+    // 并行查询可读 API Key 的模型统计
     await Promise.all(
-      apiIds.map(async (apiId) => {
+      eligibleApiIds.map(async (apiId) => {
         const pattern =
           period === 'daily'
             ? `usage:${apiId}:model:daily:*:${today}`
@@ -1381,19 +1428,17 @@ router.post(
 
       if (!keyData || Object.keys(keyData).length === 0 || isApiKeyDeleted(keyData)) {
         logger.security(`API key not found for ID: ${apiId} from ${req.ip || 'unknown'}`)
-        throw notFound('The specified API key does not exist')
+        throw notFound('指定的 API Key 不存在 / The specified API key does not exist.')
       }
 
-      // 检查是否激活
-      if (keyData.isActive !== 'true') {
-        const keyName = keyData.name || 'Unknown'
-        throw forbidden(`API Key "${keyName}" 已被禁用`, { data: { keyName } })
-      }
-
-      // 检查是否过期
-      if (isApiKeyExpired(keyData)) {
-        const keyName = keyData.name || 'Unknown'
-        throw forbidden(`API Key "${keyName}" 已过期`, { data: { keyName } })
+      const readable = await apiKeyService.validateKeyReadableForStats(keyData)
+      if (!readable.valid) {
+        if (readable.keyName) {
+          throw forbidden(`API Key "${readable.keyName}" 已被禁用 / API Key "${readable.keyName}" is disabled.`, {
+            data: { keyName: readable.keyName },
+          })
+        }
+        throw forbidden(formatApiKeyAuthError(readable.error).message)
       }
 
       keyId = apiId
@@ -1402,14 +1447,18 @@ router.post(
       const usage = await redis.getUsageStats(keyId)
       keyData.usage = { total: usage.total }
     } else if (apiKey) {
-      // 通过 apiKey 查询（保持向后兼容）
-      // 验证API Key（使用不触发激活的验证方法，与其它统计接口一致）
-      const validation = await apiKeyService.validateApiKeyForStats(apiKey)
+      // 通过 apiKey 查询（只读统计查询链路：放行自然过期 Key）
+      const validation = await apiKeyService.validateApiKeyForStats(apiKey, { allowExpired: true })
 
       if (!validation.valid) {
         const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
         logger.security(`Invalid API key in user model stats query: ${validation.error} from ${clientIP}`)
-        throw unauthorized(validation.error || 'Invalid API key')
+        if (validation.keyName) {
+          throw forbidden(`${validation.error} / API Key "${validation.keyName}" is disabled.`, {
+            data: { keyName: validation.keyName },
+          })
+        }
+        throw unauthorized(formatApiKeyAuthError(validation.error).message)
       }
 
       const { keyData: validatedKeyData } = validation

@@ -59,8 +59,9 @@ export const buildBillingEvent = (eventData) => ({
 class BillingEventPublisher {
   constructor() {
     this.streamKey = RedisKeys.billingEvents
-    this.maxLength = LIMITS.billingEventsStream // 保留最近 10 万条事件
-    this.enabled = env.BILLING_EVENTS_ENABLED !== 'false' // 默认开启
+    // DEC_20261217_123148 计费事件流默认关闭且容量上限收紧为 10000 条
+    this.maxLength = LIMITS.billingEventsStream // 保留最近 1 万条事件
+    this.enabled = env.BILLING_EVENTS_ENABLED === 'true'
   }
 
   /**

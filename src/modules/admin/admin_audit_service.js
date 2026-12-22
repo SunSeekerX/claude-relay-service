@@ -136,6 +136,7 @@ const EXCLUDED_POST_PATTERN =
 
 const ACTION_KEYWORDS = [
   { segment: 'quick-adjust', action: 'quick_adjust', label: '快捷调整' },
+  { segment: 'api-key-self-renewal-settings', action: 'self_renewal_settings', label: '自助续期设置' },
   { segment: 'manual-complete', action: 'manual_complete', label: '手工入账' },
   { segment: 'clear-all', action: 'clear_all', label: '清空' },
   { segment: 'permanent', action: 'permanent_delete', label: '永久删除' },
@@ -726,6 +727,7 @@ const GLOBAL_CONFIG_SNAPSHOT_SPECS = [
   { re: /^\/test-prompt-config$/i, key: RedisKeys.testPromptConfig, type: 'json' },
   { re: /^\/login-settings$/i, key: RedisKeys.adminLogin.settings, type: 'json' },
   { re: /^\/api-key-quick-adjust-settings$/i, key: RedisKeys.apiKey.quickAdjustSettings, type: 'json' },
+  { re: /^\/api-key-self-renewal-settings$/i, key: RedisKeys.apiKey.selfRenewalSettings, type: 'json' },
   { re: /^\/payment\/config$/i, key: RedisKeys.payment.config, type: 'json' },
   { re: /^\/quota-cards\/limits$/i, key: RedisKeys.system.quotaCardLimits, type: 'json' },
   { re: /^\/proxy-pool\/settings$/i, key: RedisKeys.proxy.settings, type: 'json' },

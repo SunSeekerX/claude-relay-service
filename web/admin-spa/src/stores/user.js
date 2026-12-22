@@ -21,10 +21,15 @@ const userHttp = createHttp({
   onResponse: (res, json) => {
     // 网络异常 / 超时 / 取消
     if (!res) throw Object.assign(new Error(msgOf(json, '请求失败')), { status: json.status })
-    // 全局: 账户被禁用时清理并跳转登录页
+    // 全局: 仅用户账号本身被停用时清理并跳转登录页（避免把“API Key 已禁用 / 功能未开启”误判为账号停用）
     if (res.status === 403) {
       const message = msgOf(json, '')
-      if (message && (message.includes('disabled') || message.includes('Account disabled'))) {
+      if (
+        message &&
+        (message.includes('Your account has been disabled') ||
+          message.includes('Account disabled') ||
+          message.includes('用户账号已被停用'))
+      ) {
         clearUserStorage()
         showToast(message, 'error')
         // 跳转地址需带上 SPA 的 basePath（生产为 /web/admin/），否则会打到站点根
@@ -184,6 +189,15 @@ export const useUserStore = defineStore('user', {
         console.error('Failed to delete API key:', error)
         throw error
       }
+    },
+
+    // 自助续期用户所属 API Key（走专用 userHttp，不携带管理员 Authorization 头）
+    async selfRenewApiKey(keyId) {
+      return userHttp({
+        url: `/api-keys/${encodeURIComponent(keyId)}/self-renew`,
+        method: 'POST',
+        data: {}
+      })
     },
 
     // 获取使用统计

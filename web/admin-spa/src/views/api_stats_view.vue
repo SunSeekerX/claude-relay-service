@@ -1,7 +1,10 @@
 <template>
   <div
     class="api-stats-layout h-full min-h-0 overflow-y-auto"
-    :class="[isDarkMode ? 'gradient-bg-dark' : 'gradient-bg', { 'is-query-page': isQueryContext, 'is-pricing-page': currentTab === 'pricing' }]"
+    :class="[
+      isDarkMode ? 'gradient-bg-dark' : 'gradient-bg',
+      { 'is-query-page': isQueryContext, 'is-pricing-page': currentTab === 'pricing' }
+    ]"
   >
     <!-- 顶栏 + Tab 吸顶：教程等内容较长时保持可切换 -->
     <div class="api-stats-sticky-header sticky top-0 z-40 p-2 sm:p-3 md:p-4">
@@ -86,6 +89,16 @@
       <div ref="transactionContent" class="transaction-dialog-content">
         <p v-if="multiKeyMode" class="transaction-key-required">
           兑换和充值需要先查询单个 API Key，请返回统计切换为单 Key 查询。
+        </p>
+        <p
+          v-else-if="transactionDialog === 'recharge' && statsData?.isExpired"
+          class="transaction-key-required"
+        >
+          {{
+            statsData?.selfRenewal?.enabled
+              ? '当前 API Key 已过期。余额充值仅增加预付费额度、不会延长有效期；请先在统计页或用户中心自助续期、切换至“额度卡”兑换时间卡，或联系管理员延期。'
+              : '当前 API Key 已过期。余额充值仅增加预付费额度、不会延长有效期；请切换至“额度卡”兑换时间卡，或联系管理员延期。'
+          }}
         </p>
         <router-view v-else v-slot="{ Component }">
           <component :is="Component" :embedded="true" @busy-change="setTransactionBusy" />
@@ -233,14 +246,10 @@ watch(
 )
 const isDarkMode = computed(() => themeStore.isDarkMode)
 
-const { apiKey, apiId, oemLoading, oemSettings, multiKeyMode } = storeToRefs(apiStatsStore)
-const {
-  queryStats,
-  loadStatsWithApiId,
-  loadOemSettings,
-  loadServiceRates,
-  loadApiKeyFromStorage
-} = apiStatsStore
+const { apiKey, apiId, oemLoading, oemSettings, multiKeyMode, statsData } =
+  storeToRefs(apiStatsStore)
+const { queryStats, loadStatsWithApiId, loadOemSettings, loadServiceRates, loadApiKeyFromStorage } =
+  apiStatsStore
 
 const showNotice = ref(false)
 const dontShowAgain = ref(false)

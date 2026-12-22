@@ -39,7 +39,15 @@ export const dispatchRoutedRequest = async (req, res, format) => {
     const interactionPath = path.match(/^\/(v1|v1beta)\/interactions(?:\/([^/]+)(\/cancel)?)?$/)
     if (interactionPath) {
       if (!['gemini', 'antigravity'].includes(route.provider) || format !== 'gemini-generate') {
-        return res.status(501).json(routeErrorBody(req, 501, '此入口不支持 Gemini Interactions'))
+        return res
+          .status(501)
+          .json(
+            routeErrorBody(
+              req,
+              501,
+              '此入口不支持 Gemini Interactions / This entry route does not support Gemini Interactions.',
+            ),
+          )
       }
       if (interactionPath[2]) {
         req.params = { ...req.params, id: decodeURIComponent(interactionPath[2]) }
@@ -60,12 +68,22 @@ export const dispatchRoutedRequest = async (req, res, format) => {
         }
         return await handleInteractions(req, res)
       }
-      return res.status(404).json(routeErrorBody(req, 404, '入口没有此接口'))
+      return res
+        .status(404)
+        .json(routeErrorBody(req, 404, '当前入口未开放此接口路径 / Endpoint not available on this entry route.'))
     }
     const auxiliary = getCodeAssistOperation(req.method, path)
     if (auxiliary) {
       if (route.provider !== 'gemini' || format !== 'gemini-generate') {
-        return res.status(501).json(routeErrorBody(req, 501, '此入口不支持 Gemini CLI 辅助接口'))
+        return res
+          .status(501)
+          .json(
+            routeErrorBody(
+              req,
+              501,
+              '此入口不支持 Gemini CLI 辅助接口 / This entry route does not support Gemini CLI auxiliary endpoints.',
+            ),
+          )
       }
       if (auxiliary.operationId) {
         req.params = { ...req.params, operationId: auxiliary.operationId }
@@ -82,7 +100,9 @@ export const dispatchRoutedRequest = async (req, res, format) => {
         path,
       )
     ) {
-      return res.status(404).json(routeErrorBody(req, 404, '入口没有此接口'))
+      return res
+        .status(404)
+        .json(routeErrorBody(req, 404, '当前入口未开放此接口路径 / Endpoint not available on this entry route.'))
     }
     if (req.method === 'GET' && ['/v1/models', '/models', '/v1beta/models'].includes(path)) {
       const modelFormat =
@@ -91,23 +111,37 @@ export const dispatchRoutedRequest = async (req, res, format) => {
       return sendModelDiscovery(req, res, models, path === '/v1beta/models')
     }
     if (req.method !== 'POST' || !format) {
-      return res.status(404).json({ error: { type: 'not_found_error', message: '入口没有此接口' } })
+      return res
+        .status(404)
+        .json(routeErrorBody(req, 404, '当前入口未开放此接口路径 / Endpoint not available on this entry route.'))
     }
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-      return res.status(400).json({ error: { type: 'invalid_request_error', message: '请求体必须是 JSON 对象' } })
+      return res
+        .status(400)
+        .json(routeErrorBody(req, 400, '请求体必须是有效的 JSON 对象 / Request body must be a valid JSON object.'))
     }
     const geminiPath = path.match(/\/models\/([^/]+):(generateContent|streamGenerateContent|countTokens)$/)
     const internalAction = path.match(/^\/v1internal:(generateContent|streamGenerateContent|countTokens)$/)?.[1]
     const mappedModel = req._relayRouteModel?.mappedModel
     if (!mappedModel) {
-      return res.status(400).json({ error: { type: 'invalid_request_error', message: '必须指定模型' } })
+      return res
+        .status(400)
+        .json(routeErrorBody(req, 400, '请求必须指定模型名称 / Model name is required in the request.'))
     }
     if (route.provider === 'gemini' || route.provider === 'antigravity') {
       req._anthropicVendor = route.provider === 'antigravity' ? 'antigravity' : 'gemini-cli'
     }
     if (format === 'gemini-generate') {
       if (!geminiPath && !internalAction) {
-        return res.status(404).json({ error: { type: 'not_found_error', message: '请使用标准 Gemini 模型接口路径' } })
+        return res
+          .status(404)
+          .json(
+            routeErrorBody(
+              req,
+              404,
+              '请使用标准 Gemini 模型接口路径 / Please use a standard Gemini model endpoint path.',
+            ),
+          )
       }
       req.params = { ...req.params, modelName: mappedModel }
       if (internalAction === 'countTokens') {
@@ -134,11 +168,15 @@ export const dispatchRoutedRequest = async (req, res, format) => {
     if (countTokens) {
       if (!['claude', 'gemini', 'antigravity'].includes(route.provider)) {
         if (!Array.isArray(req.body.messages)) {
-          return res.status(400).json(routeErrorBody(req, 400, 'messages 必须为数组'))
+          return res
+            .status(400)
+            .json(routeErrorBody(req, 400, '字段 messages 必须为数组 / Field messages must be an array.'))
         }
         const target = await getRouteTarget(route)
         if (target?.group && !isModelAllowedByGroup(target.group, mappedModel)) {
-          return res.status(403).json(routeErrorBody(req, 403, '此分组不允许该模型'))
+          return res
+            .status(403)
+            .json(routeErrorBody(req, 403, '此分组不允许访问该模型 / This model is not allowed in this account group.'))
         }
         const count = await countAnthropicEstimate(req.body, route.tokenizerOverride)
         res.set('x-crs-token-count-source', count.source)
@@ -149,7 +187,15 @@ export const dispatchRoutedRequest = async (req, res, format) => {
     }
     if (route.provider === 'droid') {
       if (path.endsWith('/compact')) {
-        return res.status(501).json(routeErrorBody(req, 501, '此目标不支持 Responses compact'))
+        return res
+          .status(501)
+          .json(
+            routeErrorBody(
+              req,
+              501,
+              '此目标渠道不支持 Responses compact / Responses compact is not supported for this target provider.',
+            ),
+          )
       }
       const endpointType = { 'claude-messages': 'anthropic', 'openai-chat': 'comm', 'openai-responses': 'openai' }[
         format
@@ -190,13 +236,20 @@ export const dispatchRoutedRequest = async (req, res, format) => {
               : handleStandardGenerateContent,
       })
     }
-    if (route.converterOptions?.['openai-responses']?.toolMode === 'functions' && requiresResponsesToolAdapter(req.body)) {
+    if (
+      route.converterOptions?.['openai-responses']?.toolMode === 'functions' &&
+      requiresResponsesToolAdapter(req.body)
+    ) {
       const adapter = adaptResponsesTools(req.body)
       const originalBody = req.body
       const restore = installResponsesToolTransport(res, adapter)
       req.body = adapter.body
-      try { return await handleResponses(req, res) }
-      finally { req.body = originalBody; restore() }
+      try {
+        return await handleResponses(req, res)
+      } finally {
+        req.body = originalBody
+        restore()
+      }
     }
     return await handleResponses(req, res)
   } catch (error) {
@@ -208,7 +261,9 @@ export const dispatchRoutedRequest = async (req, res, format) => {
           routeErrorBody(
             req,
             error.statusCode ?? 500,
-            error.statusCode && error.statusCode < 500 ? error.message : '调用入口当前不可用',
+            error.statusCode && error.statusCode < 500
+              ? error.message
+              : '调用入口当前不可用，请稍后重试 / Entry route is temporarily unavailable. Please retry later.',
           ),
         )
     } else if (!res.writableEnded) {

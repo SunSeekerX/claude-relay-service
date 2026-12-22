@@ -12,6 +12,7 @@ import {
 } from '@aws-sdk/client-bedrock-runtime'
 
 import { logger } from '../../common/logger.js'
+import { buildClientError, buildAnthropicClientErrorBody } from '../../common/client_error_builder.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { config } from '../../../config/config.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
@@ -187,8 +188,8 @@ class BedrockRelayService {
           const errorCode = isBackendError ? 'QUEUE_BACKEND_ERROR' : 'QUEUE_TIMEOUT'
           const errorType = isBackendError ? 'queue_backend_error' : 'queue_timeout'
           const errorMessage = isBackendError
-            ? 'Queue service temporarily unavailable, please retry later'
-            : 'User message queue wait timeout, please retry later'
+            ? '队列服务暂时不可用，请稍后重试 / Queue service temporarily unavailable. Please retry later.'
+            : '等待消息队列超时，请稍后重试 / Message queue wait timed out. Please retry later.'
           const statusCode = isBackendError ? 500 : 503
 
           // 结构化性能日志，用于后续统计
@@ -210,14 +211,7 @@ class BedrockRelayService {
               'Content-Type': 'application/json',
               'x-user-message-queue-error': errorType,
             },
-            body: JSON.stringify({
-              type: 'error',
-              error: {
-                type: errorType,
-                code: errorCode,
-                message: errorMessage,
-              },
-            }),
+            body: JSON.stringify(buildAnthropicClientErrorBody({ statusCode, fallbackMessage: errorMessage })),
             success: false,
           }
         }
@@ -341,8 +335,8 @@ class BedrockRelayService {
           const errorCode = isBackendError ? 'QUEUE_BACKEND_ERROR' : 'QUEUE_TIMEOUT'
           const errorType = isBackendError ? 'queue_backend_error' : 'queue_timeout'
           const errorMessage = isBackendError
-            ? 'Queue service temporarily unavailable, please retry later'
-            : 'User message queue wait timeout, please retry later'
+            ? '队列服务暂时不可用，请稍后重试 / Queue service temporarily unavailable. Please retry later.'
+            : '等待消息队列超时，请稍后重试 / Message queue wait timed out. Please retry later.'
           const statusCode = isBackendError ? 500 : 503
 
           // 结构化性能日志，用于后续统计
@@ -359,26 +353,13 @@ class BedrockRelayService {
             `User message queue ${errorType} for Bedrock account ${accountId} (stream)`,
             isBackendError ? { backendError: queueResult.errorMessage } : {},
           )
+          const body = buildAnthropicClientErrorBody({ statusCode, fallbackMessage: errorMessage })
           if (!res.headersSent) {
-            const existingConnection = res.getHeader ? res.getHeader('Connection') : null
-            res.writeHead(statusCode, {
-              'Content-Type': 'text/event-stream',
-              'Cache-Control': 'no-cache',
-              Connection: existingConnection || 'keep-alive',
-              'x-user-message-queue-error': errorType,
-            })
+            res.setHeader('x-user-message-queue-error', errorType)
+            res.status(statusCode).json(body)
+          } else {
+            res.end(`event: error\ndata: ${JSON.stringify(body)}\n\n`)
           }
-          const errorEvent = `event: error\ndata: ${JSON.stringify({
-            type: 'error',
-            error: {
-              type: errorType,
-              code: errorCode,
-              message: errorMessage,
-            },
-          })}\n\n`
-          res.write(errorEvent)
-          res.write('data: [DONE]\n\n')
-          res.end()
           return { success: false, error: errorType }
         }
         if (queueResult.acquired && !queueResult.skipped) {
@@ -530,27 +511,7 @@ class BedrockRelayService {
       // 被动健康检查：上报连接级故障（classifyBusinessTraffic 区分传输错误 vs 上游响应，不误熔断）
       proxyResolver.report(proxyReport?.proxyId, proxyReport?.contextKey, error)
 
-      const bedrockError = this._handleBedrockError(error, accountId, bedrockAccount, requestBody)
-      const statusCode = this._getErrorStatusCode(error)
-
-      // 发送错误事件并关闭连接
-      try {
-        if (!res.headersSent) {
-          res.writeHead(statusCode, { 'Content-Type': 'text/event-stream' })
-        }
-        if (!res.writableEnded) {
-          res.write('event: error\n')
-          res.write(`data: ${JSON.stringify({ error: bedrockError.message })}\n\n`)
-          res.end()
-        }
-      } catch (writeError) {
-        logger.error('Failed to write error response:', writeError.message)
-        if (!res.writableEnded) {
-          res.end()
-        }
-      }
-
-      throw bedrockError
+      throw this._handleBedrockError(error, accountId, bedrockAccount, requestBody)
     } finally {
       // 释放用户消息队列锁（兜底，正常情况下已在请求发送后提前释放）
       if (queueLockAcquired && queueRequestId && accountId) {
@@ -927,25 +888,12 @@ class BedrockRelayService {
       }
     }
 
-    const errorMessage = error.message || 'Unknown Bedrock error'
-
-    if (error.name === 'ValidationException') {
-      return new Error(`Bedrock参数验证失败: ${errorMessage}`)
-    }
-
-    if (error.name === 'ThrottlingException') {
-      return new Error('Bedrock请求限流，请稍后重试')
-    }
-
-    if (error.name === 'AccessDeniedException') {
-      return new Error('Bedrock访问被拒绝，请检查IAM权限')
-    }
-
-    if (error.name === 'ModelNotReadyException') {
-      return new Error('Bedrock模型未就绪，请稍后重试')
-    }
-
-    return new Error(`Bedrock服务错误: ${errorMessage}`)
+    const clientError = buildClientError({
+      statusCode: this._getErrorStatusCode(error),
+      protocol: 'anthropic',
+      upstreamBody: error.name === 'ValidationException' ? { message: error.message } : null,
+    })
+    return Object.assign(new Error(clientError.body.error.message), { clientError })
   }
 
   // 获取可用模型列表

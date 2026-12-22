@@ -2,9 +2,31 @@
   <div class="stats-query-page tab-content">
     <ApiKeyInput />
     <div class="flex flex-wrap items-center gap-2">
-      <button v-if="apiStatsStore.testApiKey" class="btn btn-secondary rounded-lg border border-solid px-3 py-2 text-sm" type="button" @click="credentialHistory.open()">换 Key 记录</button>
-      <button v-if="apiStatsStore.testApiKey" class="btn btn-secondary rounded-lg border border-solid px-3 py-2 text-sm" type="button" @click="quotaHistory.open({ name: statsData?.name || '' })">额度变动记录</button>
-      <RotateKeyModal :api-key="apiStatsStore.testApiKey" mode="key" @rotated="onKeyRotated" />
+      <button
+        v-if="apiStatsStore.testApiKey"
+        class="btn btn-secondary rounded-lg border border-solid px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+        :disabled="Boolean(rotateDisabledReason)"
+        :title="rotateDisabledReason"
+        type="button"
+        @click="credentialHistory.open()"
+      >
+        换 Key 记录
+      </button>
+      <button
+        v-if="apiStatsStore.testApiKey"
+        class="btn btn-secondary rounded-lg border border-solid px-3 py-2 text-sm"
+        type="button"
+        @click="quotaHistory.open({ name: statsData?.name || '' })"
+      >
+        额度变动记录
+      </button>
+      <RotateKeyModal
+        :api-key="apiStatsStore.testApiKey"
+        :disabled="Boolean(rotateDisabledReason)"
+        :disabled-title="rotateDisabledReason"
+        mode="key"
+        @rotated="onKeyRotated"
+      />
     </div>
     <CustomerCredentialHistoryModal ref="credentialHistory" :api-key="apiStatsStore.testApiKey" />
     <CustomerQuotaHistoryModal ref="quotaHistory" :api-key="apiStatsStore.testApiKey" />
@@ -66,13 +88,17 @@
                 <button
                   :class="[
                     'test-btn flex items-center justify-center gap-1 whitespace-nowrap px-3 py-1.5 text-sm font-medium',
-                    !hasAnyTestPermission ? 'cursor-not-allowed opacity-50' : ''
+                    !hasAnyTestPermission || isCurrentKeyExpired
+                      ? 'cursor-not-allowed opacity-50'
+                      : ''
                   ]"
-                  :disabled="loading || !hasAnyTestPermission"
+                  :disabled="loading || !hasAnyTestPermission || isCurrentKeyExpired"
                   :title="
-                    hasAnyTestPermission
-                      ? '测试 API'
-                      : `当前 Key 可用服务: ${availableServicesText}`
+                    isCurrentKeyExpired
+                      ? 'API Key 已过期，请先续期或兑换时间卡后再测试'
+                      : hasAnyTestPermission
+                        ? '测试 API'
+                        : `当前 Key 可用服务: ${availableServicesText}`
                   "
                   @click="toggleTestMenu"
                 >
@@ -146,7 +172,14 @@
 
         <ModelUsageStats />
 
-        <AvailableRoutesPanel v-if="!multiKeyMode" :key="statsData.id" :api-id="statsData.id" :api-key="testApiKey" :routing="statsData.routing" />
+        <AvailableRoutesPanel
+          v-if="!multiKeyMode"
+          :key="statsData.id"
+          :api-id="statsData.id"
+          :api-key="testApiKey"
+          :is-expired="isCurrentKeyExpired"
+          :routing="statsData.routing"
+        />
       </div>
     </div>
 
@@ -202,24 +235,48 @@ import UnifiedTestModal from '@/components/common/unified_test_modal.vue'
 const apiStatsStore = useApiStatsStore()
 const credentialHistory = ref(null)
 const quotaHistory = ref(null)
-const onKeyRotated = async ({ key }) => { apiStatsStore.apiKey = key; await apiStatsStore.queryStats() }
-const { apiId, testApiKey, loading, error, statsPeriod, statsData, multiKeyMode, modelStatsLoading } =
-  storeToRefs(apiStatsStore)
+const onKeyRotated = async ({ key }) => {
+  apiStatsStore.apiKey = key
+  await apiStatsStore.queryStats()
+}
+const {
+  apiId,
+  testApiKey,
+  loading,
+  error,
+  statsPeriod,
+  statsData,
+  multiKeyMode,
+  modelStatsLoading
+} = storeToRefs(apiStatsStore)
 const { switchPeriod } = apiStatsStore
+
+const isCurrentKeyExpired = computed(() => Boolean(statsData.value?.isExpired))
+const rotateDisabledReason = computed(() => {
+  if (statsData.value?.selfRenewal?.requiresUserLogin) {
+    return '此 Key 已绑定用户账号，请登录用户中心更换 Key'
+  }
+  if (isCurrentKeyExpired.value) {
+    return '已过期 Key 不能自助更换，请先续期、兑换时间卡或联系管理员'
+  }
+  return ''
+})
 
 const errorKeyMatch = computed(() => {
   const text = error.value
   if (typeof text !== 'string' || !text.startsWith('API Key "')) {
     return null
   }
-  // 从末尾找分隔 `" `，避免 key 名含引号时贪婪匹配拆错
-  const rest = text.slice('API Key "'.length)
+  // 先截取双语分隔符前的中文段，避免右侧英文 `API Key "xxx"` 干扰引号定位
+  const zhPart = text.includes(' / ') ? text.slice(0, text.indexOf(' / ')) : text
+  const enPart = text.includes(' / ') ? text.slice(text.indexOf(' / ')) : ''
+  const rest = zhPart.slice('API Key "'.length)
   const splitAt = rest.lastIndexOf('" ')
   if (splitAt <= 0) {
     return null
   }
   const name = rest.slice(0, splitAt)
-  const suffix = rest.slice(splitAt + 2)
+  const suffix = `${rest.slice(splitAt + 2)}${enPart}`
   if (!name || !suffix) {
     return null
   }
@@ -230,12 +287,19 @@ const showTestModal = ref(false)
 const showTestMenu = ref(false)
 const testMenuRef = ref(null)
 const testServiceType = ref('claude')
-const testRouteFormat = computed(() => ({ claude: 'claude-messages', gemini: 'gemini-generate', openai: 'openai-responses' })[testServiceType.value])
+const testRouteFormat = computed(
+  () =>
+    ({ claude: 'claude-messages', gemini: 'gemini-generate', openai: 'openai-responses' })[
+      testServiceType.value
+    ]
+)
 const defaultTestRoute = computed(() => {
   const code = statsData.value?.routing?.defaults[testRouteFormat.value]
   return statsData.value?.routing?.routes.find((route) => route.code === code) ?? null
 })
-const defaultTestModelDetails = computed(() => statsData.value?.routing?.defaultModelDetailsByFormat?.[testRouteFormat.value] ?? [])
+const defaultTestModelDetails = computed(
+  () => statsData.value?.routing?.defaultModelDetailsByFormat?.[testRouteFormat.value] ?? []
+)
 const defaultTestModels = computed(() => defaultTestModelDetails.value.map((model) => model.id))
 const showUsageTimelineDialog = ref(false)
 

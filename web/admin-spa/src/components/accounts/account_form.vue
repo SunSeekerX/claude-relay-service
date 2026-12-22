@@ -1167,9 +1167,6 @@
                     <span class="text-sm text-gray-700 dark:text-gray-300">{{ model }}</span>
                   </label>
                 </div>
-                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                  选择此部署支持的模型类型
-                </p>
               </div>
             </div>
 
@@ -1187,9 +1184,6 @@
                     />
                     <span class="text-sm text-gray-700 dark:text-gray-300">启用限流机制</span>
                   </label>
-                  <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    启用后，当账号返回429错误时将暂停调度一段时间
-                  </p>
                 </div>
 
                 <div v-if="form.enableRateLimit">
@@ -1203,9 +1197,6 @@
                     placeholder="默认60分钟"
                     type="number"
                   />
-                  <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    账号被限流后暂停调度的时间（分钟）
-                  </p>
                 </div>
               </div>
             </div>
@@ -1334,9 +1325,6 @@
                     />
                     <span class="text-sm text-gray-700 dark:text-gray-300">启用限流机制</span>
                   </label>
-                  <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    启用后，当账号返回429错误时将暂停调度一段时间
-                  </p>
                 </div>
 
                 <div v-if="form.enableRateLimit">
@@ -1350,9 +1338,6 @@
                     placeholder="默认60分钟"
                     type="number"
                   />
-                  <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    账号被限流后暂停调度的时间（分钟）
-                  </p>
                 </div>
               </div>
 
@@ -2837,9 +2822,6 @@
                   />
                   <span class="text-sm text-gray-700">启用限流机制</span>
                 </label>
-                <p class="mt-1 text-sm text-gray-500">
-                  启用后，当账号返回429错误时将暂停调度一段时间
-                </p>
               </div>
 
               <div v-if="form.enableRateLimit">
@@ -2852,7 +2834,6 @@
                   min="1"
                   type="number"
                 />
-                <p class="mt-1 text-sm text-gray-500">账号被限流后暂停调度的时间（分钟）</p>
               </div>
             </div>
           </div>
@@ -3106,9 +3087,6 @@
                   />
                   <span class="text-sm text-gray-700">启用限流机制</span>
                 </label>
-                <p class="mt-1 text-sm text-gray-500">
-                  启用后，当账号返回429错误时将暂停调度一段时间
-                </p>
               </div>
 
               <div v-if="form.enableRateLimit">
@@ -3121,7 +3099,6 @@
                   min="1"
                   type="number"
                 />
-                <p class="mt-1 text-sm text-gray-500">账号被限流后暂停调度的时间（分钟）</p>
               </div>
             </div>
           </div>
@@ -3228,7 +3205,6 @@
                   <span class="text-sm text-gray-700 dark:text-gray-300">{{ model }}</span>
                 </label>
               </div>
-              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">选择此部署支持的模型类型</p>
             </div>
           </div>
           </div>

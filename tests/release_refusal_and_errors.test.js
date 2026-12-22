@@ -82,7 +82,7 @@ describe('Responses refusal survives Claude response conversion', () => {
 
 describe('public request error codes retain client recovery semantics', () => {
   it.each(['invalid_image', 'invalid_encrypted_content', 'context_length_exceeded', 'previous_response_not_found'])(
-    'preserves %s while sanitizing text',
+    'preserves %s while sanitizing text and producing bilingual message',
     (code) => {
       const result = buildClientError({
         statusCode: 400,
@@ -94,12 +94,12 @@ describe('public request error codes retain client recovery semantics', () => {
           },
         },
       })
-      expect(result.body.error).toEqual({
-        type: 'invalid_request_error',
-        code,
-        param: 'input[0].content[1].image_url',
-        message: 'bad input [upstream]',
-      })
+      expect(result.body.error.type).toBe('invalid_request_error')
+      expect(result.body.error.code).toBe(code)
+      expect(result.body.error.param).toBe('input[0].content[1].image_url')
+      expect(result.body.error.message).toContain(' / bad input [upstream]')
+      expect(result.body.error.message).not.toContain('private.example')
+      expect(result.body.error.message).not.toContain('secret')
     },
   )
 

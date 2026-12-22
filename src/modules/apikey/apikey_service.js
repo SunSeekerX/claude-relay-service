@@ -224,11 +224,12 @@ class ApiKeyService {
   }
 
   // 额度卡业务与首次激活共用 Key 写入入口，由调用方将关联业务记录一并提交。
-  queueEntitlementUpdate(transaction, keyId, updates) {
+  queueEntitlementUpdate(transaction, keyData, updates) {
+    const keyId = keyData.id
     const fields = Object.fromEntries(Object.entries(updates).map(([field, value]) => [field, String(value ?? '')]))
     fields.updatedAt = new Date().toISOString()
     transaction.hset(RedisKeys.apiKey.byId(keyId), fields)
-    transaction.expire(RedisKeys.apiKey.byId(keyId), TTL.apiKeyData)
+    transaction.expire(RedisKeys.apiKey.byId(keyId), TTL.apiKeyDataForExpiry(updates.expiresAt ?? keyData.expiresAt))
     if (updates.lastUsedAt) {
       transaction.zadd(RedisKeys.apiKey.idx.lastUsedAt, Date.parse(updates.lastUsedAt), keyId)
     }
@@ -265,7 +266,7 @@ class ApiKeyService {
         ...(enableKey ? { isActive: 'true' } : {}),
       }
       const transaction = client.multi()
-      this.queueEntitlementUpdate(transaction, keyId, updates)
+      this.queueEntitlementUpdate(transaction, keyData, updates)
       if (enableKey) {
         await apiKeyIndexService.updateIndex(keyId, { isActive: true }, keyData, transaction)
       }
@@ -410,7 +411,7 @@ class ApiKeyService {
       })
     }
     multi.hset(redisKey, keyData)
-    multi.expire(redisKey, 86400 * 365)
+    multi.expire(redisKey, TTL.apiKeyDataForExpiry(keyData.expiresAt))
     appendCredentialSnapshot(multi, keyId, keyData, 'create', {
       kind: keyData.createdBy,
       id: keyData.userId,
@@ -619,6 +620,7 @@ class ApiKeyService {
           id: keyData.id,
           name: keyData.name,
           description: keyData.description,
+          isActive: keyData.isActive === 'true' || keyData.isActive === true,
           createdAt: keyData.createdAt,
           expiresAt: keyData.expiresAt,
           // 计费模式：消费热路径据此走预付费余额闸门（auth.js），缺省按后付费
@@ -663,8 +665,8 @@ class ApiKeyService {
     }
   }
 
-  // 验证API Key（仅用于统计查询，不触发激活）
-  async validateApiKeyForStats(apiKey) {
+  // 验证API Key（仅用于统计查询/支付签发，不触发激活；allowExpired 仅限只读统计查询链路显式传入，默认 false 严格拦截过期 Key）
+  async validateApiKeyForStats(apiKey, { allowExpired = false } = {}) {
     try {
       if (!apiKey || !apiKey.startsWith(this.prefix)) {
         return { valid: false, error: 'Invalid API key format' }
@@ -681,9 +683,8 @@ class ApiKeyService {
       }
 
       // key 状态校验（删除→视为不存在 / 禁用 / 过期 / 所属用户停用）抽到共用助手，
-      // 保证与支付 token 复核路径（validateKeyActiveById）判据一致、不漂移。
-      // 已删除的 Key 一律视为不存在：删除/恢复是受控状态机，这条认证旁路也不得放行（与主认证 validateApiKey 一致）。
-      const usable = await this._validateKeyUsableStatus(keyData)
+      // 默认 allowExpired=false 保证支付 token 签发与连通测试严格拦截过期 Key；只读统计页显式传 allowExpired=true。
+      const usable = await this._validateKeyUsableStatus(keyData, { allowExpired })
       if (!usable.valid) {
         return usable
       }
@@ -734,8 +735,12 @@ class ApiKeyService {
           id: keyData.id,
           name: keyData.name,
           description: keyData.description,
+          isActive: keyData.isActive === 'true' || keyData.isActive === true,
           createdAt: keyData.createdAt,
           expiresAt: keyData.expiresAt,
+          isExpired: isApiKeyExpired(keyData),
+          lastSelfRenewalAt: keyData.lastSelfRenewalAt || null,
+          userId: keyData.userId || '',
           // 添加激活相关字段
           expirationMode: keyData.expirationMode || 'fixed',
           isActivated: keyData.isActivated === 'true',
@@ -1654,9 +1659,10 @@ class ApiKeyService {
         updatedData.updatedAt = new Date().toISOString()
 
         const redisKey = RedisKeys.apiKey.byId(keyId)
+        const effectiveExpiresAt = updatedData.expiresAt !== undefined ? updatedData.expiresAt : keyData.expiresAt
         const commands = [
           ['hset', redisKey, ...Object.entries(updatedData).flat()],
-          ['expire', redisKey, TTL.apiKeyData],
+          ['expire', redisKey, TTL.apiKeyDataForExpiry(effectiveExpiresAt)],
         ]
         const queue = new Proxy(
           {},
@@ -1804,7 +1810,7 @@ class ApiKeyService {
       const multi = client.multi()
       multi.hset(redisKey, updatedData)
       appendCredentialSnapshot(multi, keyId, keyData, 'delete', { kind: deletedByType, name: deletedBy })
-      multi.expire(redisKey, 86400 * 365)
+      multi.expire(redisKey, TTL.apiKeyData)
       multi.zadd(apiKeyIndexService.INDEX_KEYS.DELETED_AT, new Date(updatedData.deletedAt).getTime(), keyId)
       // 状态集合随 hash 在同一 MULTI 维护：移出 ACTIVE、移入 DELETED，避免"软删后仍出现在主列表"（残留漂移由重建愈合）
       multi.srem(apiKeyIndexService.INDEX_KEYS.ACTIVE_SET, keyId)
@@ -1891,7 +1897,7 @@ class ApiKeyService {
       const multi = client.multi()
       multi.hset(redisKey, updatedData)
       multi.hdel(redisKey, 'isDeleted', 'deletedAt', 'deletedBy', 'deletedByType')
-      multi.expire(redisKey, 86400 * 365)
+      multi.expire(redisKey, TTL.apiKeyDataForExpiry(updatedData.expiresAt))
       multi.zrem(apiKeyIndexService.INDEX_KEYS.DELETED_AT, keyId)
       // 状态集合随 hash 在同一 MULTI 维护：移入 ACTIVE、移出 DELETED，避免"恢复后仍从主列表消失"的假阴性（残留漂移由重建愈合）
       multi.sadd(apiKeyIndexService.INDEX_KEYS.ACTIVE_SET, keyId)
@@ -3181,6 +3187,7 @@ class ApiKeyService {
           createdAt: key.createdAt,
           lastUsedAt: key.lastUsedAt,
           expiresAt: key.expiresAt,
+          lastSelfRenewalAt: key.lastSelfRenewalAt || null,
           usage,
           dailyCost,
           totalCost: costStats.total,
@@ -3479,8 +3486,8 @@ class ApiKeyService {
 
   // key 可用性状态校验（删除/禁用/过期/所属用户停用），供 validateApiKeyForStats（签发）与
   // validateKeyActiveById（支付 token 每请求复核）共用，确保两条路径判据永远一致、不漂移。
-  // 入参 keyData 须已存在（非空）。返回 { valid:true } 或 { valid:false, error, keyName? }。
-  async _validateKeyUsableStatus(keyData) {
+  // allowExpired 默认 false，仅只读统计查询链路显式传 true。
+  async _validateKeyUsableStatus(keyData, { allowExpired = false } = {}) {
     if (keyData.isDeleted === 'true' || keyData.isDeleted === true) {
       return { valid: false, error: 'API key not found' }
     }
@@ -3488,7 +3495,7 @@ class ApiKeyService {
       const keyName = keyData.name || 'Unknown'
       return { valid: false, error: `API Key "${keyName}" 已被禁用`, keyName }
     }
-    if (isApiKeyExpired(keyData)) {
+    if (!allowExpired && isApiKeyExpired(keyData)) {
       const keyName = keyData.name || 'Unknown'
       return { valid: false, error: `API Key "${keyName}" 已过期`, keyName }
     }
@@ -3503,6 +3510,11 @@ class ApiKeyService {
       }
     }
     return { valid: true }
+  }
+
+  // 只读统计查询专用（apiId 分支复用）：拦截删除、手动禁用与所属用户停用，允许自然过期 Key 查看统计面板以自助续期或兑换时间卡
+  async validateKeyReadableForStats(keyData) {
+    return this._validateKeyUsableStatus(keyData, { allowExpired: true })
   }
 
   // 复核 key 当前是否仍可用（被删/禁用/过期、所属用户停用则失效）。供支付会话 token 每请求复核，

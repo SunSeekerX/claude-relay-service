@@ -10,7 +10,12 @@ import {
 import { createWsFrameSniffer, parseWsClientMessage } from '../../common/gateway_ws_frame_sniffer.js'
 import { connectWebSocketUpstream } from '../../common/gateway_ws_upstream.js'
 import { authenticateApiKeyForUpgrade } from '../../common/gateway_ws_api_key_auth.js'
-import { buildClientError, buildWebSocketClientError } from '../../common/client_error_builder.js'
+import {
+  buildClientError,
+  buildWebSocketClientError,
+  writeHttpUpgradeError,
+  writeUpstreamHttpUpgradeError,
+} from '../../common/client_error_builder.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { logger } from '../../common/logger.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
@@ -47,7 +52,12 @@ export const handleGrokSpeechWebSocket = async (req, socket, head) => {
     onLeaseExpired: () => socket.destroy(),
   })
   if (!auth.ok) {
-    socket.end(`HTTP/1.1 ${auth.status} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+    writeHttpUpgradeError(socket, {
+      req,
+      statusCode: auth.status,
+      code: auth.code,
+      message: auth.message,
+    })
     return
   }
   let account = null
@@ -188,7 +198,16 @@ export const handleGrokSpeechWebSocket = async (req, socket, head) => {
     }
   } catch (error) {
     if (!endpoint && !socket.destroyed) {
-      socket.end(`HTTP/1.1 ${error.statusCode ?? 502} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+      if (error.upstream) {
+        writeUpstreamHttpUpgradeError(socket, { req, statusCode: error.statusCode })
+      } else {
+        writeHttpUpgradeError(socket, {
+          req,
+          statusCode: error.statusCode ?? 502,
+          code: error.code ?? 'upstream_error',
+          message: error.statusCode && error.statusCode < 500 ? error.message : '',
+        })
+      }
     }
     await finish(error)
   }

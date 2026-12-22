@@ -56,6 +56,7 @@ export const SYSTEM_CONFIG_SPECS = [
   { name: 'testPromptConfig', key: RedisKeys.testPromptConfig, type: 'json' },
   { name: 'adminLoginSettings', key: RedisKeys.adminLogin.settings, type: 'json' },
   { name: 'apiKeyQuickAdjustSettings', key: RedisKeys.apiKey.quickAdjustSettings, type: 'json' },
+  { name: 'apiKeySelfRenewalSettings', key: RedisKeys.apiKey.selfRenewalSettings, type: 'json', optional: true },
   { name: 'proxySettings', key: RedisKeys.proxy.settings, type: 'json' },
   { name: 'tokenizerSettings', key: RedisKeys.tokenizer.settings, type: 'json' },
 ]

@@ -84,7 +84,7 @@ export const resolveStatusCode = resolveBodyCode
 export const resolveHttpStatus = (bodyCode, _error) => bodyCode
 
 // 生产环境 5xx 文案脱敏（return fail(500, upstream) 与 throw 共用）
-const sanitizeOutboundMsg = (code, msg, expose) => {
+const sanitizeOutboundMsg = (code, msg, expose, serverFallback = '服务器内部错误') => {
   if (code < 500) {
     return msg
   }
@@ -94,11 +94,11 @@ const sanitizeOutboundMsg = (code, msg, expose) => {
   if (env.NODE_ENV === 'development') {
     return msg
   }
-  return '服务器内部错误'
+  return serverFallback
 }
 
 // 成功/失败信封统一出口：HTTP === body.code
-export const sendResult = (res, body, httpStatus) => {
+export const sendResult = (res, body, httpStatus, options = {}) => {
   if (res.headersSent) {
     return res
   }
@@ -109,7 +109,7 @@ export const sendResult = (res, body, httpStatus) => {
   const expose = body?.expose === true || status < 500
   const payload = {
     code: body.code,
-    msg: sanitizeOutboundMsg(status, body.msg, expose),
+    msg: sanitizeOutboundMsg(status, body.msg, expose, options.serverMsg || '服务器内部错误'),
   }
   if (body.data !== undefined) {
     payload.data = body.data
@@ -147,7 +147,7 @@ export const sendError = (res, error, options = {}) => {
   } else {
     msg = error?.message || '请求失败'
   }
-  msg = sanitizeOutboundMsg(bodyCode, msg, expose)
+  msg = sanitizeOutboundMsg(bodyCode, msg, expose, serverMsg || '服务器内部错误')
   applyHeaders(res, error?.headers)
   applyHeaders(res, optionHeaders)
   const body = fail(bodyCode, msg, {

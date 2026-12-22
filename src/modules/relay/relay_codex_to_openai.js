@@ -1,4 +1,6 @@
+import { buildClientError } from '../../common/client_error_builder.js'
 import { resolveResponsesConfiguration } from './relay_responses_configuration.js'
+import { isResponsesRateLimitError } from './relay_responses_stream_state.js'
 import { normalizeNamedToolNotifications, requireResponsesCallId } from './relay_responses_tool_context.js'
 /**
  * Codex Responses API → OpenAI Chat Completions 格式转换器
@@ -146,14 +148,12 @@ export class CodexToOpenAIConverter {
 
     // response.failed → 返回 error 结构（与流式 _handleResponseError 一致）
     if (resp.status === 'failed') {
-      const err = resp.error || {}
-      return {
-        error: {
-          message: err.message || 'Response failed',
-          type: err.type || 'server_error',
-          code: err.code || null,
-        },
-      }
+      const status = isResponsesRateLimitError(resp.error) ? 429 : 502
+      return buildClientError({
+        statusCode: status,
+        protocol: 'openai',
+        upstreamBody: { error: resp.error },
+      }).body
     }
 
     const finishReason = toolCalls.length > 0 ? 'tool_calls' : this._mapResponseStatus(resp)
@@ -322,16 +322,13 @@ export class CodexToOpenAIConverter {
 
     // response.failed → 转为 error SSE 事件（保留错误语义）
     if (resp.status === 'failed') {
-      const err = resp.error || {}
-      results.push(
-        `data: ${JSON.stringify({
-          error: {
-            message: err.message || 'Response failed',
-            type: err.type || 'server_error',
-            code: err.code || null,
-          },
-        })}\n\n`,
-      )
+      const status = isResponsesRateLimitError(resp.error) ? 429 : 502
+      const clientErr = buildClientError({
+        statusCode: status,
+        protocol: 'openai',
+        upstreamBody: { error: resp.error },
+      })
+      results.push(`data: ${JSON.stringify(clientErr.body)}\n\n`)
     }
 
     // response.incomplete 及其他非 failed 状态 → 带 finish_reason 的终止 chunk
@@ -354,14 +351,14 @@ export class CodexToOpenAIConverter {
 
   _handleStreamError(eventData) {
     // type: "error" → 转为 OpenAI 格式的 error SSE 事件
-    const errorObj = {
-      error: {
-        message: eventData.message || 'Unknown error',
-        type: 'server_error',
-        code: eventData.code || null,
-      },
-    }
-    return [`data: ${JSON.stringify(errorObj)}\n\n`]
+    const rawErr = eventData?.error && typeof eventData.error === 'object' ? eventData.error : eventData
+    const status = isResponsesRateLimitError(rawErr) ? 429 : 502
+    const clientErr = buildClientError({
+      statusCode: status,
+      protocol: 'openai',
+      upstreamBody: { error: rawErr },
+    })
+    return [`data: ${JSON.stringify(clientErr.body)}\n\n`]
   }
 
   // --- 工具方法 ---

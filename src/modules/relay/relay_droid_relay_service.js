@@ -399,25 +399,28 @@ class DroidRelayService {
       }
 
       if (error.response) {
-        // HTTP 错误响应
-        return {
+        const clientErr = buildClientError({
           statusCode: error.response.status,
+          protocol: normalizedEndpoint === 'anthropic' ? 'anthropic' : 'openai',
+          upstreamBody: error.response.data,
+        })
+        return {
+          statusCode: clientErr.statusCode,
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(
-            error.response.data || {
-              error: 'upstream_error',
-              message: error.message,
-            },
-          ),
+          body: JSON.stringify(clientErr.body),
         }
       }
 
-      // 网络错误或其他错误（统一返回 4xx）
       const mappedStatus = this._mapNetworkErrorStatus(error)
+      const networkErr = buildClientError({
+        statusCode: mappedStatus === 408 ? 504 : 502,
+        protocol: normalizedEndpoint === 'anthropic' ? 'anthropic' : 'openai',
+        upstreamBody: { error: { code: error?.code || 'upstream_network_error', message: error?.message } },
+      })
       return {
-        statusCode: mappedStatus,
+        statusCode: networkErr.statusCode,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this._buildNetworkErrorBody(error)),
+        body: JSON.stringify(networkErr.body),
       }
     }
   }
@@ -492,10 +495,44 @@ class DroidRelayService {
               observedServiceTier = response.service_tier
             }
             state.observe(data)
-            upstreamSentError ||= data.type === 'error' || data.type === 'response.failed'
+            upstreamSentError ||= data.type === 'error' || data.type === 'response.failed' || Boolean(data.error)
           } else if (event.type === 'done' && endpointType === 'comm') {
             state.sawDone = true
           }
+        }
+      }
+      const forwardFrames = (frames) => {
+        let out = ''
+        for (const frame of frames) {
+          const event = IncrementalSSEParser.parseFrame(frame)
+          observe([event])
+          if (event.type === 'data') {
+            const rawData = event.data
+            const eventType = rawData?.type || event.name
+            if (eventType === 'error' || eventType === 'response.failed' || Boolean(rawData?.error)) {
+              if (endpointType === 'openai') {
+                const { clientError } = state.result()
+                if (clientError) {
+                  const prefix = clientError.type === 'response.failed' ? 'event: response.failed\n' : ''
+                  out += `${prefix}data: ${JSON.stringify(clientError)}\n\n`
+                  continue
+                }
+              }
+              const errStatus =
+                rawData?.error?.code === 'rate_limit_exceeded' || rawData?.code === 'rate_limit_exceeded' ? 429 : 502
+              const mapped = buildClientError({
+                statusCode: errStatus,
+                protocol: endpointType === 'anthropic' ? 'anthropic' : 'openai',
+                upstreamBody: rawData,
+              })
+              out += `${endpointType === 'comm' ? '' : 'event: error\n'}data: ${JSON.stringify(mapped.body)}\n\n`
+              continue
+            }
+          }
+          out += frame
+        }
+        if (out && !clientResponse.destroyed && !clientResponse.writableEnded && !clientResponse.write(out)) {
+          void backpressure?.waitForDrain()
         }
       }
       const finishStream = async (transportError = null) => {
@@ -505,7 +542,7 @@ class DroidRelayService {
         finishing = true
         try {
           try {
-            observe(parser.finish())
+            forwardFrames(parser.finishFrames())
           } catch (error) {
             transportError = error
           }
@@ -544,12 +581,16 @@ class DroidRelayService {
           }
           if (!clientResponse.destroyed && !clientResponse.writableEnded) {
             if (result.statusCode >= 400 && !upstreamSentError) {
-              const error = buildClientError({
-                statusCode: result.statusCode,
-                protocol: endpointType === 'anthropic' ? 'anthropic' : 'openai',
-                upstreamBody: { error: { code: result.errorCode, message: result.errorMessage } },
-              })
-              clientResponse.write(`event: error\ndata: ${JSON.stringify(error.body)}\n\n`)
+              if (endpointType === 'openai' && result.clientError?.type === 'response.failed') {
+                clientResponse.write(`event: response.failed\ndata: ${JSON.stringify(result.clientError)}\n\n`)
+              } else {
+                const error = buildClientError({
+                  statusCode: result.statusCode,
+                  protocol: endpointType === 'anthropic' ? 'anthropic' : 'openai',
+                  upstreamBody: { error: { code: result.errorCode, message: result.errorMessage } },
+                })
+                clientResponse.write(`event: error\ndata: ${JSON.stringify(error.body)}\n\n`)
+              }
             }
             clientResponse.end()
           }
@@ -630,13 +671,23 @@ class DroidRelayService {
                 logger.error('处理 Droid 流式4xx 异常失败:', handlingError)
               })
             }
-            if (!clientResponse.headersSent) {
-              clientResponse.status(res.statusCode).json({
-                error: 'upstream_error',
-                details: body,
-              })
+            let parsedBody = body
+            if (typeof body === 'string' && body.trim()) {
+              try {
+                parsedBody = JSON.parse(body)
+              } catch {
+                parsedBody = body
+              }
             }
-            resolveOnce({ statusCode: res.statusCode, streaming: true })
+            const clientErr = buildClientError({
+              statusCode: res.statusCode,
+              protocol: endpointType === 'anthropic' ? 'anthropic' : 'openai',
+              upstreamBody: parsedBody,
+            })
+            if (!clientResponse.headersSent) {
+              clientResponse.status(clientErr.statusCode).json(clientErr.body)
+            }
+            resolveOnce({ statusCode: clientErr.statusCode, streaming: true })
           })
 
           res.on('close', () => {
@@ -658,10 +709,7 @@ class DroidRelayService {
         backpressure = createStreamBackpressure(res, clientResponse)
         res.on('data', (chunk) => {
           try {
-            observe(parser.feed(chunk))
-            if (!clientResponse.destroyed && !clientResponse.writableEnded && !clientResponse.write(chunk)) {
-              void backpressure.waitForDrain()
-            }
+            forwardFrames(parser.feedFrames(chunk))
           } catch (error) {
             res.destroy(error)
             handleStreamError(error)
@@ -1321,23 +1369,6 @@ class DroidRelayService {
     }
 
     return 424
-  }
-
-  _buildNetworkErrorBody(error) {
-    const body = {
-      error: 'relay_upstream_failure',
-      message: error?.message || '上游请求失败',
-    }
-
-    if (error?.code) {
-      body.code = error.code
-    }
-
-    if (error?.config?.url) {
-      body.upstream = error.config.url
-    }
-
-    return body
   }
 
   /**

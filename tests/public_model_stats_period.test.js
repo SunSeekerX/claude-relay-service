@@ -14,13 +14,18 @@ const mocks = {
   '../src/infra/redis.js': {
     redis: {
       getClientSafe: () => ({}),
+      getApiKey: async (id) => ({ id, isActive: 'true', isDeleted: 'false' }),
       getDateInTimezone: () => new Date(2026, 9, 24, 12),
       getDateStringInTimezone: () => '2026-10-24',
       scanAndGetAllChunked,
     },
   },
   '../src/common/logger.js': { logger },
-  '../src/modules/apikey/apikey_service.js': { apiKeyService: {} },
+  '../src/modules/apikey/apikey_service.js': {
+    apiKeyService: {
+      validateKeyReadableForStats: async () => ({ valid: true }),
+    },
+  },
   '../src/modules/pricing/pricing_cost_calculator.js': { CostCalculator: { resolveModelStatsCost } },
   '../src/modules/account/account_claude_service.js': { claudeAccountService: {} },
   '../src/modules/account/account_openai_service.js': {},

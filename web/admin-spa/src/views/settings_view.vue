@@ -27,7 +27,9 @@
           style="border-color: var(--divider-color)"
         >
           <template v-for="group in sectionGroups" :key="group.key">
-            <div class="px-2 pb-1 pt-3 text-sm font-semibold text-gray-500 first:pt-1 dark:text-gray-400">
+            <div
+              class="px-2 pb-1 pt-3 text-sm font-semibold text-gray-500 first:pt-1 dark:text-gray-400"
+            >
               {{ group.label }}
             </div>
             <router-link
@@ -49,7 +51,13 @@
 
       <div
         class="settings-main custom-scrollbar min-h-0 min-w-0 flex-1 px-3 sm:px-4 md:px-6"
-        :class="isFullTableSection ? 'flex flex-col overflow-hidden' : isDesktopFullHeight ? 'md:flex md:flex-col md:overflow-hidden' : 'md:overflow-y-auto'"
+        :class="
+          isFullTableSection
+            ? 'flex flex-col overflow-hidden'
+            : isDesktopFullHeight
+              ? 'md:flex md:flex-col md:overflow-hidden'
+              : 'md:overflow-y-auto'
+        "
       >
         <div v-if="bootLoading" class="py-12 text-center">
           <div class="loading-spinner mx-auto mb-4"></div>
@@ -59,7 +67,10 @@
         <div
           v-else
           class="settings-panel py-1"
-          :class="{ 'min-h-0 flex-1 overflow-hidden': isFullTableSection, 'md:flex md:min-h-0 md:flex-1 md:flex-col md:overflow-hidden': isDesktopFullHeight }"
+          :class="{
+            'min-h-0 flex-1 overflow-hidden': isFullTableSection,
+            'md:flex md:min-h-0 md:flex-1 md:flex-col md:overflow-hidden': isDesktopFullHeight
+          }"
         >
           <!-- 首次进入某分区才挂载；之后 v-show 保活，避免切 tab 丢草稿，也避免一进设置就全量打接口 -->
           <BrandingSettingsSection
@@ -103,7 +114,11 @@
             v-if="visitedSections.protocol"
             v-show="activeSection === 'protocol'"
           />
-          <TokenizerManagementSection v-if="visitedSections.tokenizers" v-show="activeSection === 'tokenizers'" :active="activeSection === 'tokenizers'" />
+          <TokenizerManagementSection
+            v-if="visitedSections.tokenizers"
+            v-show="activeSection === 'tokenizers'"
+            :active="activeSection === 'tokenizers'"
+          />
           <SecurityEventsView
             v-if="visitedSections.securityEvents"
             v-show="activeSection === 'securityEvents'"
@@ -163,8 +178,18 @@ const sectionGroups = [
     key: 'general',
     label: '基础设置',
     tabs: [
-      { key: 'branding', label: '品牌设置', icon: 'i-lucide-palette', hint: '站点名称、图标与入口展示' },
-      { key: 'admin', label: '后台管理', icon: 'i-lucide-settings', hint: '登录有效期与 API Key 快捷调整' },
+      {
+        key: 'branding',
+        label: '品牌设置',
+        icon: 'i-lucide-palette',
+        hint: '站点名称、图标与入口展示'
+      },
+      {
+        key: 'admin',
+        label: '后台管理',
+        icon: 'i-lucide-settings',
+        hint: '登录有效期、快捷调整与自助续期'
+      },
       { key: 'webhook', label: '通知设置', icon: 'i-lucide-bell', hint: 'Webhook 推送与通知渠道' }
     ]
   },
@@ -172,10 +197,30 @@ const sectionGroups = [
     key: 'relay',
     label: '转发与协议',
     tabs: [
-      { key: 'claude', label: '转发配置', icon: 'i-lucide-bot', hint: '客户端限制、会话绑定、请求明细与错误收集' },
-      { key: 'requestResources', label: '实例资源保护', icon: 'i-lucide-shield-check', hint: '在途请求数量和请求体总预算，默认不限制' },
-      { key: 'protocol', label: '协议转换', icon: 'i-lucide-git-branch', hint: '跨协议转换注册表与桥接说明' },
-      { key: 'tokenizers', label: '词表管理', icon: 'i-lucide-book-open', hint: '词表下载、更新应用、启停与模型规则' }
+      {
+        key: 'claude',
+        label: '转发配置',
+        icon: 'i-lucide-bot',
+        hint: '客户端限制、会话绑定、请求明细与错误收集'
+      },
+      {
+        key: 'requestResources',
+        label: '实例资源保护',
+        icon: 'i-lucide-shield-check',
+        hint: '在途请求数量和请求体总预算，默认不限制'
+      },
+      {
+        key: 'protocol',
+        label: '协议转换',
+        icon: 'i-lucide-git-branch',
+        hint: '跨协议转换注册表与桥接说明'
+      },
+      {
+        key: 'tokenizers',
+        label: '词表管理',
+        icon: 'i-lucide-book-open',
+        hint: '词表下载、更新应用、启停与模型规则'
+      }
     ]
   },
   {
@@ -183,7 +228,12 @@ const sectionGroups = [
     label: '计费与模型',
     tabs: [
       { key: 'serviceRates', label: '服务倍率', icon: 'i-lucide-scale', hint: '各服务计费倍率' },
-      { key: 'grokMediaPricing', label: 'Grok 计费', icon: 'i-lucide-image', hint: 'Grok 图片、视频与服务端工具单价' },
+      {
+        key: 'grokMediaPricing',
+        label: 'Grok 计费',
+        icon: 'i-lucide-image',
+        hint: 'Grok 图片、视频与服务端工具单价'
+      },
       { key: 'modelPricing', label: '模型价格', icon: 'i-lucide-coins', hint: '模型单价与价格表' }
     ]
   },
@@ -191,12 +241,42 @@ const sectionGroups = [
     key: 'operations',
     label: '安全与运维',
     tabs: [
-      { key: 'testModels', label: '测试模型', icon: 'i-lucide-flask-conical', hint: '连通性测试默认模型' },
-      { key: 'testPrompts', label: '访问测试题库', icon: 'i-lucide-list-checks', hint: '测试题目与选题方式' },
-      { key: 'securityEvents', label: '安全事件', icon: 'i-lucide-shield-alert', hint: '管理员登录尝试和限速结果' },
-      { key: 'auditLogs', label: '操作审计', icon: 'i-lucide-clipboard-list', hint: '全站管理后台写操作审计日志' },
-      { key: 'dataBackup', label: '数据备份', icon: 'i-lucide-database-backup', hint: '一键下载脱敏或完整业务备份快照' },
-      { key: 'systemUpdate', label: '系统更新', icon: 'i-lucide-download', hint: '在线版本更新、历史版本切换与一键回滚' }
+      {
+        key: 'testModels',
+        label: '测试模型',
+        icon: 'i-lucide-flask-conical',
+        hint: '连通性测试默认模型'
+      },
+      {
+        key: 'testPrompts',
+        label: '访问测试题库',
+        icon: 'i-lucide-list-checks',
+        hint: '测试题目与选题方式'
+      },
+      {
+        key: 'securityEvents',
+        label: '安全事件',
+        icon: 'i-lucide-shield-alert',
+        hint: '管理员登录尝试和限速结果'
+      },
+      {
+        key: 'auditLogs',
+        label: '操作审计',
+        icon: 'i-lucide-clipboard-list',
+        hint: '全站管理后台写操作审计日志'
+      },
+      {
+        key: 'dataBackup',
+        label: '数据备份',
+        icon: 'i-lucide-database-backup',
+        hint: '一键下载脱敏或完整业务备份快照'
+      },
+      {
+        key: 'systemUpdate',
+        label: '系统更新',
+        icon: 'i-lucide-download',
+        hint: '在线版本更新、历史版本切换与一键回滚'
+      }
     ]
   }
 ]
@@ -250,9 +330,7 @@ const bootLoading = ref(true)
 const shellRef = ref(null)
 const shellHeight = ref(null)
 const MOBILE_BREAKPOINT = 768
-const isMobileLayout = ref(
-  typeof window !== 'undefined' && window.innerWidth < MOBILE_BREAKPOINT
-)
+const isMobileLayout = ref(typeof window !== 'undefined' && window.innerWidth < MOBILE_BREAKPOINT)
 
 // 扣除 .tab-content 进场动画 translateY，避免动画期 top 偏大导致高度跳
 const getStableTop = (el) => {

@@ -54,7 +54,7 @@
     "lint:check": "eslint src cli scripts",
     "format": "prettier --write \"src/**/*.js\" \"cli/**/*.js\" \"scripts/**/*.js\"",
     "format:check": "prettier --check \"src/**/*.js\" \"cli/**/*.js\" \"scripts/**/*.js\"",
-    "gs": "git add -A && (git diff --cached --quiet || git commit -m \"1\") && git pull && git push"
+    "gs": "git add -A && (git diff --cached --quiet || git commit -m \"1\") && git pull --rebase && git push"
   },
   "dependencies": {
     "@agnai/sentencepiece-js": "1.1.1",

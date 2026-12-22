@@ -46,7 +46,7 @@ export const attach = (redisClient) => {
     }
 
     await client.hset(key, keyData)
-    await client.expire(key, TTL.apiKeyData) // 1年过期
+    await client.expire(key, TTL.apiKeyDataForExpiry(keyData?.expiresAt))
   }
 
   // hash + LAST_USED_AT 排序索引并入同一 MULTI 写（分数取自 keyData.lastUsedAt）。
@@ -59,7 +59,7 @@ export const attach = (redisClient) => {
     const ts = keyData.lastUsedAt ? new Date(keyData.lastUsedAt).getTime() : 0
     const multi = client.multi()
     multi.hset(key, keyData)
-    multi.expire(key, TTL.apiKeyData)
+    multi.expire(key, TTL.apiKeyDataForExpiry(keyData?.expiresAt))
     multi.zadd(RedisKeys.apiKey.idx.lastUsedAt, ts, keyId)
     const results = await multi.exec()
     if (!results) {

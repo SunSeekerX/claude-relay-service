@@ -824,10 +824,23 @@ describe('OpenAI Responses stream completion', () => {
     apiKeyService.recordUsage.mockResolvedValueOnce({ realCost: 0.544, ratedCost: 0.272 })
     if (stream) {
       const response = upstream([{ type: 'response.completed', response: { id: 'quota', usage } }])
-      await openaiResponsesRelayService._handleStreamResponse(response, res, limited, req.apiKey, 'gpt-test', jest.fn(), req)
+      await openaiResponsesRelayService._handleStreamResponse(
+        response,
+        res,
+        limited,
+        req.apiKey,
+        'gpt-test',
+        jest.fn(),
+        req,
+      )
     } else {
       await openaiResponsesRelayService._handleNormalResponse(
-        { status: 200, data: { usage } }, res, limited, req.apiKey, 'gpt-test', req,
+        { status: 200, data: { usage } },
+        res,
+        limited,
+        req.apiKey,
+        'gpt-test',
+        req,
       )
     }
     expect(openaiResponsesAccountService.updateUsageQuota).toHaveBeenCalledTimes(1)
@@ -1057,7 +1070,15 @@ describe('OpenAI Responses stream completion', () => {
       }),
     )
     const events = new IncrementalSSEParser().feed(res.chunks.join('')).filter((event) => event.type === 'data')
-    expect(events.at(-1).data.error).toBeDefined()
+    expect(events.at(-1).data).toMatchObject({
+      type: 'response.failed',
+      response: {
+        status: 'failed',
+        error: expect.objectContaining({
+          message: expect.stringContaining(' / '),
+        }),
+      },
+    })
     expect(res.writableEnded).toBe(true)
   })
 
@@ -1558,7 +1579,12 @@ describe('Grok video reservation and settlement', () => {
     const body = { model, duration: 6 }
     const reservation = await grokRelayService._reserveVideoCost({ id: 'key' }, model, body, snapshot)
     await grokRelayService._createVideoTask({
-      apiKeyId: 'key', requestId: 'task', accountId: account.id, body, model, snapshot: reservation.snapshot,
+      apiKeyId: 'key',
+      requestId: 'task',
+      accountId: account.id,
+      body,
+      model,
+      snapshot: reservation.snapshot,
     })
     const savedTask = videoDb.hset.mock.calls[0][1]
     const res = makeResponse()
@@ -1567,7 +1593,12 @@ describe('Grok video reservation and settlement', () => {
     req._crsVideoSettlement = { ...savedTask, key: 'fixture-video:task', settlementOwner: 'owner' }
     await grokRelayService._handleNormalResponse(
       { status: 200, headers: {}, data: { video: { url: 'fixture', duration: 6 } } },
-      res, account, req.apiKey, model, req, { endpointKind: 'video_status' },
+      res,
+      account,
+      req.apiKey,
+      model,
+      req,
+      { endpointKind: 'video_status' },
     )
     const captured = apiKeyService.recordUsage.mock.calls[0][5][PROMO_SNAPSHOT]
     expect(captured.at).toBe(at)

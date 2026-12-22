@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { config as appConfig } from '../../../config/config.js'
 import { logger } from '../../common/logger.js'
 import { HttpError, badRequest } from '../../common/http_result.js'
 import { recordAuthFailureAlert } from './relay_auth_failure_alert.js'
@@ -31,30 +32,16 @@ const SENSITIVE_HEADER_KEYS = new Set([
   'x-amz-security-token',
 ])
 
-// 延迟加载配置，避免循环依赖
-let _configCache = null
-const getConfig = () => {
-  if (!_configCache) {
-    try {
-      _configCache = require('../../config/config.js').config
-    } catch {
-      _configCache = {}
-    }
-  }
-  return _configCache
-}
-
-// 错误历史记录配置：截断上限/条数/TTL 全部可通过 config(env) 调整，默认温和值
+// DEC_20261217_123148 错误历史默认单账户 500 条/全局 1000 条/TTL 3 天，正文截断 4KB/头 2KB
 const getHistoryLimits = () => {
-  const config = getConfig()
-  const eh = config.upstreamError || {}
+  const eh = appConfig.upstreamError || {}
   const positiveInt = (value, fallback) => (Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback)
   return {
-    maxEntries: positiveInt(eh.errorHistoryMaxEntries, 5000),
+    maxEntries: positiveInt(eh.errorHistoryMaxEntries, 500),
     ttlSeconds: TTL.errorHistory(),
-    requestBodyMax: positiveInt(eh.errorHistoryRequestBodyMaxBytes, 32768),
-    responseBodyMax: positiveInt(eh.errorHistoryResponseBodyMaxBytes, 8192),
-    headersMax: positiveInt(eh.errorHistoryHeadersMaxBytes, 4096),
+    requestBodyMax: positiveInt(eh.errorHistoryRequestBodyMaxBytes, 4096),
+    responseBodyMax: positiveInt(eh.errorHistoryResponseBodyMaxBytes, 4096),
+    headersMax: positiveInt(eh.errorHistoryHeadersMaxBytes, 2048),
   }
 }
 
@@ -317,8 +304,34 @@ const sanitizeUrl = (url) => {
   )
 }
 
-// 任意值转字符串并截断到上限，超出时标注截断长度
-const stringifyAndTruncate = (value, max) => {
+// 按 UTF-8 字节安全切分，回退至字符起始字节避免切裂多字节字符或代理对
+const sliceUtf8Bytes = (buf, maxBytes) => {
+  let end = Math.min(buf.length, Math.max(0, maxBytes))
+  while (end > 0 && end < buf.length && (buf[end] & 0xc0) === 0x80) {
+    end -= 1
+  }
+  return buf.subarray(0, end).toString('utf8')
+}
+
+// 按 UTF-8 字节截断，含提示后缀在内的总字节数严格不超过 maxBytes
+const truncateUtf8Bytes = (str, maxBytes) => {
+  const totalBytes = Buffer.byteLength(str, 'utf8')
+  if (totalBytes <= maxBytes) {
+    return str
+  }
+  const buf = Buffer.from(str, 'utf8')
+  const maxSuffixBytes = Buffer.byteLength(`... [truncated ${totalBytes} bytes]`, 'utf8')
+  const budget = maxBytes - maxSuffixBytes
+  if (budget <= 0) {
+    return sliceUtf8Bytes(buf, maxBytes)
+  }
+  const prefix = sliceUtf8Bytes(buf, budget)
+  const omittedBytes = totalBytes - Buffer.byteLength(prefix, 'utf8')
+  return `${prefix}... [truncated ${omittedBytes} bytes]`
+}
+
+// 任意值转字符串并按 UTF-8 字节截断到上限
+const stringifyAndTruncate = (value, maxBytes) => {
   if (value === undefined || value === null) {
     return undefined
   }
@@ -332,7 +345,7 @@ const stringifyAndTruncate = (value, max) => {
       str = String(value)
     }
   }
-  return str.length <= max ? str : `${str.slice(0, max)}... [truncated ${str.length - max} chars]`
+  return truncateUtf8Bytes(str, maxBytes)
 }
 
 // 字段名归一化：小写 + 去除 _ 和 -，使一条规则同时匹配 snake_case / kebab-case / camelCase
@@ -444,7 +457,7 @@ const sanitizeAndStringifyBody = (value, max) => {
       str = maskSecretsInText(String(value))
     }
   }
-  return str.length <= max ? str : `${str.slice(0, max)}... [truncated ${str.length - max} chars]`
+  return truncateUtf8Bytes(str, max)
 }
 
 // 构造错误上下文：脱敏 + 截断 + 打包，采集不到的字段忽略，前端按存在性渲染
@@ -615,6 +628,7 @@ const writeGlobalErrorHistoryEntry = async (client, recordObj, payload, ttlSecon
   }
   const parsedScore = Date.parse(recordObj.time)
   const scoreMs = Number.isFinite(parsedScore) ? parsedScore : Date.now()
+  const minScoreMs = Math.max(0, Date.now() - ttlSeconds * 1000)
   return client.eval(
     RedisLua.upstream.appendErrorHistoryGlobal,
     2,
@@ -626,6 +640,7 @@ const writeGlobalErrorHistoryEntry = async (client, recordObj, payload, ttlSecon
     String(LIMITS.errorHistoryAll),
     String(ttlSeconds),
     onlyIfAbsent ? '1' : '0',
+    String(minScoreMs),
   )
 }
 
@@ -995,20 +1010,25 @@ export const recordErrorHistory = async (accountId, accountType, statusCode, err
                 : undefined,
             errorBody:
               typeof context.errorBody === 'string'
-                ? context.errorBody.slice(0, limits.responseBodyMax)
+                ? truncateUtf8Bytes(context.errorBody, limits.responseBodyMax)
                 : context.errorBody
-                  ? JSON.stringify(context.errorBody).slice(0, limits.responseBodyMax)
+                  ? truncateUtf8Bytes(JSON.stringify(context.errorBody), limits.responseBodyMax)
                   : undefined,
           }
         : null,
     }
     const entry = JSON.stringify(recordObj)
+    const cutoffIso = new Date(Date.now() - limits.ttlSeconds * 1000).toISOString()
 
-    const pipeline = client.pipeline()
-    pipeline.lpush(redisKey, entry)
-    pipeline.ltrim(redisKey, 0, limits.maxEntries - 1)
-    pipeline.expire(redisKey, limits.ttlSeconds)
-    await pipeline.exec()
+    await client.eval(
+      RedisLua.upstream.appendErrorHistoryAccount,
+      1,
+      redisKey,
+      entry,
+      String(limits.maxEntries),
+      String(limits.ttlSeconds),
+      cutoffIso,
+    )
 
     // 全局写入失败仅打 warn 日志，不阻断单账户错误历史记录
     try {
@@ -1088,10 +1108,15 @@ export const queryGlobalErrorHistory = async ({
       }
     }
 
+    const { ttlSeconds } = getHistoryLimits()
+    const retentionFloorMs = Date.now() - ttlSeconds * 1000
+    const effectiveMinScore = typeof minScore === 'number' ? Math.max(minScore, retentionFloorMs) : retentionFloorMs
     const ids =
-      sortOrder === 'asc'
-        ? await client.zrangebyscore(indexKey, minScore, maxScore)
-        : await client.zrevrangebyscore(indexKey, maxScore, minScore)
+      typeof maxScore === 'number' && maxScore < effectiveMinScore
+        ? []
+        : sortOrder === 'asc'
+          ? await client.zrangebyscore(indexKey, effectiveMinScore, maxScore)
+          : await client.zrevrangebyscore(indexKey, maxScore, effectiveMinScore)
 
     const rawValues = await batchHmgetGlobalItems(client, ids)
     const parsedRecords = rawValues.map((raw) => parseGlobalErrorRecord(raw)).filter(Boolean)
@@ -1163,6 +1188,7 @@ export const queryGlobalErrorHistory = async ({
 
     return {
       items: enrichedItems,
+      retention: { days: ttlSeconds / 86400, maxEntries: LIMITS.errorHistoryAll },
       pagination: {
         page: pageNum,
         pageSize: pageSizeNum,
@@ -1275,21 +1301,31 @@ export const getErrorHistory = async (accountType, accountId, offsetOrOpts = 0, 
         })
         .filter((item) => item?.time)
 
-    // 无时间窗：O(page) 读取
+    const { ttlSeconds, maxEntries } = getHistoryLimits()
+    const retention = { days: ttlSeconds / 86400, maxEntries }
+    const retentionCutoffMs = Date.now() - ttlSeconds * 1000
+    const effectiveStartMs = hasStart ? Math.max(startMs, retentionCutoffMs) : retentionCutoffMs
+
+    // 无时间窗且尾部条目未超保留期：保持 O(page) 读取
     if (!hasStart && !hasEnd) {
-      const total = await client.llen(redisKey)
-      const list = await client.lrange(redisKey, o, o + l - 1)
-      return { items: parseEntries(list), total, offset: o, limit: l }
+      const tailRaw = await client.lindex(redisKey, -1)
+      const tailItem = tailRaw ? parseEntries([tailRaw])[0] : null
+      const tailMs = tailItem ? Date.parse(tailItem.time) : NaN
+      if (!tailRaw || (Number.isFinite(tailMs) && tailMs >= retentionCutoffMs)) {
+        const total = await client.llen(redisKey)
+        const list = await client.lrange(redisKey, o, o + l - 1)
+        return { items: parseEntries(list), total, offset: o, limit: l, retention }
+      }
     }
 
-    // 有时间窗：列表有 maxEntries 上界（默认 5000），全量读后过滤再切页
+    // 有时间窗或存在超过保留期的尾部条目：列表有 maxEntries 上界（默认 500），过滤后切页
     const raw = await client.lrange(redisKey, 0, -1)
     const filtered = parseEntries(raw).filter((item) => {
       const timeMs = Date.parse(item.time)
       if (!Number.isFinite(timeMs)) {
         return false
       }
-      if (hasStart && timeMs < startMs) {
+      if (timeMs < effectiveStartMs) {
         return false
       }
       if (hasEnd && timeMs > endMs) {
@@ -1299,6 +1335,7 @@ export const getErrorHistory = async (accountType, accountId, offsetOrOpts = 0, 
     })
     return {
       items: filtered.slice(o, o + l),
+      retention,
       total: filtered.length,
       offset: o,
       limit: l,

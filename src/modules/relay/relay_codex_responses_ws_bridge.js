@@ -45,10 +45,13 @@ import { admitHttpModel } from './relay_pricing_admission.js'
 import { opsBuffer } from './relay_ops_metrics.js'
 import { normalizeCodexBootstrapBody } from './relay_codex_bootstrap_normalize.js'
 import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js'
+import { parseHttpErrorBody, readHttpErrorBody } from './relay_http_error_body.js'
 import {
+  buildClientError,
   extractUpstreamErrorCode,
   extractSafeMessage,
   buildWebSocketClientError,
+  bilingualizeResponsesErrorEvent,
 } from '../../common/client_error_builder.js'
 import { assertModelAccess, createWsModelAccessGuard } from './relay_model_access.js'
 
@@ -437,7 +440,8 @@ const relayOneHttpTurn = async ({
       JSON.stringify({
         type: 'error',
         error: {
-          message: 'http_bridge currently requires OpenAI OAuth (ChatGPT) account',
+          message:
+            '当前 WebSocket HTTP 桥接模式仅支持 OpenAI OAuth (ChatGPT) 账户 / WebSocket http_bridge currently requires an OpenAI OAuth (ChatGPT) account.',
           type: 'invalid_request_error',
           code: 'unsupported_account_type',
         },
@@ -476,10 +480,12 @@ const relayOneHttpTurn = async ({
   } catch (error) {
     console.error(error)
     proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, error)
+    const networkFailure = buildClientError({ statusCode: 502, protocol: 'openai' })
     sendText(
       JSON.stringify({
         type: 'error',
-        error: { message: error.message || 'upstream request failed', type: 'api_error' },
+        status: networkFailure.statusCode,
+        ...networkFailure.body,
       }),
     )
     if (apiKeyData?.id) {
@@ -542,31 +548,26 @@ const relayOneHttpTurn = async ({
   }
 
   if (upstream.status >= 400) {
-    // 读错误体
-    const chunks = []
-    await new Promise((resolve) => {
-      upstream.data.on('data', (c) => chunks.push(c))
-      upstream.data.on('end', resolve)
-      upstream.data.on('error', resolve)
-      setTimeout(resolve, 5000)
-    })
-    let errBody = Buffer.concat(chunks).toString('utf8')
-    try {
-      errBody = JSON.parse(errBody)
-    } catch {
-      errBody = { error: { message: errBody || `upstream ${upstream.status}` } }
-    }
-    // 出站 capacity 码改写（内部仍可看原始 errBody）
-    const sanitizedErr = sanitizeOpenAICapacityShedForClient(errBody)
-    const clientErrBody = sanitizedErr.payload
-    noteCyberPolicyFromUpstream(state, clientErrBody, 'http_error')
+    await readHttpErrorBody(upstream, { signal: contextAbortSignal, timeoutMs: axiosConfig.timeout })
+    const { data: errBody } = parseHttpErrorBody(upstream.data, upstream.headers?.['content-type'])
+    // 内部 cyber policy 判定仍基于上游原始与降载处理后的响应体；写回客户端必须经 buildClientError 状态码归一化与脱敏双语化
+    const rawCapacitySanitized = sanitizeOpenAICapacityShedForClient(errBody)
+    noteCyberPolicyFromUpstream(state, rawCapacitySanitized.payload, 'http_error')
     noteCyberPolicyFromUpstream(state, errBody, 'http_error_raw')
     proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, new Error(`status ${upstream.status}`))
+    const clientError = buildClientError({
+      statusCode: Number(upstream.status) || 502,
+      protocol: 'openai',
+      upstreamBody: rawCapacitySanitized.payload?.response?.error
+        ? rawCapacitySanitized.payload.response
+        : rawCapacitySanitized.payload,
+    })
+    const clientBody = sanitizeOpenAICapacityShedForClient(clientError.body).payload
     sendText(
       JSON.stringify({
         type: 'error',
-        error: clientErrBody.error || clientErrBody,
-        status: upstream.status,
+        status: clientError.statusCode,
+        ...clientBody,
       }),
     )
     if (apiKeyData?.id) {
@@ -630,7 +631,8 @@ const relayOneHttpTurn = async ({
         lastFailEvent = data
         noteCyberPolicyFromUpstream(state, data, data.type)
       }
-      sendText(JSON.stringify(sanitizeOpenAICapacityShedForClient(data).payload))
+      const capacitySanitized = sanitizeOpenAICapacityShedForClient(data).payload
+      sendText(JSON.stringify(bilingualizeResponsesErrorEvent(capacitySanitized).event))
       if (['response.completed', 'response.done'].includes(upstreamState.terminalType) && data.response?.id) {
         completedId = data.response.id
         state.lastResponseId = completedId
@@ -1255,17 +1257,15 @@ export const handleResponsesWebSocketLazyPassthrough = async (
       try {
         validateModelAccess(text)
       } catch (error) {
-        endpoint.sendText(
-          JSON.stringify({
-            type: 'error',
-            status: error.statusCode ?? 400,
-            error: {
-              type: error.code === 'model_not_allowed' ? 'permission_error' : 'invalid_request_error',
-              code: error.code ?? 'invalid_request_error',
-              message: error.code === 'model_not_allowed' ? error.message : 'Invalid WebSocket request',
-            },
-          }),
-        )
+        const rejected =
+          error.code === 'model_not_allowed'
+            ? error
+            : {
+                statusCode: 400,
+                code: 'invalid_request_error',
+                message: 'WebSocket 请求格式无效 / Invalid WebSocket request.',
+              }
+        endpoint.sendText(JSON.stringify(buildWebSocketClientError(rejected)))
         return
       }
 
@@ -1274,15 +1274,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
         endpoint._crsBridgeProcess(text).catch((error) => {
           console.error(error)
           if (!closed) {
-            endpoint.sendText(
-              JSON.stringify({
-                type: 'error',
-                error: {
-                  message: error.message || 'bridge turn failed',
-                  type: 'api_error',
-                },
-              }),
-            )
+            endpoint.sendText(JSON.stringify(buildWebSocketClientError(error)))
           }
         })
         return
@@ -1298,13 +1290,14 @@ export const handleResponsesWebSocketLazyPassthrough = async (
       const frameBytes = Buffer.byteLength(typeof text === 'string' ? text : String(text ?? ''), 'utf8')
       if (pendingTexts.length >= PENDING_MAX_FRAMES || pendingBytes + frameBytes > PENDING_MAX_BYTES) {
         endpoint.sendText(
-          JSON.stringify({
-            type: 'error',
-            error: {
-              message: 'pending websocket frames exceeded limit before model arrived',
-              type: 'invalid_request_error',
-            },
-          }),
+          JSON.stringify(
+            buildWebSocketClientError({
+              statusCode: 400,
+              code: 'invalid_request_error',
+              message:
+                '等待模型名称时积压的消息过多，请先指定模型 / Too many pending messages. Specify the model first.',
+            }),
+          ),
         )
         endpoint.close(1009, 'pending overflow')
         settleClose(new Error('pending overflow'))
@@ -1458,6 +1451,12 @@ export const handleResponsesWebSocketLazyPassthrough = async (
               if (sanitized.changed) {
                 clientText = sanitized.payload
               }
+              if (clientText.includes('response.failed') || clientText.includes('"error"')) {
+                const bilingual = bilingualizeResponsesErrorEvent(JSON.parse(clientText))
+                if (bilingual.changed) {
+                  clientText = JSON.stringify(bilingual.event)
+                }
+              }
             } catch (e) {
               console.error(e)
             }
@@ -1501,7 +1500,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
                 JSON.stringify({
                   type: 'error',
                   error: {
-                    message: 'Upstream socket error',
+                    message: '上游 WebSocket 连接发生异常，请重试 / Upstream WebSocket error, please retry.',
                     type: 'api_error',
                     code: 'upstream_error',
                   },
@@ -1528,7 +1527,8 @@ export const handleResponsesWebSocketLazyPassthrough = async (
                 JSON.stringify({
                   type: 'error',
                   error: {
-                    message: 'Upstream closed before response completed',
+                    message:
+                      '上游连接在响应完成前意外关闭，请重试 / Upstream closed before response completed, please retry.',
                     type: 'api_error',
                     code: 'upstream_incomplete',
                   },
@@ -1553,12 +1553,7 @@ export const handleResponsesWebSocketLazyPassthrough = async (
       })().catch((error) => {
         console.error(error)
         connecting = false
-        endpoint.sendText(
-          JSON.stringify({
-            type: 'error',
-            error: { message: error.message || 'failed to select upstream', type: 'api_error' },
-          }),
-        )
+        endpoint.sendText(JSON.stringify(buildWebSocketClientError(error)))
         endpoint.close(1011, 'select failed')
         settleClose(error)
       })

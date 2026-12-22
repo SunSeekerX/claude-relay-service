@@ -1,6 +1,7 @@
 import express from 'express'
 import { handleResponsesInputTokens } from './relay_openai_input_tokens.js'
 import { authenticateApiKey } from '../../infra/middleware_auth.js'
+import { buildGatewayClientError } from '../../common/client_error_builder.js'
 import { logger } from '../../common/logger.js'
 import { handleMessagesRequest, handleCountTokensRequest } from './relay_api_routes.js'
 import { handleResponses, handleModels as handleOpenAIModels, openaiRoutes } from './relay_openai_routes.js'
@@ -37,9 +38,15 @@ export const handleV1Models = async (req, res) => {
     } catch (error) {
       logger.error('[officialAliases] /v1/models anthropic branch failed:', error)
       console.error(error)
-      return res.status(500).json({
-        error: { type: 'api_error', message: 'Failed to get models list' },
-      })
+      return res.status(500).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'anthropic',
+          statusCode: 500,
+          type: 'api_error',
+          message: '获取模型列表失败 / Failed to get models list.',
+        }).body,
+      )
     }
   }
 
@@ -47,9 +54,15 @@ export const handleV1Models = async (req, res) => {
     return handleOpenAIModels(req, res)
   }
 
-  return res.status(500).json({
-    error: { type: 'api_error', message: 'Models handler unavailable' },
-  })
+  return res.status(500).json(
+    buildGatewayClientError({
+      req,
+      protocol: 'openai',
+      statusCode: 500,
+      type: 'api_error',
+      message: '模型列表服务暂不可用 / Models handler unavailable.',
+    }).body,
+  )
 }
 
 export const createOfficialAliasRouter = () => {

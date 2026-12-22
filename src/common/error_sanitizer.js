@@ -4,23 +4,26 @@ import { logger } from './logger.js'
  * 所有错误映射到预定义的标准错误码，原始消息只记日志不返回前端
  */
 
-// 标准错误码定义
+// 标准错误码定义（中英双语）
 export const ERROR_CODES = {
-  E001: { message: 'Service temporarily unavailable', status: 503 },
-  E002: { message: 'Network connection failed', status: 502 },
-  E003: { message: 'Authentication failed', status: 401 },
-  E004: { message: 'Rate limit exceeded', status: 429 },
-  E005: { message: 'Invalid request', status: 400 },
-  E006: { message: 'Model not available', status: 503 },
-  E007: { message: 'Upstream service error', status: 502 },
-  E008: { message: 'Request timeout', status: 504 },
-  E009: { message: 'Permission denied', status: 403 },
-  E010: { message: 'Resource not found', status: 404 },
-  E011: { message: 'Account temporarily unavailable', status: 503 },
-  E012: { message: 'Server overloaded', status: 529 },
-  E013: { message: 'Invalid API key', status: 401 },
-  E014: { message: 'Quota exceeded', status: 429 },
-  E015: { message: 'Internal server error', status: 500 },
+  E001: { message: '服务暂时不可用，请稍后重试 / Service temporarily unavailable, please retry later.', status: 503 },
+  E002: { message: '网络连接失败，请稍后重试 / Network connection failed, please retry later.', status: 502 },
+  E003: { message: '认证失败，请检查密钥或凭证 / Authentication failed, please check your credentials.', status: 401 },
+  E004: { message: '请求频率超限，请稍后重试 / Rate limit exceeded, please retry later.', status: 429 },
+  E005: { message: '请求参数无效 / Invalid request.', status: 400 },
+  E006: { message: '模型当前不可用 / Model not available.', status: 503 },
+  E007: { message: '上游服务异常，请稍后重试 / Upstream service error, please retry later.', status: 502 },
+  E008: { message: '请求超时，请稍后重试 / Request timed out, please retry later.', status: 504 },
+  E009: { message: '权限不足或访问被拒绝 / Permission denied.', status: 403 },
+  E010: { message: '请求的资源不存在 / Resource not found.', status: 404 },
+  E011: {
+    message: '服务账户暂时不可用，请稍后重试 / Account temporarily unavailable, please retry later.',
+    status: 503,
+  },
+  E012: { message: '服务暂时繁忙过载，请稍后重试 / Server overloaded, please retry later.', status: 529 },
+  E013: { message: 'API Key 无效 / Invalid API key.', status: 401 },
+  E014: { message: '配额或额度已用尽 / Quota exceeded.', status: 429 },
+  E015: { message: '服务器内部错误，请稍后重试 / Internal server error, please retry later.', status: 500 },
 }
 
 // 错误特征匹配规则（按优先级排序）

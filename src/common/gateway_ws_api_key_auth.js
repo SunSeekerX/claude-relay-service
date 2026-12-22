@@ -9,6 +9,8 @@ import { env } from '../../config/env.js'
 import { getDefaultRouteFormat, ROUTE_PROVIDERS } from '../modules/relay/relay_routing_contract.js'
 import { resolveRequestRoute, applyRouteBinding } from '../modules/relay/relay_routing_service.js'
 import { getResponsesBridgeProvider } from '../modules/relay/relay_responses_contract.js'
+import { formatApiKeyAuthError, ensureBilingualMessage } from './client_error_builder.js'
+import { apiKeySelfRenewalSettingsService } from '../modules/apikey/apikey_self_renewal_settings_service.js'
 // WebSocket / HTTP Upgrade 鉴权：对齐 authenticateApiKey 的硬门（无 Express 排队）
 // - validateApiKey.valid
 // - 客户端限制
@@ -148,12 +150,17 @@ export const authenticateApiKeyForUpgrade = async (req, url, opts = {}) => {
 export const validateWsApiKey = async (req, url, requiredPermission = 'openai') => {
   const apiKey = extractBearerOrQueryKey(req, url)
   if (!apiKey) {
-    return fail(401, 'Missing API key')
+    const authError = formatApiKeyAuthError('Missing API key')
+    return fail(authError.statusCode, authError.message, authError.code)
   }
 
   const validation = await apiKeyService.validateApiKey(apiKey)
   if (!validation || validation.valid !== true || !validation.keyData) {
-    return fail(401, (validation && validation.error) || 'Invalid API key')
+    const reason = (validation && validation.error) || 'Invalid API key'
+    const selfRenewalEnabled =
+      reason === 'API key has expired' ? await apiKeySelfRenewalSettingsService.isEnabledSafe() : false
+    const authError = formatApiKeyAuthError(reason, { selfRenewalEnabled })
+    return fail(authError.statusCode, authError.message, authError.code)
   }
 
   let { keyData } = validation
@@ -173,7 +180,15 @@ export const validateWsApiKey = async (req, url, requiredPermission = 'openai') 
       }
     } catch (error) {
       logger.warn('WebSocket relay route admission rejected', { error, keyId: keyData.id })
-      return fail(error.statusCode ?? 500, error.statusCode ? error.message : '调用入口配置不可用')
+      const status = error.statusCode ?? 500
+      const rawMessage = error.statusCode
+        ? error.message
+        : '调用入口配置不可用 / Entry route configuration is unavailable.'
+      return fail(
+        status,
+        ensureBilingualMessage(rawMessage, { statusCode: status, code: 'relay_route_error' }),
+        'relay_route_error',
+      )
     }
   }
 
@@ -181,7 +196,11 @@ export const validateWsApiKey = async (req, url, requiredPermission = 'openai') 
     const clientResult = ClientValidator.validateRequest(keyData.allowedClients, req)
     if (!clientResult.allowed) {
       logger.security(`WS client restriction failed for key: ${keyData.id} (${keyData.name})`)
-      return fail(403, 'Client not allowed')
+      return fail(
+        403,
+        '当前客户端无权使用此 API Key / Your client is not authorized to use this API key.',
+        'client_not_allowed',
+      )
     }
   }
 
@@ -194,14 +213,22 @@ export const validateWsApiKey = async (req, url, requiredPermission = 'openai') 
   }
 
   if (!apiKeyService.hasPermission(keyData.permissions, requiredPermission)) {
-    return fail(403, `API key missing permission: ${requiredPermission}`)
+    return fail(
+      403,
+      `当前 API Key 无权访问 ${requiredPermission} 服务 / API key does not have permission for ${requiredPermission} service.`,
+      'permission_denied',
+    )
   }
 
   const isPrepaid = keyData.billingMode === 'prepaid'
   if (isPrepaid) {
     const prepaidBalance = await balanceLedger.get(keyData.id)
     if (prepaidBalance <= 0) {
-      return fail(402, '预付费余额不足，请充值', 'prepaid_balance_exhausted')
+      return fail(
+        402,
+        '预付费余额已用尽，请先充值 / Prepaid balance exhausted. Please recharge.',
+        'prepaid_balance_exhausted',
+      )
     }
   }
 
@@ -209,7 +236,11 @@ export const validateWsApiKey = async (req, url, requiredPermission = 'openai') 
   if (!isPrepaid && dailyCostLimit > 0) {
     const dailyCost = keyData.dailyCost || 0
     if (dailyCost >= dailyCostLimit) {
-      return fail(402, `已达到每日费用限制 ($${dailyCostLimit})`, 'daily_cost_limit_exceeded')
+      return fail(
+        402,
+        `已达到每日费用限制 ($${dailyCostLimit}) / Daily cost limit ($${dailyCostLimit}) exceeded.`,
+        'daily_cost_limit_exceeded',
+      )
     }
   }
 
@@ -217,7 +248,11 @@ export const validateWsApiKey = async (req, url, requiredPermission = 'openai') 
   if (!isPrepaid && totalCostLimit > 0) {
     const totalCost = keyData.totalCost || 0
     if (totalCost >= totalCostLimit) {
-      return fail(402, `已达到总费用限制 ($${totalCostLimit})`, 'total_cost_limit_exceeded')
+      return fail(
+        402,
+        `已达到总费用限制 ($${totalCostLimit}) / Total cost limit ($${totalCostLimit}) exceeded.`,
+        'total_cost_limit_exceeded',
+      )
     }
   }
 
@@ -243,7 +278,11 @@ export const acquireWsTurnConcurrency = async (keyData, opts = {}) => {
         console.error(error)
       }
       hasSlot = false
-      return fail(429, `Too many concurrent requests. Limit: ${concurrencyLimit}`, 'concurrency_limit_exceeded')
+      return fail(
+        429,
+        `并发请求数已达上限（上限 ${concurrencyLimit}），请稍后重试 / Too many concurrent requests (limit: ${concurrencyLimit}). Please retry later.`,
+        'concurrency_limit_exceeded',
+      )
     }
 
     stopRenew = startConcurrencyLeaseRenewal({

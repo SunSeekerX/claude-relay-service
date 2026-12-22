@@ -162,12 +162,14 @@
           >
             <i class="i-lucide-copy" />复制接入配置</button
           ><button
-            class="btn btn-primary"
-            :disabled="!canUse || !apiKey"
+            class="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50"
+            :disabled="!canUse || !apiKey || isExpired"
             :title="
-              apiKey
-                ? '发起实际模型请求，会计入此 Key 的用量'
-                : '请先输入并查询此页面对应的完整 API Key'
+              isExpired
+                ? '当前 API Key 已过期，请先续期或兑换时间卡后再测试'
+                : apiKey
+                  ? '发起实际模型请求，会计入此 Key 的用量'
+                  : '请先输入并查询此页面对应的完整 API Key'
             "
             type="button"
             @click="openTest"
@@ -219,7 +221,8 @@ import { routeAddress, ROUTE_STATUS_LABELS, modelSourceLabel } from '@/libs/rela
 const props = defineProps({
   routing: { type: Object, default: () => ({ defaults: {}, routes: [], legacyTargets: [] }) },
   apiKey: { type: String, default: '' },
-  apiId: { type: String, default: '' }
+  apiId: { type: String, default: '' },
+  isExpired: { type: Boolean, default: false }
 })
 const formats = [
   {
@@ -392,7 +395,7 @@ const testService = computed(
     })[testSelection.value?.format] ?? 'claude'
 )
 const openTest = () => {
-  if (!canUse.value || !props.apiKey) return
+  if (!canUse.value || !props.apiKey || props.isExpired) return
   const entry = selectedEntry.value
   testSelection.value = {
     selectionId: entry.selectionId,

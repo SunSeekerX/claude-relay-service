@@ -1,21 +1,24 @@
 import request from '@/libs/request'
 
-const relayOps = (path,method='GET',data) => request({
-  url: `/admin/relay-ops/${path}`, method, ...(method==='GET'?{params:data}:{data})
-})
+const relayOps = (path, method = 'GET', data) =>
+  request({
+    url: `/admin/relay-ops/${path}`,
+    method,
+    ...(method === 'GET' ? { params: data } : { data })
+  })
 export const relayOpsApi = {
-  health: params => relayOps('health','GET',params),
-  records: params => relayOps('records','GET',params),
+  health: (params) => relayOps('health', 'GET', params),
+  records: (params) => relayOps('records', 'GET', params),
   inventory: () => relayOps('inventory'),
   settings: () => relayOps('settings'),
-  saveSettings: data => relayOps('settings','PUT',data),
+  saveSettings: (data) => relayOps('settings', 'PUT', data),
   checks: () => relayOps('checks'),
-  configure: data => relayOps('checks','PUT',data),
-  check: data => relayOps('checks/run','POST',data),
-  pending: params => relayOps('checks/pending','GET',params),
-  decide: data => relayOps('checks/decide','POST',data),
-  prices: () => relayOps('prices','POST',{}),
-  simulate: params => relayOps('simulate','GET',params)
+  configure: (data) => relayOps('checks', 'PUT', data),
+  check: (data) => relayOps('checks/run', 'POST', data),
+  pending: (params) => relayOps('checks/pending', 'GET', params),
+  decide: (data) => relayOps('checks/decide', 'POST', data),
+  prices: () => relayOps('prices', 'POST', {}),
+  simulate: (params) => relayOps('simulate', 'GET', params)
 }
 
 // 模型
@@ -78,16 +81,23 @@ export const getPublicModelPricingApi = () =>
 
 // API Stats
 export const getRelayRoutesApi = () => request({ url: '/admin/relay-routes', method: 'GET' })
-export const getTokenizerCatalogApi = () => request({ url: '/admin/tokenizers/catalog', method: 'GET' })
-export const getTokenizerSettingsApi = () => request({ url: '/admin/tokenizers/settings', method: 'GET' })
-export const saveTokenizerSettingsApi = (data) => request({ url: '/admin/tokenizers/settings', method: 'PUT', data })
+export const getTokenizerCatalogApi = () =>
+  request({ url: '/admin/tokenizers/catalog', method: 'GET' })
+export const getTokenizerSettingsApi = () =>
+  request({ url: '/admin/tokenizers/settings', method: 'GET' })
+export const saveTokenizerSettingsApi = (data) =>
+  request({ url: '/admin/tokenizers/settings', method: 'PUT', data })
 export const getTokenizerTasksApi = () => request({ url: '/admin/tokenizers/tasks', method: 'GET' })
-export const startTokenizerTaskApi = (data) => request({ url: '/admin/tokenizers/tasks', method: 'POST', data })
-export const cancelTokenizerTaskApi = (id) => request({ url: `/admin/tokenizers/tasks/${encodeURIComponent(id)}/cancel`, method: 'POST' })
-export const countTokenizerTextApi = (data) => request({ url: '/admin/tokenizers/count', method: 'POST', data })
+export const startTokenizerTaskApi = (data) =>
+  request({ url: '/admin/tokenizers/tasks', method: 'POST', data })
+export const cancelTokenizerTaskApi = (id) =>
+  request({ url: `/admin/tokenizers/tasks/${encodeURIComponent(id)}/cancel`, method: 'POST' })
+export const countTokenizerTextApi = (data) =>
+  request({ url: '/admin/tokenizers/count', method: 'POST', data })
 export const getRelayRouteTargetsApi = (provider) =>
   request({ url: `/admin/relay-routes/targets/${encodeURIComponent(provider)}`, method: 'GET' })
-export const createRelayRouteApi = (data) => request({ url: '/admin/relay-routes', method: 'POST', data })
+export const createRelayRouteApi = (data) =>
+  request({ url: '/admin/relay-routes', method: 'POST', data })
 export const updateRelayRouteApi = (code, data) =>
   request({ url: `/admin/relay-routes/${encodeURIComponent(code)}`, method: 'PUT', data })
 export const deleteRelayRouteApi = (code) =>
@@ -121,6 +131,10 @@ export const getApiKeyQuickAdjustSettingsApi = (config = {}) =>
   request({ url: '/admin/api-key-quick-adjust-settings', method: 'GET', ...config })
 export const saveApiKeyQuickAdjustSettingsApi = (data, config = {}) =>
   request({ url: '/admin/api-key-quick-adjust-settings', method: 'PUT', data, ...config })
+export const getApiKeySelfRenewalSettingsApi = (config = {}) =>
+  request({ url: '/admin/api-key-self-renewal-settings', method: 'GET', ...config })
+export const saveApiKeySelfRenewalSettingsApi = (data, config = {}) =>
+  request({ url: '/admin/api-key-self-renewal-settings', method: 'PUT', data, ...config })
 
 // OEM 设置
 export const getOemSettingsApi = () => request({ url: '/admin/oem-settings', method: 'GET' })
@@ -197,12 +211,34 @@ export const getSupportedClientsApi = () =>
 
 // API Keys
 export const getApiKeysApi = () => request({ url: '/admin/api-keys', method: 'GET' })
-export const getKeyCredentialHistoryApi = (params) => request({ url: '/admin/api-key-history', method: 'GET', params })
-export const regenerateAdminKeyApi = (keyId, requestId) => request({ url: `/admin/api-keys/${keyId}/regenerate`, method: 'POST', data: { requestId } })
-export const regenerateUserKeyApi = (keyId, requestId) => request({ url: `/users/api-keys/${keyId}/regenerate`, method: 'POST', headers: { 'x-user-token': localStorage.getItem('userToken') ?? '' }, data: { requestId } })
-export const regenerateSelfKeyApi = (apiKey, requestId) => request({ url: '/apiStats/api/regenerate-key', method: 'POST', data: { apiKey, requestId } })
-export const getUserKeyCredentialHistoryApi = (keyId, params) => request({ url: `/users/api-keys/${keyId}/credential-history`, method: 'GET', headers: { 'x-user-token': localStorage.getItem('userToken') ?? '' }, params })
-export const getSelfKeyCredentialHistoryApi = (apiKey, params) => request({ url: '/apiStats/api/key-credential-history', method: 'POST', data: { apiKey, ...params } })
+export const getKeyCredentialHistoryApi = (params) =>
+  request({ url: '/admin/api-key-history', method: 'GET', params })
+export const regenerateAdminKeyApi = (keyId, requestId) =>
+  request({ url: `/admin/api-keys/${keyId}/regenerate`, method: 'POST', data: { requestId } })
+export const regenerateUserKeyApi = (keyId, requestId) =>
+  request({
+    url: `/users/api-keys/${keyId}/regenerate`,
+    method: 'POST',
+    headers: { 'x-user-token': localStorage.getItem('userToken') ?? '' },
+    data: { requestId }
+  })
+export const regenerateSelfKeyApi = (apiKey, requestId) =>
+  request({ url: '/apiStats/api/regenerate-key', method: 'POST', data: { apiKey, requestId } })
+export const selfRenewKeyPublicApi = (apiKey) =>
+  request({ url: '/apiStats/api/self-renew-key', method: 'POST', data: { apiKey } })
+export const getUserKeyCredentialHistoryApi = (keyId, params) =>
+  request({
+    url: `/users/api-keys/${keyId}/credential-history`,
+    method: 'GET',
+    headers: { 'x-user-token': localStorage.getItem('userToken') ?? '' },
+    params
+  })
+export const getSelfKeyCredentialHistoryApi = (apiKey, params) =>
+  request({
+    url: '/apiStats/api/key-credential-history',
+    method: 'POST',
+    data: { apiKey, ...params }
+  })
 const requestApiKeyList = (url, params, config = {}) => {
   const query = new URLSearchParams(
     typeof params === 'string'
@@ -228,7 +264,11 @@ export const getApiKeyDetailApi = (id) => request({ url: `/admin/api-keys/${id}`
 export const getApiKeysChangeHistoryApi = (params, config = {}) =>
   requestApiKeyList('/admin/api-keys/change-history', params, config)
 export const revokeApiKeyChangeHistoryApi = (entryId, data = {}) =>
-  request({ url: `/admin/api-keys/change-history/${encodeURIComponent(entryId)}/revoke`, method: 'POST', data })
+  request({
+    url: `/admin/api-keys/change-history/${encodeURIComponent(entryId)}/revoke`,
+    method: 'POST',
+    data
+  })
 export const getCustomerKeyQuotaHistoryApi = (data) =>
   request({ url: '/apiStats/api/key-quota-history', method: 'POST', data })
 export const createApiKeyApi = (data) => request({ url: '/admin/api-keys', method: 'POST', data })
@@ -430,7 +470,8 @@ export const updateCcrAccountApi = (id, data) =>
   request({ url: `/admin/ccr-accounts/${id}`, method: 'PUT', data })
 
 // 账户通用操作
-export const toggleAccountStatusApi = (endpoint, data) => request({ url: endpoint, method: 'PUT', data })
+export const toggleAccountStatusApi = (endpoint, data) =>
+  request({ url: endpoint, method: 'PUT', data })
 export const deleteAccountByEndpointApi = (endpoint) => request({ url: endpoint, method: 'DELETE' })
 export const testAccountByEndpointApi = (endpoint) => request({ url: endpoint, method: 'POST' })
 export const updateAccountByEndpointApi = (endpoint, data) =>

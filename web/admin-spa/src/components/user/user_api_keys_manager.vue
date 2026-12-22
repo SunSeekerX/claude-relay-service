@@ -111,6 +111,16 @@
                     <span v-if="apiKey.expiresAt && !isKeyDeleted(apiKey)"
                       >过期：{{ formatDate(apiKey.expiresAt) }}</span
                     >
+                    <span
+                      v-if="
+                        !isKeyDeleted(apiKey) &&
+                        apiKey.selfRenewal?.enabled &&
+                        getUserSelfRenewReason(apiKey)
+                      "
+                      class="text-amber-600 dark:text-amber-400"
+                    >
+                      {{ getUserSelfRenewReason(apiKey) }}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -135,6 +145,20 @@
                   详情
                 </button>
                 <button
+                  v-if="!isKeyDeleted(apiKey) && apiKey.selfRenewal?.enabled"
+                  class="btn btn-primary px-2.5 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="!apiKey.selfRenewal.canRenew || renewingKeyId === apiKey.id"
+                  :title="getUserSelfRenewReason(apiKey)"
+                  type="button"
+                  @click="handleUserSelfRenew(apiKey)"
+                >
+                  {{
+                    renewingKeyId === apiKey.id
+                      ? '续期中...'
+                      : `续期 +${apiKey.selfRenewal.renewalDays}天`
+                  }}
+                </button>
+                <button
                   class="btn btn-secondary px-2.5 py-1.5 text-sm"
                   :disabled="isKeyDeleted(apiKey)"
                   type="button"
@@ -144,7 +168,15 @@
                 </button>
                 <button
                   v-if="!isKeyDeleted(apiKey)"
-                  class="btn btn-secondary px-2.5 py-1.5 text-sm"
+                  class="btn btn-secondary px-2.5 py-1.5 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="!apiKey.isActive || isKeyExpired(apiKey)"
+                  :title="
+                    !apiKey.isActive
+                      ? '已禁用 Key 不能自助更换'
+                      : isKeyExpired(apiKey)
+                        ? '已过期 Key 不能自助更换，请先续期或联系管理员'
+                        : ''
+                  "
                   type="button"
                   @click="keyRotation.open(apiKey)"
                 >
@@ -241,6 +273,41 @@ const showCreateModal = ref(false)
 const showViewModal = ref(false)
 const showDeleteModal = ref(false)
 const selectedApiKey = ref(null)
+const renewingKeyId = ref('')
+
+const getUserSelfRenewReason = (key) => {
+  const renewal = key?.selfRenewal
+  if (!renewal?.enabled || renewal.canRenew) return ''
+  if (renewal.disabledReason === 'key_disabled') return 'Key 已禁用，不可续期'
+  if (renewal.disabledReason === 'pending_activation') return '未激活无需续期'
+  if (renewal.disabledReason === 'no_expiry') return '永不过期无需续期'
+  if (renewal.disabledReason === 'max_expiry_reached') {
+    return `有效期已达上限（${renewal.maxExpiryDays}天）`
+  }
+  if (renewal.disabledReason === 'cooldown' && renewal.nextRenewalAt) {
+    return `续期冷却至 ${formatDate(renewal.nextRenewalAt)}`
+  }
+  return ''
+}
+
+const handleUserSelfRenew = async (key) => {
+  if (!key?.id || !key.selfRenewal?.canRenew || renewingKeyId.value) return
+  renewingKeyId.value = key.id
+  try {
+    const res = await userStore.selfRenewApiKey(key.id)
+    if (isOk(res)) {
+      showToast(`自助续期成功，新到期时间：${formatDate(res.data?.expireAfter)}`, 'success')
+      await loadApiKeys()
+    } else {
+      showToast(msgOf(res, '自助续期失败'), 'error')
+      await loadApiKeys()
+    }
+  } catch (error) {
+    showToast(error?.message || '自助续期失败', 'error')
+  } finally {
+    renewingKeyId.value = ''
+  }
+}
 
 const isKeyDeleted = (key) =>
   key?.isDeleted === true || key?.isDeleted === 'true' || Boolean(key?.deletedAt)

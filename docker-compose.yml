@@ -80,6 +80,14 @@ services:
       - TOKEN_USAGE_RETENTION=${TOKEN_USAGE_RETENTION:-2592000000}
       - HEALTH_CHECK_INTERVAL=${HEALTH_CHECK_INTERVAL:-60000}
       - TIMEZONE_OFFSET=${TIMEZONE_OFFSET:-8}
+
+      # 计费事件流与错误历史配置（显式透传，与 .env 保持一致）
+      - BILLING_EVENTS_ENABLED=${BILLING_EVENTS_ENABLED:-}
+      - ERROR_HISTORY_MAX_ENTRIES=${ERROR_HISTORY_MAX_ENTRIES:-}
+      - ERROR_HISTORY_TTL_DAYS=${ERROR_HISTORY_TTL_DAYS:-}
+      - ERROR_HISTORY_REQUEST_BODY_MAX=${ERROR_HISTORY_REQUEST_BODY_MAX:-}
+      - ERROR_HISTORY_RESPONSE_BODY_MAX=${ERROR_HISTORY_RESPONSE_BODY_MAX:-}
+      - ERROR_HISTORY_HEADERS_MAX=${ERROR_HISTORY_HEADERS_MAX:-}
       
       # Web 界面配置
       - WEB_TITLE=${WEB_TITLE:-Claude Relay Service}
@@ -112,7 +120,7 @@ services:
     # - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - ./redis_data:/data
-    command: redis-server --save 60 1 --appendonly yes --appendfsync everysec
+    command: redis-server --save "" --appendonly yes --appendfsync everysec
     networks:
       - claude-relay-network
     healthcheck:

@@ -23,7 +23,6 @@ import { onClientDisconnect } from '../../common/client_disconnect.js'
 import * as requestBodyRuleService from './relay_request_body_rule_service.js'
 import { CodexCliValidator } from '../../common/validator_client_codex_cli_validator.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
-import { isAutoProtectionDisabled } from '../../common/common_helper.js'
 import { filterForOpenAI, codexCriticalRequestHeaders, applyFilteredResponseHeaders } from './relay_header_filter.js'
 import {
   buildTokenUsagePayload,
@@ -47,12 +46,16 @@ import { sendResponsesWithToolRecovery } from './relay_responses_tool_context.js
 import { applyOpenAIPublicModelAlias } from './relay_openai_model_alias.js'
 import { rejectResponsesBackground } from './relay_responses_configuration.js'
 import { admitHttpModel } from './relay_pricing_admission.js'
+import { isNonProtocolUpstreamBody, extractBodyPreview } from './relay_upstream_protocol_guard.js'
+import { parseHttpErrorBody, readHttpErrorBody } from './relay_http_error_body.js'
 import {
-  isNonProtocolUpstreamBody,
-  handleNonProtocolUpstream,
-  extractBodyPreview,
-} from './relay_upstream_protocol_guard.js'
-import { buildClientError, extractSafeMessage, summarizeErrorForLog } from '../../common/client_error_builder.js'
+  buildClientError,
+  isClientActionableUpstreamError,
+  buildGatewayClientError,
+  extractSafeMessage,
+  summarizeErrorForLog,
+  bilingualizeResponsesSseFrame,
+} from '../../common/client_error_builder.js'
 import { CodexToOpenAIConverter } from './relay_codex_to_openai.js'
 import { attachResponsesToChatBridge } from './relay_openai_chat_bridge.js'
 import * as groupPolicy from '../account/account_group_policy.js'
@@ -68,6 +71,17 @@ export const CODEX_CLI_INSTRUCTIONS =
 
 // 检查 API Key 是否具备 OpenAI 权限
 const checkOpenAIPermissions = (apiKeyData) => apiKeyService.hasPermission(apiKeyData?.permissions, 'openai')
+
+const sendOpenAIError = (res, statusCode, code, message, type) =>
+  res.status(statusCode).json(buildGatewayClientError({ protocol: 'openai', statusCode, code, message, type }).body)
+
+const denyOpenAIAccess = (res) =>
+  sendOpenAIError(
+    res,
+    403,
+    'permission_denied',
+    '此 API Key 无权访问 OpenAI 服务 / This API key does not have permission to access OpenAI.',
+  )
 
 const normalizeHeaders = (headers = {}) => {
   if (!headers || typeof headers !== 'object') {
@@ -385,10 +399,78 @@ export const handleOpenAIChatRequest = async (req, res) => {
   }
 }
 
+// Codex OAuth 的 Responses 和图片桥共用同一上游。HTTP 拒绝发生在下游开流之前，统一返回 JSON。
+const sendCodexHttpError = async (
+  res,
+  upstream,
+  { accountId, sessionHash, url, headers, body, model, axiosConfig },
+) => {
+  await readHttpErrorBody(upstream, { signal: axiosConfig.signal, timeoutMs: axiosConfig.timeout })
+  const { status } = upstream
+  const contentType = upstream.headers?.['content-type'] ?? upstream.headers?.['Content-Type']
+  const raw = Buffer.isBuffer(upstream.data) ? upstream.data.toString('utf8') : upstream.data
+  const nonProtocol = isNonProtocolUpstreamBody({
+    statusCode: status,
+    contentType,
+    bodyText: await extractBodyPreview(raw),
+  })
+  const { data } = parseHttpErrorBody(raw, contentType)
+  const errorData = data?.response?.error ? data.response : data
+  // DEC_20261222_145004 会话和内容策略 403 只记录本次拒绝，未知 403 仍按账号设置执行自动防护。
+  const actionable = status === 403 && isClientActionableUpstreamError(status, errorData)
+  const reset = status === 429 ? Number(errorData?.error?.resets_in_seconds) : 0
+  const retryAfterSeconds = Number.isFinite(reset) && reset > 0 ? reset : null
+  let reason
+  if (status === 429) {
+    await unifiedOpenAIScheduler.markAccountRateLimited(accountId, 'openai', sessionHash, retryAfterSeconds)
+  } else if (status === 401 || status === 402) {
+    const message = extractSafeMessage(errorData)
+    reason = `OpenAI账号认证失败（${status}错误${status === 402 ? '，可能欠费' : ''}）${message ? `：${message}` : ''}`
+    try {
+      await unifiedOpenAIScheduler.markAccountUnauthorized(accountId, 'openai', sessionHash, reason)
+    } catch (error) {
+      logger.error('Failed to mark OpenAI account unauthorized:', summarizeErrorForLog(error))
+    }
+  } else if (nonProtocol && sessionHash && !actionable) {
+    await unifiedOpenAIScheduler
+      ._deleteSessionMapping(sessionHash)
+      .catch((error) =>
+        logger.warn('Failed to clear OpenAI session after non-protocol response:', summarizeErrorForLog(error)),
+      )
+  }
+
+  if ([401, 402, 403, 429].includes(status) || status >= 500) {
+    const context = upstreamErrorHelper.buildErrorContext({
+      url,
+      method: 'POST',
+      requestHeaders: headers,
+      requestBody: body,
+      model,
+      sessionId: sessionHash,
+      responseStatus: status,
+      responseHeaders: upstream.headers,
+      responseBody: data,
+      message: reason,
+    })
+    if (actionable) {
+      await upstreamErrorHelper.recordErrorHistory(accountId, 'openai', status, 'policy_violation', context)
+    } else {
+      await upstreamErrorHelper.markTempUnavailable(accountId, 'openai', status, retryAfterSeconds, context)
+    }
+  }
+
+  const clientError = buildClientError({
+    statusCode: status,
+    protocol: 'openai',
+    upstreamBody: nonProtocol && !actionable ? null : errorData,
+    retryAfterSeconds,
+  })
+  return res.status(clientError.statusCode).json(sanitizeOpenAICapacityShedForClient(clientError.body).payload)
+}
+
 // 主处理函数，供两个路由共享
 export const handleResponses = async (req, res) => {
   const releaseRequestResources = req._crsRetainRequestResources?.()
-  let upstream = null
   let accountId = null
   let accountType = 'openai'
   let sessionHash = null
@@ -404,13 +486,7 @@ export const handleResponses = async (req, res) => {
 
     if (!checkOpenAIPermissions(apiKeyData)) {
       logger.security(`API Key ${apiKeyData.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`)
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
-      })
+      return denyOpenAIAccess(res)
     }
 
     // 是否为 Codex 客户端：与 CodexCliValidator 单一契约同源
@@ -547,13 +623,12 @@ export const handleResponses = async (req, res) => {
     if (accountType === 'openai-responses') {
       if (searchRoute || realtimeRoute) {
         logger.warn(`openai-responses account cannot serve Codex ${searchRoute ? 'search' : 'realtime'}`)
-        return res.status(400).json({
-          error: {
-            message: 'Codex search/realtime requires an OpenAI OAuth (ChatGPT) account, not openai-responses',
-            type: 'invalid_request_error',
-            code: 'unsupported_account_type',
-          },
-        })
+        return sendOpenAIError(
+          res,
+          400,
+          'unsupported_account_type',
+          'Codex 搜索和实时会话需要 OpenAI OAuth 账户 / Codex search and realtime require an OpenAI OAuth account.',
+        )
       }
       logger.debug(`Using OpenAI-Responses relay service for account: ${account.name}`)
       return await openaiResponsesRelayService.handleRequest(req, res, account, apiKeyData)
@@ -711,7 +786,7 @@ export const handleResponses = async (req, res) => {
       }
     }
 
-    upstream = await sendResponsesWithToolRecovery({
+    const upstream = await sendResponsesWithToolRecovery({
       body: outboundBody,
       signal: axiosConfig.signal,
       timeoutMs: axiosConfig.timeout,
@@ -748,221 +823,19 @@ export const handleResponses = async (req, res) => {
       }
     }
 
-    // 非协议体（HTML/纯文本网关错页等）：断 sticky，避免坏会话连打
     if (upstream.status >= 400) {
-      try {
-        const preview = await extractBodyPreview(upstream.data, 2048)
-        const contentType = upstream.headers?.['content-type'] || upstream.headers?.['Content-Type']
-        if (
-          isNonProtocolUpstreamBody({
-            statusCode: upstream.status,
-            contentType,
-            bodyText: preview,
-          })
-        ) {
-          const oaiAutoOff = isAutoProtectionDisabled(account)
-          await handleNonProtocolUpstream({
-            accountId,
-            accountType: 'openai',
-            sessionHash,
-            statusCode: upstream.status,
-            disableAutoProtection: oaiAutoOff,
-            errorContext: upstreamErrorHelper.buildErrorContext({
-              url: codexEndpoint,
-              method: 'POST',
-              requestHeaders: headers,
-              requestBody: outboundBody,
-              model: upstreamRequestedModel,
-              sessionId: sessionHash,
-              responseStatus: upstream.status,
-              responseHeaders: upstream.headers,
-              responseBody: preview,
-            }),
-            clearSticky: sessionHash ? () => unifiedOpenAIScheduler._deleteSessionMapping(sessionHash) : null,
-          })
-        }
-      } catch (guardError) {
-        console.error(guardError)
-        logger.warn('[Codex] non-protocol guard failed:', guardError.message)
-      }
+      detachUpstreamAbort()
+      return await sendCodexHttpError(res, upstream, {
+        accountId,
+        sessionHash,
+        url: codexEndpoint,
+        headers,
+        body: outboundBody,
+        model: upstreamRequestedModel,
+        axiosConfig,
+      })
     }
-
-    // 处理 429 限流错误
-    if (upstream.status === 429) {
-      logger.warn(`Rate limit detected for OpenAI account ${accountId} (Codex API)`)
-
-      // 解析响应体中的限流信息
-      let resetsInSeconds = null
-      let errorData = null
-
-      try {
-        // 对于429错误，无论是否是流式请求，响应都会是完整的JSON错误对象
-        if (isStream && upstream.data) {
-          // 流式响应需要先收集数据
-          const chunks = []
-          await new Promise((resolve, reject) => {
-            upstream.data.on('data', (chunk) => chunks.push(chunk))
-            upstream.data.on('end', resolve)
-            upstream.data.on('error', reject)
-            // 设置超时防止无限等待
-            setTimeout(resolve, 5000)
-          })
-
-          const fullResponse = Buffer.concat(chunks).toString()
-          try {
-            errorData = JSON.parse(fullResponse)
-          } catch (e) {
-            logger.error('Failed to parse 429 error response:', e)
-            // 禁止日志打上游原文
-            // DEC_20260905_162636
-            logger.debug('Raw 429 response preview:', extractSafeMessage(fullResponse) || '(empty)')
-          }
-        } else {
-          // 非流式响应直接使用data
-          errorData = upstream.data
-        }
-
-        // 提取重置时间
-        if (errorData && errorData.error && errorData.error.resets_in_seconds) {
-          resetsInSeconds = errorData.error.resets_in_seconds
-          logger.info(
-            `Codex rate limit will reset in ${resetsInSeconds} seconds (${Math.ceil(resetsInSeconds / 60)} minutes / ${Math.ceil(resetsInSeconds / 3600)} hours)`,
-          )
-        } else {
-          logger.warn('Could not extract resets_in_seconds from 429 response, using default 60 minutes')
-        }
-      } catch (e) {
-        logger.error('Failed to parse rate limit error:', e)
-      }
-
-      // 标记账户为限流状态（账户层在关闭自动防护时会跳过暂停，但历史必须写）
-      await unifiedOpenAIScheduler.markAccountRateLimited(accountId, 'openai', sessionHash, resetsInSeconds)
-      await upstreamErrorHelper
-        .markTempUnavailable(
-          accountId,
-          'openai',
-          429,
-          resetsInSeconds,
-          upstreamErrorHelper.buildErrorContext({
-            url: codexEndpoint,
-            method: 'POST',
-            requestHeaders: headers,
-            requestBody: outboundBody,
-            model: upstreamRequestedModel,
-            sessionId: sessionHash,
-            responseStatus: 429,
-            responseHeaders: upstream.headers,
-            responseBody: errorData,
-          }),
-        )
-        .catch(() => {})
-
-      // 返回错误响应给客户端：buildClientError 脱敏，禁止 errorData 原文
-      // DEC_20260905_161107
-      const clientError = buildClientError({
-        statusCode: 429,
-        protocol: 'openai',
-        upstreamBody: errorData,
-        retryAfterSeconds: resetsInSeconds,
-      })
-      {
-        const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
-        const clientErrorBody = sanitized.payload
-        if (isStream) {
-          res.status(clientError.statusCode)
-          res.setHeader('Content-Type', 'text/event-stream')
-          res.setHeader('Cache-Control', 'no-cache')
-          res.setHeader('Connection', 'keep-alive')
-          res.write(`data: ${JSON.stringify(clientErrorBody)}\n\n`)
-          res.end()
-        } else {
-          res.status(clientError.statusCode).json(clientErrorBody)
-        }
-      }
-
-      return
-    } else if (upstream.status === 401 || upstream.status === 402) {
-      const unauthorizedStatus = upstream.status
-      const statusDescription = unauthorizedStatus === 401 ? 'Unauthorized' : 'Payment required'
-      logger.warn(`${statusDescription} error detected for OpenAI account ${accountId} (Codex API)`)
-
-      let errorData = null
-
-      try {
-        if (isStream && upstream.data && typeof upstream.data.on === 'function') {
-          const chunks = []
-          await new Promise((resolve, reject) => {
-            upstream.data.on('data', (chunk) => chunks.push(chunk))
-            upstream.data.on('end', resolve)
-            upstream.data.on('error', reject)
-            setTimeout(resolve, 5000)
-          })
-
-          const fullResponse = Buffer.concat(chunks).toString()
-          try {
-            errorData = JSON.parse(fullResponse)
-          } catch (parseError) {
-            logger.error(`Failed to parse ${unauthorizedStatus} error response:`, parseError)
-            logger.debug(`Raw ${unauthorizedStatus} response preview:`, extractSafeMessage(fullResponse) || '(empty)')
-            errorData = { error: { message: 'Unauthorized' } }
-          }
-        } else {
-          errorData = upstream.data
-        }
-      } catch (parseError) {
-        logger.error(`Failed to handle ${unauthorizedStatus} error response:`, parseError)
-      }
-
-      const statusLabel = unauthorizedStatus === 401 ? '401错误' : '402错误'
-      const extraHint = unauthorizedStatus === 402 ? '，可能欠费' : ''
-      let reason = `OpenAI账号认证失败（${statusLabel}${extraHint}）`
-      if (errorData) {
-        const messageCandidate = extractSafeMessage(errorData)
-        if (messageCandidate) {
-          reason = `OpenAI账号认证失败（${statusLabel}${extraHint}）：${messageCandidate}`
-        }
-      }
-
-      try {
-        await unifiedOpenAIScheduler.markAccountUnauthorized(accountId, 'openai', sessionHash, reason)
-      } catch (markError) {
-        logger.error(`Failed to mark OpenAI account unauthorized after ${unauthorizedStatus}:`, markError)
-      }
-      // 关闭自动防护时 markAccountUnauthorized 会跳过，仍必须记详细错误历史
-      await upstreamErrorHelper
-        .markTempUnavailable(
-          accountId,
-          'openai',
-          unauthorizedStatus,
-          null,
-          upstreamErrorHelper.buildErrorContext({
-            url: codexEndpoint,
-            method: 'POST',
-            requestHeaders: headers,
-            requestBody: outboundBody,
-            model: upstreamRequestedModel,
-            sessionId: sessionHash,
-            responseStatus: unauthorizedStatus,
-            responseHeaders: upstream.headers,
-            responseBody: errorData,
-            message: reason,
-          }),
-        )
-        .catch(() => {})
-
-      // 401/402 出站：buildClientError 脱敏，禁止 errorData 原文
-      // DEC_20260905_161107
-      const clientError = buildClientError({
-        statusCode: unauthorizedStatus,
-        protocol: 'openai',
-        upstreamBody: errorData,
-      })
-      {
-        const sanitizedAuth = sanitizeOpenAICapacityShedForClient(clientError.body)
-        res.status(clientError.statusCode).json(sanitizedAuth.payload)
-      }
-      return
-    } else if (!isStream && (upstream.status === 200 || upstream.status === 201)) {
+    if (!isStream && (upstream.status === 200 || upstream.status === 201)) {
       // 请求成功，检查并移除限流状态
       const isRateLimited = await unifiedOpenAIScheduler.isAccountRateLimited(accountId)
       if (isRateLimited) {
@@ -1145,7 +1018,8 @@ export const handleResponses = async (req, res) => {
         detachUpstreamAbort()
         logger.error('Failed to process non-stream response:', error)
         if (!res.headersSent) {
-          res.status(500).json({ error: { message: 'Failed to process response' } })
+          const fallback = buildClientError({ statusCode: 502, protocol: 'openai' })
+          res.status(fallback.statusCode).json(fallback.body)
         }
         return
       }
@@ -1179,7 +1053,7 @@ export const handleResponses = async (req, res) => {
       if (!streamClientGone && !res.destroyed && !res.writableEnded) {
         let rewritten = frame
         try {
-          rewritten = rewriteCapacityShedSseFrame(frame)
+          rewritten = bilingualizeResponsesSseFrame(rewriteCapacityShedSseFrame(frame))
         } catch (e) {
           console.error(e)
         }
@@ -1234,7 +1108,8 @@ export const handleResponses = async (req, res) => {
         Object.assign(streamResult, req._crsBridgeFailure, { statusCode: 502 })
       }
       if (!hadTerminal && streamResult.clientError && !streamClientGone && !res.destroyed) {
-        res.write(`data: ${JSON.stringify(streamResult.clientError)}\n\n`)
+        const prefix = streamResult.clientError.type === 'response.failed' ? 'event: response.failed\n' : ''
+        res.write(`${prefix}data: ${JSON.stringify(streamResult.clientError)}\n\n`)
       }
       req._crsUsageDetailHandled = true
 
@@ -1389,21 +1264,11 @@ export const handleResponses = async (req, res) => {
       }
     }
 
-    let responsePayload = error.response?.data
-    if (!responsePayload) {
-      responsePayload = { error: { message: getSafeMessage(error) } }
-    } else if (typeof responsePayload === 'string') {
-      responsePayload = { error: { message: getSafeMessage(responsePayload) } }
-    } else if (typeof responsePayload === 'object' && !responsePayload.error) {
-      responsePayload = {
-        error: { message: getSafeMessage(responsePayload.message || error) },
-      }
-    } else if (responsePayload.error?.message) {
-      responsePayload.error.message = getSafeMessage(responsePayload.error.message)
-    }
-
     if (!res.headersSent) {
-      res.status(status).json(responsePayload)
+      const failure = error.response
+        ? buildClientError({ statusCode: status, upstreamBody: error.response.data })
+        : buildGatewayClientError({ protocol: 'openai', statusCode: status, message: getSafeMessage(error) })
+      res.status(failure.statusCode).json(failure.body)
     }
   } finally {
     releaseRequestResources?.()
@@ -1420,35 +1285,52 @@ const handleImages = async (req, res) => {
   try {
     if (!checkOpenAIPermissions(apiKeyData)) {
       logger.security(`API Key ${apiKeyData.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`)
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
-      })
+      return denyOpenAIAccess(res)
     }
 
     const body = req.body || {}
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
     if (!prompt) {
-      return res.status(400).json({ error: { message: 'prompt is required', type: 'invalid_request_error' } })
+      return res.status(400).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: 400,
+          type: 'invalid_request_error',
+          code: 'missing_required_parameter',
+          param: 'prompt',
+          message: '缺少必填参数 prompt / Parameter prompt is required.',
+        }).body,
+      )
     }
     const imageModel = (body.model || 'gpt-image-2').toString().trim()
     admitHttpModel(req, imageModel)
     if (!/^gpt-image-/i.test(imageModel)) {
-      return res.status(400).json({
-        error: {
-          message: `images endpoint requires a gpt-image-* model, got "${imageModel}"`,
+      return res.status(400).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: 400,
           type: 'invalid_request_error',
-        },
-      })
+          code: 'invalid_value',
+          param: 'model',
+          message: `图片生成接口要求使用 gpt-image-* 模型（当前收到 "${imageModel}"） / Images endpoint requires a gpt-image-* model, got "${imageModel}".`,
+        }).body,
+      )
     }
     // OpenAI Images API 约定：n 为 1-10 的整数
     if (body.n !== undefined && (!Number.isInteger(body.n) || body.n < 1 || body.n > 10)) {
-      return res.status(400).json({
-        error: { message: 'n must be an integer between 1 and 10', type: 'invalid_request_error' },
-      })
+      return res.status(400).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: 400,
+          type: 'invalid_request_error',
+          code: 'invalid_value',
+          param: 'n',
+          message: '参数 n 必须是 1 到 10 之间的整数 / Parameter n must be an integer between 1 and 10.',
+        }).body,
+      )
     }
     const n = body.n || 1
     // 与 handleResponses 同源：官方 session-id + 历史 session_id / x-session-id；thread-id 仅作粘性 fallback
@@ -1465,12 +1347,12 @@ const handleImages = async (req, res) => {
     const { accessToken, accountType, account } = authResult
     ;({ accountId } = authResult)
     if (accountType === 'openai-responses' || !accessToken) {
-      return res.status(400).json({
-        error: {
-          message: 'images bridge requires an OpenAI OAuth (Codex) account',
-          type: 'invalid_request_error',
-        },
-      })
+      return sendOpenAIError(
+        res,
+        400,
+        'unsupported_account_type',
+        '图片生成需要 OpenAI OAuth 账户 / Image generation requires an OpenAI OAuth account.',
+      )
     }
 
     const tool = { type: 'image_generation', action: 'generate', model: imageModel }
@@ -1535,124 +1417,18 @@ const handleImages = async (req, res) => {
       axiosConfig.httpsAgent = getHttpsAgentForStream()
     }
 
-    const upstream = await timedUpstreamRequest(req, () =>
-      axios.post('https://chatgpt.com/backend-api/codex/responses', payload, axiosConfig),
-    )
+    const url = 'https://chatgpt.com/backend-api/codex/responses'
+    const upstream = await timedUpstreamRequest(req, () => axios.post(url, payload, axiosConfig))
     if (upstream.status < 200 || upstream.status >= 300) {
-      // 先收集完整的错误响应体（上游以流返回）
-      const chunks = []
-      await new Promise((resolve) => {
-        upstream.data.on('data', (chunk) => chunks.push(chunk))
-        upstream.data.on('end', resolve)
-        upstream.data.on('error', resolve)
-        // 设置超时防止无限等待
-        setTimeout(resolve, 5000)
+      return await sendCodexHttpError(res, upstream, {
+        accountId,
+        sessionHash,
+        url,
+        headers,
+        body: payload,
+        model: imageModel,
+        axiosConfig,
       })
-      const rawBody = Buffer.concat(chunks).toString()
-      let errorData = null
-      try {
-        errorData = JSON.parse(rawBody)
-      } catch (parseError) {
-        logger.debug('Failed to parse images upstream error response:', parseError.message)
-      }
-
-      if (upstream.status === 429) {
-        logger.warn(`Rate limit detected for OpenAI account ${accountId} (images bridge)`)
-        const resetsInSeconds = (errorData && errorData.error && errorData.error.resets_in_seconds) || null
-
-        // 标记账户为限流状态
-        await unifiedOpenAIScheduler.markAccountRateLimited(accountId, 'openai', sessionHash, resetsInSeconds)
-        await upstreamErrorHelper
-          .markTempUnavailable(
-            accountId,
-            'openai',
-            429,
-            resetsInSeconds,
-            upstreamErrorHelper.buildErrorContext({
-              url: 'https://chatgpt.com/backend-api/codex/responses',
-              method: 'POST',
-              requestHeaders: headers,
-              requestBody: payload,
-              sessionId: sessionHash,
-              responseStatus: 429,
-              responseHeaders: upstream.headers,
-              responseBody: errorData,
-            }),
-          )
-          .catch(() => {})
-
-        const errorResponse = buildClientError({
-          statusCode: 429,
-          protocol: 'openai',
-          upstreamBody: errorData,
-          retryAfterSeconds: resetsInSeconds,
-        })
-        {
-          const sanitized = sanitizeOpenAICapacityShedForClient(errorResponse.body)
-          return res.status(errorResponse.statusCode).json(sanitized.payload)
-        }
-      }
-
-      if (upstream.status === 401 || upstream.status === 402) {
-        const statusLabel = upstream.status === 401 ? '401错误' : '402错误'
-        const extraHint = upstream.status === 402 ? '，可能欠费' : ''
-        let reason = `OpenAI账号认证失败（${statusLabel}${extraHint}）`
-        const messageCandidate = extractSafeMessage(errorData)
-        if (messageCandidate) {
-          reason = `${reason}：${messageCandidate}`
-        }
-        logger.warn(`${statusLabel} detected for OpenAI account ${accountId} (images bridge)`)
-
-        try {
-          await unifiedOpenAIScheduler.markAccountUnauthorized(accountId, 'openai', sessionHash, reason)
-        } catch (markError) {
-          logger.error('Failed to mark OpenAI account unauthorized (images bridge):', markError)
-        }
-        await upstreamErrorHelper
-          .markTempUnavailable(
-            accountId,
-            'openai',
-            upstream.status,
-            null,
-            upstreamErrorHelper.buildErrorContext({
-              url: 'https://chatgpt.com/backend-api/codex/responses',
-              method: 'POST',
-              requestHeaders: headers,
-              requestBody: payload,
-              sessionId: sessionHash,
-              responseStatus: upstream.status,
-              responseHeaders: upstream.headers,
-              responseBody: errorData,
-              message: reason,
-            }),
-          )
-          .catch(() => {})
-
-        // DEC_20260905_161107 图片桥 401/402 禁止 errorData 原文出站
-        const clientError = buildClientError({
-          statusCode: upstream.status,
-          protocol: 'openai',
-          upstreamBody: errorData,
-        })
-        {
-          const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
-          return res.status(clientError.statusCode).json(sanitized.payload)
-        }
-      }
-
-      logger.error(
-        `Images upstream error ${upstream.status}: ${extractSafeMessage(errorData) || extractSafeMessage(rawBody) || '(no message)'}`,
-      )
-      // DEC_20260905_162636 非 429/401/402 也走 buildClientError，禁止 errorData 原文
-      {
-        const clientError = buildClientError({
-          statusCode: upstream.status,
-          protocol: 'openai',
-          upstreamBody: errorData || rawBody,
-        })
-        const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
-        return res.status(clientError.statusCode).json(sanitized.payload)
-      }
     }
 
     // 请求成功，检查并移除限流状态
@@ -1709,7 +1485,13 @@ const handleImages = async (req, res) => {
       const keys = Object.keys(best).sort((a, b) => Number(a) - Number(b))
       if (!keys.length) {
         if (!res.headersSent) {
-          res.status(502).json({ error: { message: 'no image produced by upstream', type: 'upstream_error' } })
+          sendOpenAIError(
+            res,
+            502,
+            'no_image_produced',
+            '上游未生成图片 / No image was produced by the upstream service.',
+            'upstream_error',
+          )
         }
       } else if (!res.headersSent) {
         const data = keys.map((k) => ({ b64_json: best[k] }))
@@ -1784,9 +1566,7 @@ const handleImages = async (req, res) => {
     upstream.data.on('error', (e) => {
       logger.error('Images upstream stream error:', e)
       if (!res.headersSent) {
-        res.status(502).json({
-          error: { message: getSafeMessage(e), type: 'upstream_error' },
-        })
+        res.status(502).json(buildClientError({ statusCode: 502 }).body)
       }
     })
 
@@ -1866,12 +1646,7 @@ export const handleModels = async (req, res) => {
   try {
     const apiKeyData = req.apiKey
     if (!checkOpenAIPermissions(apiKeyData)) {
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-        },
-      })
+      return denyOpenAIAccess(res)
     }
 
     const clientVersion = typeof req.query?.client_version === 'string' ? req.query.client_version.trim() : ''
@@ -1897,12 +1672,7 @@ export const handleModels = async (req, res) => {
   } catch (error) {
     logger.error('Failed to get OpenAI/Codex models:', summarizeErrorForLog(error))
     console.error(summarizeErrorForLog(error))
-    return res.status(500).json({
-      error: {
-        message: 'Failed to retrieve models',
-        type: 'api_error',
-      },
-    })
+    return sendOpenAIError(res, 500, 'models_unavailable', '获取模型列表失败 / Failed to retrieve models.', 'api_error')
   }
 }
 
@@ -1912,13 +1682,7 @@ const handleEmbeddings = async (req, res) => {
     const apiKeyData = req.apiKey
     if (!checkOpenAIPermissions(apiKeyData)) {
       logger.security(`API Key ${apiKeyData?.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`)
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
-      })
+      return denyOpenAIAccess(res)
     }
     const sessionId =
       req.headers['session-id'] || req.headers['session_id'] || req.headers['x-session-id'] || req.body?.user || null
@@ -1929,24 +1693,14 @@ const handleEmbeddings = async (req, res) => {
       req,
     )
 
-    if (accountType !== 'openai-responses' && accountType !== 'openai') {
-      return res.status(501).json({
-        error: {
-          message: 'Embeddings require openai-responses (API base) account',
-          type: 'not_implemented',
-          code: 'embeddings_unsupported_account',
-        },
-      })
-    }
-
-    if (accountType === 'openai') {
-      // ChatGPT OAuth 无标准 embeddings；拒绝明确
-      return res.status(501).json({
-        error: {
-          message: 'ChatGPT OAuth accounts do not support /v1/embeddings; bind an openai-responses API account',
-          type: 'not_implemented',
-        },
-      })
+    if (accountType !== 'openai-responses') {
+      return sendOpenAIError(
+        res,
+        501,
+        'embeddings_unsupported_account',
+        '向量接口需要绑定 OpenAI API 账户 / Embeddings require an OpenAI API account.',
+        'not_implemented',
+      )
     }
 
     // openai-responses：透传到账户 baseApi/embeddings
@@ -1975,13 +1729,7 @@ const handleOpenAIAudioPassthrough = async (req, res) => {
     const apiKeyData = req.apiKey
     if (!checkOpenAIPermissions(apiKeyData)) {
       logger.security(`API Key ${apiKeyData?.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`)
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
-      })
+      return denyOpenAIAccess(res)
     }
     const sessionId = req.headers['session-id'] || req.headers['session_id'] || req.headers['x-session-id'] || null
     const { accountType, account, accessToken } = await getOpenAIAuthToken(
@@ -1991,12 +1739,13 @@ const handleOpenAIAudioPassthrough = async (req, res) => {
       req,
     )
     if (accountType !== 'openai-responses') {
-      return res.status(501).json({
-        error: {
-          message: 'Audio endpoints require openai-responses API account',
-          type: 'not_implemented',
-        },
-      })
+      return sendOpenAIError(
+        res,
+        501,
+        'audio_unsupported_account',
+        '音频接口需要绑定 OpenAI API 账户 / Audio endpoints require an OpenAI API account.',
+        'not_implemented',
+      )
     }
     return await openaiResponsesRelayService.handleGenericPassthrough(req, res, account, apiKeyData, accessToken)
   } catch (error) {
@@ -2032,13 +1781,7 @@ openaiRoutes.post(['/moderations', '/v1/moderations'], authenticateApiKey, async
     const apiKeyData = req.apiKey
     if (!checkOpenAIPermissions(apiKeyData)) {
       logger.security(`API Key ${apiKeyData?.id || 'unknown'} 缺少 OpenAI 权限，拒绝访问 ${req.originalUrl}`)
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access OpenAI',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
-      })
+      return denyOpenAIAccess(res)
     }
     const { accountType, account, accessToken } = await getOpenAIAuthToken(
       apiKeyData,
@@ -2047,9 +1790,13 @@ openaiRoutes.post(['/moderations', '/v1/moderations'], authenticateApiKey, async
       req,
     )
     if (accountType !== 'openai-responses') {
-      return res.status(501).json({
-        error: { message: 'Moderations require openai-responses API account', type: 'not_implemented' },
-      })
+      return sendOpenAIError(
+        res,
+        501,
+        'moderations_unsupported_account',
+        '内容审核接口需要绑定 OpenAI API 账户 / Moderation requires an OpenAI API account.',
+        'not_implemented',
+      )
     }
     return await openaiResponsesRelayService.handleGenericPassthrough(req, res, account, apiKeyData, accessToken)
   } catch (error) {
@@ -2087,12 +1834,13 @@ openaiRoutes.get('/usage', authenticateApiKey, async (req, res) => {
     })
   } catch (error) {
     logger.error('Failed to get usage stats:', error)
-    res.status(500).json({
-      error: {
-        message: 'Failed to retrieve usage statistics',
-        type: 'api_error',
-      },
-    })
+    sendOpenAIError(
+      res,
+      500,
+      'usage_unavailable',
+      '获取使用统计失败 / Failed to retrieve usage statistics.',
+      'api_error',
+    )
   }
 })
 
@@ -2123,11 +1871,12 @@ openaiRoutes.get('/key-info', authenticateApiKey, async (req, res) => {
     })
   } catch (error) {
     logger.error('Failed to get key info:', error)
-    res.status(500).json({
-      error: {
-        message: 'Failed to retrieve API key information',
-        type: 'api_error',
-      },
-    })
+    sendOpenAIError(
+      res,
+      500,
+      'key_info_unavailable',
+      '获取API Key 信息失败 / Failed to retrieve API key information.',
+      'api_error',
+    )
   }
 })

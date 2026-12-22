@@ -78,6 +78,9 @@ export const RedisKeys = {
   // === API Key ===
   apiKey: {
     quickAdjustSettings: 'apikey:settings:quick_adjust', // String(JSON): 快捷调整按钮配置
+    selfRenewalSettings: 'apikey:settings:self_renewal', // String(JSON): 自助续期开关与参数配置
+    selfRenewalCooldown: (id) => `apikey:self_renewal:cooldown:${id}`, // String: 单 Key 自助续期冷却锁
+    selfRenewalRate: (ip) => `apikey:self_renewal:rate:${ip}`, // String: 公开自助续期 IP 限频
     byId: (id) => `apikey:${id}`, // Hash: API Key 主数据
     hashMap: 'apikey:hash_map', // Hash: hashedKey -> keyId(认证热路径)
     hashLegacy: (hashedKey) => `apikey_hash:${hashedKey}`, // Hash: 旧结构,兼容回退/双写/双删
@@ -581,6 +584,8 @@ export const TTL = {
   apiKeyRotationRequest: 600,
   apiKeyRotationRate: 60,
   apiKeyHistoryReadRate: 60,
+  apiKeySelfRenewalRate: 60,
+  apiKeySelfRenewalCooldown: (cooldownDays) => cooldownDays * DAY,
   upstreamAuthWindow: 5 * 60,
   geminiCodeAssistOperation: DAY,
   upstreamAuthAlertCooldown: 15 * 60,
@@ -596,7 +601,12 @@ export const TTL = {
   usageMonthly: DAY * 365,
   usageRecords: DAY * 90, // usage:records 列表过期
   opusWeekly: 14 * 24 * 3600, // opus 周费用(2周)
-  apiKeyData: DAY * 365, // apikey 主数据 hash 过期(1年)
+  apiKeyData: DAY * 365, // apikey 主数据 hash 默认最小过期(1年)
+  apiKeyDataForExpiry: (expiresAt, nowMs = Date.now()) => {
+    const expMs = expiresAt ? Date.parse(expiresAt) : NaN
+    const remainingSeconds = Number.isFinite(expMs) ? Math.ceil((expMs - nowMs) / 1000) : 0
+    return remainingSeconds > 0 ? Math.max(DAY * 365, remainingSeconds + 30 * DAY) : DAY * 365
+  },
   // —— 费用(刻意 >= 对应用量,否则用量还在、费用先过期,启动对账会误判缺费用反复全量重算) ——
   costDaily: DAY * 33, // > 用量日 32
   costMonthly: DAY * 366, // >= 用量月 365
@@ -713,6 +723,7 @@ export const LIMITS = {
   },
   apiKeyQuickAdjustPresets: 20,
   apiKeyRotationAttempts: 3,
+  apiKeySelfRenewalAttempts: 10,
   apiKeyHistoryPage: 100,
   apiKeyHistoryReadAttempts: 30,
   accountRollingBatch: 10,
@@ -738,11 +749,13 @@ export const LIMITS = {
   balanceTx: 1000,
   waitTimesPerKey: 500,
   waitTimesGlobal: 2000,
-  billingEventsStream: 100000,
+  // DEC_20261217_123148 计费事件流默认关闭且容量上限收紧为 10000 条
+  billingEventsStream: 10000,
   apiKeyChangeHistory: 200,
   apiKeyChangeHistoryAll: 5000,
   adminAudit: 10000,
-  errorHistoryAll: 5000,
+  // DEC_20261217_123148 错误历史默认单账户 500 条/全局 1000 条/TTL 3 天，正文截断 4KB/头 2KB
+  errorHistoryAll: 1000,
   // 导入模型目录条目上限(单 Hash 不得无界增长)。上游全量定价约 226 个模型,1000 留足余量
   importedModels: 1000,
   modelPromos: 1000,

@@ -122,7 +122,9 @@ describe('Gemini finish reasons', () => {
     const result = state.finish()
     expect(result.response).toMatchObject({
       status: 'failed',
-      error: { message: 'Provider response failed' },
+      error: {
+        message: '跨协议上游响应失败，请稍后重试 / Provider response failed, please retry later.'
+      },
       usage: { total_tokens: 110 },
       output: [{ content: [{ text: 'visible output' }] }]
     })

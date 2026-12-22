@@ -48,8 +48,8 @@
             </button>
           </span>
         </div>
-        <span class="text-sm text-gray-500 dark:text-gray-400">
-          保留最近 3 天、最多 5000 条全局记录
+        <span v-if="retention" class="text-sm text-gray-500 dark:text-gray-400">
+          保留最近 {{ retention.days }} 天、最多 {{ retention.maxEntries }} 条全局记录
         </span>
       </div>
 
@@ -306,7 +306,7 @@
                 <i
                   class="i-lucide-circle-check mb-2 block text-3xl text-emerald-400 dark:text-emerald-500"
                 />
-                <p>{{ hasActiveFilters ? '当前筛选条件下暂无错误记录' : '近 3 天暂无上游错误记录' }}</p>
+                <p>{{ emptyMessage }}</p>
                 <p class="mt-1 text-gray-400 dark:text-gray-500">
                   各平台转发过程中的上游报错会自动汇总至此处，方便统一排查
                 </p>
@@ -486,7 +486,7 @@
         v-else-if="!loading && items.length === 0"
         class="rounded-xl border border-dashed border-gray-200 py-10 text-center text-gray-500 dark:border-gray-700 dark:text-gray-400"
       >
-        {{ hasActiveFilters ? '当前筛选条件下暂无错误记录' : '近 3 天暂无上游错误记录' }}
+        {{ emptyMessage }}
       </div>
       <div
         v-for="item in items"
@@ -854,6 +854,7 @@ const clearing = ref(false)
 const showClearConfirm = ref(false)
 const errorMessage = ref('')
 const items = ref([])
+const retention = ref(null)
 const focusedAccountLabel = ref('')
 
 const showDetailDialog = ref(false)
@@ -897,6 +898,11 @@ const hasActiveFilters = computed(() =>
       filters.search.trim()
   )
 )
+
+const emptyMessage = computed(() => {
+  if (hasActiveFilters.value) return '当前筛选条件下暂无错误记录'
+  return retention.value ? `近 ${retention.value.days} 天暂无上游错误记录` : '暂无上游错误记录'
+})
 
 const topStatusEntries = computed(() =>
   Object.entries(summary.byStatus || {})
@@ -1063,6 +1069,7 @@ const loadHistory = async (targetPage = pagination.page) => {
       return
     }
     const data = response.data || {}
+    retention.value = data.retention
     items.value = Array.isArray(data.items) ? data.items : []
 
     const pageInfo = data.pagination || {}

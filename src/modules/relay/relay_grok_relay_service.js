@@ -20,6 +20,7 @@ import { onClientDisconnect } from '../../common/client_disconnect.js'
 import {
   buildClientError,
   buildAnthropicClientErrorBody,
+  bilingualizeResponsesSseFrame,
   summarizeErrorForLog,
   extractSafeMessage,
   extractUpstreamErrorCode,
@@ -1152,6 +1153,13 @@ class GrokRelayService {
           errorMessage: conversionFailed ? extractSafeMessage(data) : extractSafeMessage(response.data),
         }
       : {}
+    if (failed && !conversionFailed && !options.reverseBridgeToClaudeMessages) {
+      data = buildClientError({
+        statusCode,
+        protocol: 'openai',
+        upstreamBody: data,
+      }).body
+    }
     const usage = response.data?.usage ?? null
     const billingEndpoint = options.endpointKind === 'video_status' ? 'videos_generations' : options.endpointKind
     const mediaBilling = this._buildMediaBillingUsage(response.data, req, billingEndpoint)
@@ -1317,10 +1325,12 @@ class GrokRelayService {
       if (!reverseBridge && !reverseClaude) {
         if (options.toolAdapter && parsedEvent.type === 'data') {
           for (const event of options.toolAdapter.restoreEvent(parsedEvent.data)) {
-            await writeClientChunk(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+            await writeClientChunk(
+              bilingualizeResponsesSseFrame(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
+            )
           }
         } else {
-          await writeClientChunk(frame)
+          await writeClientChunk(bilingualizeResponsesSseFrame(frame))
         }
       } else if (parsedEvent.type === 'data') {
         if (reverseBridge) {
@@ -1382,7 +1392,19 @@ class GrokRelayService {
       if (reverseClaude) {
         await writeClaudeEvents(claudeResponses.finishClaudeFromResponsesStream(claudeState, upstreamState.error))
       } else if (!hadTerminal && result.clientError) {
-        await writeClientChunk(`data: ${JSON.stringify(result.clientError)}\n\n`)
+        if (reverseBridge) {
+          const chatError = buildClientError({
+            statusCode: result.statusCode,
+            protocol: 'openai',
+            upstreamBody: {
+              error: upstreamState.error || { code: result.errorCode, message: result.errorMessage },
+            },
+          })
+          await writeClientChunk(`data: ${JSON.stringify(chatError.body)}\n\n`)
+        } else {
+          const prefix = result.clientError.type === 'response.failed' ? 'event: response.failed\n' : ''
+          await writeClientChunk(`${prefix}data: ${JSON.stringify(result.clientError)}\n\n`)
+        }
       } else if (reverseBridge && !chatDoneSent && !result.clientError && !bridgeError) {
         await writeClientChunk('data: [DONE]\n\n')
       }

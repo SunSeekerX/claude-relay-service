@@ -2,8 +2,13 @@ import { trackRequestTiming } from '../../common/request_timing.js'
 import express from 'express'
 import { getLegacyProviderModels } from './relay_routing_service.js'
 import { claudeRelayService } from './relay_claude_relay_service.js'
-import { extractSafeMessage, buildAnthropicClientErrorBody } from '../../common/client_error_builder.js'
+import {
+  extractSafeMessage,
+  buildAnthropicClientErrorBody,
+  buildGatewayClientError,
+} from '../../common/client_error_builder.js'
 import { modelAccessErrorBody } from './relay_model_access.js'
+import { parseHttpErrorBody } from './relay_http_error_body.js'
 import { claudeConsoleRelayService } from './relay_claude_console_relay_service.js'
 import { bedrockRelayService } from './relay_bedrock_relay_service.js'
 import { ccrRelayService } from './relay_ccr_relay_service.js'
@@ -19,7 +24,6 @@ import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { claudeRelayConfigService } from './relay_claude_relay_config_service.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
 import { claudeConsoleAccountService } from '../account/account_claude_console_service.js'
-import { sanitizeUpstreamError } from '../../common/error_sanitizer.js'
 import { dumpAnthropicMessagesRequest } from './relay_anthropic_request_dump.js'
 import { createRequestDetailMeta, buildTokenUsagePayload } from './relay_request_detail_helper.js'
 import { isWarmupRequest, buildMockWarmupResponse, sendMockWarmupStream } from './relay_warmup_interceptor.js'
@@ -34,6 +38,26 @@ import { getAppVersion } from '../../common/common_helper.js'
 import { countAnthropicEstimate, anthropicEstimateResponse } from '../tokenizer/tokenizer_service.js'
 
 export const apiRoutes = express.Router()
+
+const sendBedrockFailure = (res, error) => {
+  if (res.destroyed || res.writableEnded) {
+    return
+  }
+  const failure =
+    error.clientError ??
+    buildGatewayClientError({
+      protocol: 'anthropic',
+      statusCode: error.code === 'model_not_allowed' ? 403 : 500,
+      message:
+        error.code === 'model_not_allowed'
+          ? '当前 API Key 或账号不支持该模型 / This model is not allowed for the current API key or account.'
+          : '服务暂时不可用，请稍后重试 / Service temporarily unavailable. Please retry later.',
+    })
+  if (res.headersSent) {
+    return res.end(`event: error\ndata: ${JSON.stringify(failure.body)}\n\n`)
+  }
+  return res.status(failure.statusCode).json(failure.body)
+}
 
 const queueRateLimitUpdate = (
   rateLimitInfo,
@@ -148,24 +172,39 @@ export const handleMessagesRequest = async (req, res) => {
 
     // 严格的输入验证
     if (!req.body || typeof req.body !== 'object') {
-      return res.status(400).json({
-        error: 'Invalid request',
-        message: 'Request body must be a valid JSON object',
-      })
+      return res.status(400).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'anthropic',
+          statusCode: 400,
+          type: 'invalid_request_error',
+          message: '请求体必须是有效的 JSON 对象 / Request body must be a valid JSON object.',
+        }).body,
+      )
     }
 
     if (!req.body.messages || !Array.isArray(req.body.messages)) {
-      return res.status(400).json({
-        error: 'Invalid request',
-        message: 'Missing or invalid field: messages (must be an array)',
-      })
+      return res.status(400).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'anthropic',
+          statusCode: 400,
+          type: 'invalid_request_error',
+          message: '缺少或无效的 messages 字段（必须为数组） / Missing or invalid field: messages (must be an array).',
+        }).body,
+      )
     }
 
     if (req.body.messages.length === 0) {
-      return res.status(400).json({
-        error: 'Invalid request',
-        message: 'Messages array cannot be empty',
-      })
+      return res.status(400).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'anthropic',
+          statusCode: 400,
+          type: 'invalid_request_error',
+          message: 'messages 数组不能为空 / Messages array cannot be empty.',
+        }).body,
+      )
     }
 
     // Claude Code 工具 schema 归一（timeout ms、字段别名、WebFetch.prompt 等）
@@ -185,12 +224,16 @@ export const handleMessagesRequest = async (req, res) => {
     ) {
       const effectiveModel = getEffectiveModel(req.body.model || '')
       if (req.apiKey.restrictedModels.includes(effectiveModel)) {
-        return res.status(403).json({
-          error: {
-            type: 'forbidden',
-            message: '暂无该模型访问权限',
-          },
-        })
+        return res.status(403).json(
+          buildGatewayClientError({
+            req,
+            protocol: 'anthropic',
+            statusCode: 403,
+            type: 'permission_error',
+            code: 'model_not_allowed',
+            message: '当前 API Key 无权访问该模型 / This model is not allowed for this API key.',
+          }).body,
+        )
       }
     }
 
@@ -211,12 +254,15 @@ export const handleMessagesRequest = async (req, res) => {
     if (forcedVendor === 'gemini-cli' || forcedVendor === 'antigravity') {
       // Gemini 强制路径：在此校验 gemini 权限（不要求 claude）
       if (!apiKeyService.hasPermission(req.apiKey?.permissions, 'gemini')) {
-        return res.status(403).json({
-          error: {
+        return res.status(403).json(
+          buildGatewayClientError({
+            req,
+            protocol: 'anthropic',
+            statusCode: 403,
             type: 'permission_error',
-            message: '此 API Key 无权访问 Gemini 服务',
-          },
-        })
+            message: '此 API Key 无权访问 Gemini 服务 / This API key does not have permission to access Gemini.',
+          }).body,
+        )
       }
       const baseModel = (req.body.model || '').trim()
       return await handleAnthropicMessagesToGemini(req, res, { vendor: forcedVendor, baseModel })
@@ -230,12 +276,15 @@ export const handleMessagesRequest = async (req, res) => {
 
     // 普通 Claude 族路径才要求 claude 权限
     if (!apiKeyService.hasPermission(req.apiKey?.permissions, 'claude')) {
-      return res.status(403).json({
-        error: {
+      return res.status(403).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'anthropic',
+          statusCode: 403,
           type: 'permission_error',
-          message: '此 API Key 无权访问 Claude 服务',
-        },
-      })
+          message: '此 API Key 无权访问 Claude 服务 / This API key does not have permission to access Claude.',
+        }).body,
+      )
     }
 
     // 检查是否为流式请求
@@ -319,12 +368,16 @@ export const handleMessagesRequest = async (req, res) => {
 
             if (!validation.valid) {
               logger.api(`Session binding validation failed: ${validation.code} for session ${originalSessionId}`)
-              return res.status(403).json({
-                error: {
-                  type: 'session_binding_error',
+              return res.status(403).json(
+                buildGatewayClientError({
+                  req,
+                  protocol: 'anthropic',
+                  statusCode: 403,
+                  type: 'permission_error',
+                  code: 'session_binding_error',
                   message: validation.error,
-                },
-              })
+                }).body,
+              )
             }
 
             // 如果已有绑定，使用绑定的账户
@@ -371,12 +424,16 @@ export const handleMessagesRequest = async (req, res) => {
         // 处理会话绑定账户不可用的错误
         if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE') {
           const errorMessage = await claudeRelayConfigService.getSessionBindingErrorMessage()
-          return res.status(403).json({
-            error: {
-              type: 'session_binding_error',
+          return res.status(403).json(
+            buildGatewayClientError({
+              req,
+              protocol: 'anthropic',
+              statusCode: 403,
+              type: 'permission_error',
+              code: 'session_binding_error',
               message: errorMessage,
-            },
-          })
+            }).body,
+          )
         }
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
           // 失败明细：专属限流在选号前抛错，须先写账户再响应
@@ -772,15 +829,7 @@ export const handleMessagesRequest = async (req, res) => {
           }
         } catch (error) {
           logger.error('Bedrock stream request failed:', error)
-          if (!res.headersSent) {
-            const statusCode = error.$metadata?.httpStatusCode || 500
-            return res.status(statusCode).json({ error: 'Bedrock service error', message: error.message })
-          }
-          // SSE 流已开始但出错：确保连接被关闭，防止客户端 pending
-          if (!res.writableEnded) {
-            res.end()
-          }
-          return undefined
+          return sendBedrockFailure(res, error)
         }
       } else if (accountType === 'ccr') {
         // CCR账号使用CCR转发服务（需要传递accountId）
@@ -997,12 +1046,16 @@ export const handleMessagesRequest = async (req, res) => {
               logger.api(
                 `Session binding validation failed (non-stream): ${validation.code} for session ${originalSessionId}`,
               )
-              return res.status(403).json({
-                error: {
-                  type: 'session_binding_error',
+              return res.status(403).json(
+                buildGatewayClientError({
+                  req,
+                  protocol: 'anthropic',
+                  statusCode: 403,
+                  type: 'permission_error',
+                  code: 'session_binding_error',
                   message: validation.error,
-                },
-              })
+                }).body,
+              )
             }
 
             if (validation.binding) {
@@ -1047,12 +1100,16 @@ export const handleMessagesRequest = async (req, res) => {
       } catch (error) {
         if (error.code === 'SESSION_BINDING_ACCOUNT_UNAVAILABLE') {
           const errorMessage = await claudeRelayConfigService.getSessionBindingErrorMessage()
-          return res.status(403).json({
-            error: {
-              type: 'session_binding_error',
+          return res.status(403).json(
+            buildGatewayClientError({
+              req,
+              protocol: 'anthropic',
+              statusCode: 403,
+              type: 'permission_error',
+              code: 'session_binding_error',
               message: errorMessage,
-            },
-          })
+            }).body,
+          )
         }
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
           // 失败明细：专属限流在选号前抛错，须先写账户再响应
@@ -1151,29 +1208,18 @@ export const handleMessagesRequest = async (req, res) => {
             req.apiKey,
           )
 
-          // 构建标准响应格式
-          response = {
-            statusCode: result.success ? 200 : 500,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(result.success ? result.data : { error: result.error }),
-            accountId,
+          if (!result.success) {
+            return res.status(result.statusCode).set(result.headers).json(JSON.parse(result.body))
           }
-
-          // 如果成功，添加使用统计到响应数据中
-          if (result.success && result.usage) {
-            const responseData = JSON.parse(response.body)
-            responseData.usage = result.usage
-            response.body = JSON.stringify(responseData)
+          response = {
+            statusCode: 200,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(result.usage ? { ...result.data, usage: result.usage } : result.data),
+            accountId,
           }
         } catch (error) {
           logger.error('Bedrock non-stream request failed:', error)
-          const statusCode = error.$metadata?.httpStatusCode || 500
-          response = {
-            statusCode,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: 'Bedrock service error', message: error.message }),
-            accountId,
-          }
+          return sendBedrockFailure(res, error)
         }
       } else if (accountType === 'ccr') {
         // CCR账号使用CCR转发服务
@@ -1390,11 +1436,13 @@ export const handleMessagesRequest = async (req, res) => {
           // 重试失败
           if (retryError.code === 'CONSOLE_ACCOUNT_CONCURRENCY_FULL') {
             logger.error('All Console accounts reached concurrency limit after retry')
-            return res.status(503).json({
-              error: 'service_unavailable',
-              message:
-                'All available Claude Console accounts have reached their concurrency limit. Please try again later.',
-            })
+            return res.status(503).json(
+              buildAnthropicClientErrorBody({
+                statusCode: 503,
+                fallbackMessage:
+                  '当前所有可用账户并发已满，请稍后重试 / All available accounts have reached their concurrency limit. Please try again later.',
+              }),
+            )
           }
           // 其他错误继续向下处理
           handledError = retryError
@@ -1413,11 +1461,13 @@ export const handleMessagesRequest = async (req, res) => {
     if (handledError.code === 'CONSOLE_ACCOUNT_CONCURRENCY_FULL' && req._concurrencyRetryAttempted) {
       logger.error('All Console accounts reached concurrency limit (retry already attempted)')
       if (!res.headersSent) {
-        return res.status(503).json({
-          error: 'service_unavailable',
-          message:
-            'All available Claude Console accounts have reached their concurrency limit. Please try again later.',
-        })
+        return res.status(503).json(
+          buildAnthropicClientErrorBody({
+            statusCode: 503,
+            fallbackMessage:
+              '当前所有可用账户并发已满，请稍后重试 / All available accounts have reached their concurrency limit. Please try again later.',
+          }),
+        )
       } else {
         if (!res.destroyed && !res.finished) {
           res.end()
@@ -1462,11 +1512,15 @@ export const handleMessagesRequest = async (req, res) => {
         errorType = 'Upstream hostname resolution failed'
       }
 
-      return res.status(statusCode).json({
-        error: errorType,
-        message: handledError.message || 'An unexpected error occurred',
-        timestamp: new Date().toISOString(),
-      })
+      return res.status(statusCode).json(
+        buildAnthropicClientErrorBody({
+          statusCode,
+          fallbackMessage:
+            statusCode < 500 && handledError.message
+              ? extractSafeMessage(handledError.message)
+              : `${errorType}: ${extractSafeMessage(handledError.message) || 'An unexpected error occurred'}`,
+        }),
+      )
     } else {
       // 如果响应头已经发送，尝试结束响应
       if (!res.destroyed && !res.finished) {
@@ -1498,7 +1552,12 @@ apiRoutes.get('/v1/models', authenticateApiKey, async (req, res) => {
     return res.json({ object: 'list', data: models })
   } catch (error) {
     logger.error('Models list error:', error)
-    return res.status(500).json({ error: 'Failed to get models list' })
+    return res
+      .status(500)
+      .json(
+        buildGatewayClientError({ req, statusCode: 500, message: '获取模型列表失败 / Failed to retrieve models.' })
+          .body,
+      )
   }
 })
 
@@ -1540,10 +1599,12 @@ apiRoutes.get('/v1/key-info', authenticateApiKey, async (req, res) => {
     })
   } catch (error) {
     logger.error('Key info error:', error)
-    res.status(500).json({
-      error: 'Failed to get key info',
-      message: error.message,
-    })
+    res
+      .status(500)
+      .json(
+        buildGatewayClientError({ req, statusCode: 500, message: '获取API Key 信息失败 / Failed to get key info.' })
+          .body,
+      )
   }
 })
 
@@ -1562,10 +1623,12 @@ apiRoutes.get('/v1/usage', authenticateApiKey, async (req, res) => {
     })
   } catch (error) {
     logger.error('Usage stats error:', error)
-    res.status(500).json({
-      error: 'Failed to get usage stats',
-      message: error.message,
-    })
+    res
+      .status(500)
+      .json(
+        buildGatewayClientError({ req, statusCode: 500, message: '获取使用统计失败 / Failed to get usage stats.' })
+          .body,
+      )
   }
 })
 
@@ -1581,10 +1644,11 @@ apiRoutes.get('/v1/me', authenticateApiKey, async (req, res) => {
     })
   } catch (error) {
     logger.error('User info error:', error)
-    res.status(500).json({
-      error: 'Failed to get user info',
-      message: error.message,
-    })
+    res
+      .status(500)
+      .json(
+        buildGatewayClientError({ req, statusCode: 500, message: '获取用户信息失败 / Failed to get user info.' }).body,
+      )
   }
 })
 
@@ -1604,10 +1668,11 @@ apiRoutes.get('/v1/organizations/:org_id/usage', authenticateApiKey, async (req,
     })
   } catch (error) {
     logger.error('Organization usage error:', error)
-    res.status(500).json({
-      error: 'Failed to get usage info',
-      message: error.message,
-    })
+    res
+      .status(500)
+      .json(
+        buildGatewayClientError({ req, statusCode: 500, message: '获取组织用量失败 / Failed to get usage info.' }).body,
+      )
   }
 })
 
@@ -1618,15 +1683,18 @@ export const handleCountTokensRequest = async (req, res) => {
   const requiredService = forcedVendor === 'gemini-cli' || forcedVendor === 'antigravity' ? 'gemini' : 'claude'
 
   if (!apiKeyService.hasPermission(req.apiKey?.permissions, requiredService)) {
-    return res.status(403).json({
-      error: {
+    return res.status(403).json(
+      buildGatewayClientError({
+        req,
+        protocol: 'anthropic',
+        statusCode: 403,
         type: 'permission_error',
         message:
           requiredService === 'gemini'
-            ? 'This API key does not have permission to access Gemini'
-            : 'This API key does not have permission to access Claude',
-      },
-    })
+            ? '此 API Key 无权访问 Gemini 服务 / This API key does not have permission to access Gemini.'
+            : '此 API Key 无权访问 Claude 服务 / This API key does not have permission to access Claude.',
+      }).body,
+    )
   }
 
   if (requiredService === 'gemini') {
@@ -1641,12 +1709,16 @@ export const handleCountTokensRequest = async (req, res) => {
     logger.warn(
       `Session binding validation failed (count_tokens): ${sessionValidation.code} for session ${originalSessionId}`,
     )
-    return res.status(400).json({
-      error: {
-        type: 'session_binding_error',
+    return res.status(400).json(
+      buildGatewayClientError({
+        req,
+        protocol: 'anthropic',
+        statusCode: 400,
+        type: 'invalid_request_error',
+        code: 'session_binding_error',
         message: sessionValidation.error,
-      },
-    })
+      }).body,
+    )
   }
 
   // 检测旧会话（污染的会话）- 仅对需要绑定的新会话检查
@@ -1656,12 +1728,16 @@ export const handleCountTokensRequest = async (req, res) => {
       logger.warn(
         `Old session rejected (count_tokens): sessionId=${originalSessionId}, messages.length=${req.body?.messages?.length}, tools.length=${req.body?.tools?.length || 0}, isOldSession=true`,
       )
-      return res.status(400).json({
-        error: {
-          type: 'session_binding_error',
+      return res.status(400).json(
+        buildGatewayClientError({
+          req,
+          protocol: 'anthropic',
+          statusCode: 400,
+          type: 'invalid_request_error',
+          code: 'session_binding_error',
           message: cfg.sessionBindingErrorMessage || '你的本地session已污染，请清理后使用。',
-        },
-      })
+        }).body,
+      )
     }
   }
 
@@ -1765,16 +1841,21 @@ export const handleCountTokensRequest = async (req, res) => {
       }
     })
 
-    try {
-      const jsonData = JSON.parse(response.body)
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        const sanitizedData = sanitizeUpstreamError(jsonData)
-        res.json(sanitizedData)
-      } else {
-        res.json(jsonData)
+    if (response.statusCode >= 400) {
+      const { data, parseError } = parseHttpErrorBody(response.body, response.headers['content-type'])
+      res.json(
+        buildAnthropicClientErrorBody({
+          statusCode: response.statusCode,
+          upstreamBody: parseError || response.statusCode >= 500 ? null : data,
+          fallbackMessage: 'Token 计数失败，请稍后重试 / Failed to count tokens.',
+        }),
+      )
+    } else {
+      try {
+        res.json(JSON.parse(response.body))
+      } catch {
+        res.send(response.body)
       }
-    } catch (parseError) {
-      res.send(response.body)
     }
 
     logger.debug(`Token count request completed for key: ${req.apiKey.name}`)
@@ -1803,12 +1884,12 @@ export const handleCountTokensRequest = async (req, res) => {
           } catch (clearError) {
             logger.error('Failed to clear session mapping for count_tokens retry:', clearError)
             if (!res.headersSent) {
-              return res.status(500).json({
-                error: {
-                  type: 'server_error',
-                  message: 'Failed to count tokens',
-                },
-              })
+              return res.status(500).json(
+                buildAnthropicClientErrorBody({
+                  statusCode: 500,
+                  fallbackMessage: 'Token 计数失败，请稍后重试 / Failed to count tokens.',
+                }),
+              )
             }
             if (!res.destroyed && !res.finished) {
               res.end()
@@ -1819,11 +1900,13 @@ export const handleCountTokensRequest = async (req, res) => {
           continue
         }
         if (!res.headersSent) {
-          return res.status(503).json({
-            error: 'service_unavailable',
-            message:
-              'All available Claude Console accounts have reached their concurrency limit. Please try again later.',
-          })
+          return res.status(503).json(
+            buildAnthropicClientErrorBody({
+              statusCode: 503,
+              fallbackMessage:
+                '当前所有可用 Claude Console 账号并发已满，请稍后重试 / All available Claude Console accounts have reached their concurrency limit. Please try again later.',
+            }),
+          )
         }
         if (!res.destroyed && !res.finished) {
           res.end()
@@ -1832,7 +1915,9 @@ export const handleCountTokensRequest = async (req, res) => {
       }
 
       if (error.httpStatus) {
-        return res.status(error.httpStatus).json(error.errorPayload)
+        return res
+          .status(error.httpStatus)
+          .json(buildAnthropicClientErrorBody({ statusCode: error.httpStatus, upstreamBody: error.errorPayload }))
       }
 
       // 客户端断开连接不是错误，使用 INFO 级别
@@ -1849,12 +1934,12 @@ export const handleCountTokensRequest = async (req, res) => {
 
       logger.error('Token count error:', error)
       if (!res.headersSent) {
-        return res.status(500).json({
-          error: {
-            type: 'server_error',
-            message: 'Failed to count tokens',
-          },
-        })
+        return res.status(500).json(
+          buildAnthropicClientErrorBody({
+            statusCode: 500,
+            fallbackMessage: 'Token 计数失败，请稍后重试 / Failed to count tokens.',
+          }),
+        )
       }
 
       if (!res.destroyed && !res.finished) {
@@ -1889,6 +1974,12 @@ apiRoutes.get('/v1/translator-registry', authenticateApiKey, (req, res) => {
     })
   } catch (error) {
     console.error(error)
-    res.status(500).json({ error: { message: error.message, type: 'api_error' } })
+    res.status(500).json(
+      buildGatewayClientError({
+        req,
+        statusCode: 500,
+        message: '获取协议转换列表失败 / Failed to retrieve translators.',
+      }).body,
+    )
   }
 })
