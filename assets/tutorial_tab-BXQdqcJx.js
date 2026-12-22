@@ -1,0 +1,1 @@
+import{L as e,_ as t,b as n,w as r}from"./vendor-BqPBwbAN.js";import{c as i}from"./index-CVn57kpQ.js";import{t as a}from"./tutorial_view-RjvNnGCS.js";var o={class:`tab-content`},s={class:`glass-strong rounded-2xl shadow-xl`},c=i({__name:`tutorial_tab`,setup(i){return(i,c)=>(e(),n(`div`,o,[t(`div`,s,[r(a)])]))}},[[`__scopeId`,`data-v-3190bd0d`]]);export{c as default};
