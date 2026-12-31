@@ -22,7 +22,6 @@ export const pricingOverrides = {
   'gpt-5.6-sol': { max_input_tokens: LONG_CONTEXT_GPT56 },
   'gpt-5.6-luna': { max_input_tokens: LONG_CONTEXT_GPT56 },
   'gpt-6-astra': { max_input_tokens: LONG_CONTEXT_GPT56 },
-  'gpt-6': { max_input_tokens: LONG_CONTEXT_GPT56 },
   'gpt-6.1-sol': { max_input_tokens: LONG_CONTEXT_GPT56 },
   'gpt-6-sol': { max_input_tokens: LONG_CONTEXT_GPT56 },
   'gpt-6-luna': { max_input_tokens: LONG_CONTEXT_GPT56 }

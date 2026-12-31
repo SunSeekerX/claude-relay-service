@@ -149,31 +149,19 @@ class GrokScheduler {
     }
 
     const holdTarget = options.holdTarget || null
-    let groupCostHoldReleased = false
-    const releaseGroupCostHoldOnce = async () => {
-      if (groupCostHoldReleased) {
-        return
-      }
-      groupCostHoldReleased = true
-      if (holdTarget && holdTarget.groupCostHoldGroupId === groupId) {
-        holdTarget.groupCostHoldGroupId = null
-      }
-      if (holdTarget && holdTarget.groupCostHoldMeta && holdTarget.groupCostHoldMeta.groupId === groupId) {
-        holdTarget.groupCostHoldMeta = null
-      }
-      try {
-        await groupPolicy.releaseGroupCostHolds(groupId)
-      } catch (error) {
-        console.error(error)
-      }
-    }
+    const holdGuard =
+      typeof groupPolicy.createGroupHoldGuard === 'function'
+        ? groupPolicy.createGroupHoldGuard(groupId, holdTarget)
+        : { bindFromResult: () => {}, release: async () => {} }
+    const releaseGroupCostHoldOnce = holdGuard.release
 
     try {
-      await groupPolicy.assertGroupRequestAllowed(group, {
+      const admission = await groupPolicy.assertGroupRequestAllowed(group, {
         requestedModel,
         holdTarget,
         deferAdmission: options.deferGroupAdmission === true,
       })
+      holdGuard.bindFromResult(admission)
 
       const memberIds = await accountGroupService.getGroupMembers(groupId)
       if (!memberIds || memberIds.length === 0) {

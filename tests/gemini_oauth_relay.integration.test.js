@@ -91,6 +91,7 @@ beforeEach(() => {
   jest.clearAllMocks()
   axios.mockReset()
   account.oauthProvider = 'gemini-cli'
+  delete account.accountTrack
 })
 
 describe('Gemini OAuth forwarding through the production Code Assist client', () => {
@@ -172,6 +173,7 @@ describe('Gemini OAuth forwarding through the production Code Assist client', ()
 
   it.each([false, true])('retains the selected Antigravity transport and cancellation, stream=%s', async (stream) => {
     account.oauthProvider = 'antigravity'
+    account.accountTrack = 'business'
     const payload = {
       candidates: [{ content: { parts: [{ text: 'fixture' }] }, finishReason: 'STOP' }],
       usageMetadata: wireUsage,
@@ -188,6 +190,7 @@ describe('Gemini OAuth forwarding through the production Code Assist client', ()
     expect(antigravityRequest).toHaveBeenCalledWith(
       expect.objectContaining({
         projectId: 'fixture-project',
+        accountTrack: 'business',
         stream,
         signal: expect.any(AbortSignal),
         requestData: expect.objectContaining({ model: 'gemini-fixture' }),

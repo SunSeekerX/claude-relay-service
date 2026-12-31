@@ -4825,6 +4825,10 @@ const handleOAuthSuccess = async (tokenInfoOrList) => {
     } else if (currentPlatform === 'gemini' || currentPlatform === 'gemini-antigravity') {
       // Gemini/Antigravity使用geminiOauth字段
       data.geminiOauth = tokenInfo.tokens || tokenInfo
+      if (tokenInfo.oauthClient === 'unified') {
+        data.oauthClient = tokenInfo.oauthClient
+        data.accountTrack = tokenInfo.accountTrack
+      }
       // 根据 platform 设置 oauthProvider
       data.oauthProvider =
         currentPlatform === 'gemini-antigravity'

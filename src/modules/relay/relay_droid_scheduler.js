@@ -82,27 +82,15 @@ class DroidScheduler {
       throw new Error(`Group ${group.name} is not a Droid group`)
     }
 
-    let groupCostHoldReleased = false
-    const releaseGroupCostHoldOnce = async () => {
-      if (groupCostHoldReleased) {
-        return
-      }
-      groupCostHoldReleased = true
-      if (holdTarget && holdTarget.groupCostHoldGroupId === groupId) {
-        holdTarget.groupCostHoldGroupId = null
-      }
-      if (holdTarget && holdTarget.groupCostHoldMeta && holdTarget.groupCostHoldMeta.groupId === groupId) {
-        holdTarget.groupCostHoldMeta = null
-      }
-      try {
-        await groupPolicy.releaseGroupCostHolds(groupId)
-      } catch (error) {
-        console.error(error)
-      }
-    }
+    const holdGuard =
+      typeof groupPolicy.createGroupHoldGuard === 'function'
+        ? groupPolicy.createGroupHoldGuard(groupId, holdTarget)
+        : { bindFromResult: () => {}, release: async () => {} }
+    const releaseGroupCostHoldOnce = holdGuard.release
 
     try {
-      await groupPolicy.assertGroupRequestAllowed(group, { requestedModel, holdTarget })
+      const admission = await groupPolicy.assertGroupRequestAllowed(group, { requestedModel, holdTarget })
+      holdGuard.bindFromResult(admission)
 
       const memberIds = await accountGroupService.getGroupMembers(groupId)
       if (!memberIds || memberIds.length === 0) {

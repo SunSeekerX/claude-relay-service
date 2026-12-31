@@ -16,6 +16,7 @@ import { redis } from './infra/redis.js'
 import { RedisKeys } from './infra/redis_key.js'
 import { RedisLua } from './infra/redis_lua.js'
 import { pricingService } from './modules/pricing/pricing_service.js'
+import { grokMediaPricingOverlayService } from './modules/pricing/pricing_grok_media_overlay_service.js'
 import { modelPromoService, PROMO_SNAPSHOT } from './modules/pricing/pricing_model_promo_service.js'
 import { cacheMonitor } from './common/cache_monitor.js'
 import { getAppVersion } from './common/common_helper.js'
@@ -71,6 +72,7 @@ import * as openaiAccountService from './modules/account/account_openai_service.
 import { apiKeyService } from './modules/apikey/apikey_service.js'
 import { proxyResolver } from './modules/proxy/proxy_resolver.js'
 import { createRequestDetailMeta } from './modules/relay/relay_request_detail_helper.js'
+import { updateRateLimitCounters } from './modules/relay/relay_rate_limit_helper.js'
 import { paymentOrderService } from './modules/payment/payment_order_service.js'
 import { rateLimitCleanupService } from './modules/relay/relay_rate_limit_cleanup_service.js'
 import { webhookAlertService } from './modules/webhook/webhook_alert_service.js'
@@ -280,6 +282,9 @@ export class Application {
       // 支付 webhook：必须在 body 解析前挂载，用原始字节验签（Stripe/支付宝/微信依赖原始 body）
       initPaymentProviders()
       this.app.use('/payment/webhook', express.raw({ type: '*/*', limit: '2mb' }), paymentWebhookRoutes)
+
+      // 正文解析与在途容量预占前先快拒无效/禁用/超额写请求（不缓存快照，放行后仍走正式鉴权）
+      this.app.use(authMod.preBodyRelayAuthGuard)
 
       this.app.use((req, res, next) =>
         authMod.isManagementJsonPath(req) ? next() : this.requestResources.middleware(req, res, next),
@@ -702,6 +707,7 @@ export class Application {
         const auth = await authenticateApiKeyForUpgrade(req, url, {
           requiredPermission: 'openai',
           acquireConcurrency: !isResponsesWs,
+          skipRateLimit: isResponsesWs,
           // 与 codexRealtimeCall TTL(2h) 对齐，避免 5 分钟后槽位蒸发
           maxLifetimeMinutes: parseInt(env.CONCURRENCY_WS_MAX_LIFETIME_MINUTES, 10) || 120,
           onLeaseExpired: () => {
@@ -1051,10 +1057,11 @@ export class Application {
                 billedOutputTokens += usagePayload.output_tokens
                 billedCacheReadTokens += usagePayload.cache_read_input_tokens
                 billedEvents += Number(tierUsage.eventCount) || 0
-                await apiKeyService.recordUsage(
+                const tierModel = tierUsage.lastModel || model
+                const settlement = await apiKeyService.recordUsage(
                   apiKeyData.id,
                   usagePayload,
-                  tierUsage.lastModel || model,
+                  tierModel,
                   accountId,
                   'openai',
                   tierUsage.serviceTier || null,
@@ -1072,6 +1079,21 @@ export class Application {
                     },
                   }),
                 )
+                if (settlement && !settlement.duplicate && req.rateLimitInfo) {
+                  await updateRateLimitCounters(
+                    req.rateLimitInfo,
+                    {
+                      inputTokens: usagePayload.input_tokens,
+                      outputTokens: usagePayload.output_tokens,
+                      cacheCreateTokens: usagePayload.cache_creation_input_tokens,
+                      cacheReadTokens: usagePayload.cache_read_input_tokens,
+                    },
+                    tierModel,
+                    apiKeyData.id,
+                    'openai',
+                    settlement,
+                  ).catch((error) => logger.error(`[${wsKind}] rate limit update failed`, { error, accountId }))
+                }
               }
             } else if (durationSec >= 1) {
               // 无 token usage 时按时长兜底（仅已成功升级的会话）
@@ -1081,7 +1103,7 @@ export class Application {
                 audio_input_seconds: isResponsesWs ? 0 : durationSec,
                 ...(isResponsesWs ? { request_count: 1 } : {}),
               }
-              await apiKeyService.recordUsage(
+              const settlement = await apiKeyService.recordUsage(
                 apiKeyData.id,
                 usagePayload,
                 model,
@@ -1101,6 +1123,16 @@ export class Application {
                   },
                 }),
               )
+              if (settlement && !settlement.duplicate && req.rateLimitInfo) {
+                await updateRateLimitCounters(
+                  req.rateLimitInfo,
+                  { inputTokens: 0, outputTokens: 0 },
+                  model,
+                  apiKeyData.id,
+                  'openai',
+                  settlement,
+                ).catch((error) => logger.error(`[${wsKind}] rate limit update failed`, { error, accountId }))
+              }
             } else {
               logger.info(
                 `[${wsKind}] skip billing (no usage, short session) key=${apiKeyData.id} callId=${callId || '-'} durationMs=${durationMs}`,
@@ -1572,9 +1604,10 @@ export class Application {
             logger.error('Error stopping API Key index drift scan:', error)
           }
 
-          // 停止代理池服务
+          // 停止代理池与 Redis Pub/Sub 订阅服务（先于主 Redis 断连，避免停机 unhandledRejection）
           try {
             relayRequestResourcesService.stop()
+            grokMediaPricingOverlayService.stop?.()
             proxyHealthService.stop()
             proxyPoolService.stop()
             logger.info('Proxy pool services stopped')

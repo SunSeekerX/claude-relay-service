@@ -42,12 +42,28 @@ const mocks = {
 for (const [name, exports] of Object.entries(mocks)) {
   jest.unstable_mockModule(name, () => exports)
 }
-const { createHttpBridgeLanes, handleResponsesWebSocketHttpBridge } =
+const { createHttpBridgeLanes, handleResponsesWebSocketHttpBridge, saveBridgeLaneHistory } =
   await import('../src/modules/relay/relay_codex_responses_ws_bridge.js')
 
 const { opsBuffer } = await import('../src/modules/relay/relay_ops_metrics.js')
 
 describe('HTTP bridge WebSocket lanes', () => {
+  it('evicts the previous replay snapshot when the same lane exceeds the history limit', async () => {
+    const sendText = jest.fn()
+    const run = jest.fn(async (body, state) => {
+      const output = state.lastResponseId ? [{ text: 'x'.repeat(16 * 1024 * 1024) }] : []
+      saveBridgeLaneHistory(state, output.length ? 'large' : 'first', body, output)
+    })
+    const lanes = createHttpBridgeLanes({ run, sendText })
+    const create = (previous) =>
+      lanes.processText(JSON.stringify({ type: 'response.create', model: 'gpt-test', previous_response_id: previous }))
+    await create()
+    await create('first')
+    await create('first')
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(sendText.mock.calls[0][0]).error.code).toBe('previous_response_not_found')
+  })
+
   it('lets reverse-provider lanes resolve a persisted parent outside the current connection', async () => {
     const run = jest.fn(async () => {})
     const sendText = jest.fn()

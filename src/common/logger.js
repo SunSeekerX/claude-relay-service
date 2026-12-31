@@ -475,10 +475,20 @@ const authDetailLogger = winston.createLogger({
   silent: false,
 })
 
-// 增强的 Winston logger（format 下沉到各 transport，避免 logger 与 file transport 重复执行 fileFormat）
+// 增强的 Winston logger（常规日志 format 下沉到各 transport 避免重复执行；
+// exception/rejection 经 ExceptionStream 直调 transport.log 绕过 transport.format，必须在此处补写 Symbol(message)）
+const EXCEPTION_MESSAGE_SYMBOL = Symbol.for('message')
 export const logger = winston.createLogger({
   level: env.LOG_LEVEL || config.logging.level,
-  format: winston.format((info) => info)(),
+  format: winston.format((info) => {
+    if ((info.exception || info.rejection) && !info[EXCEPTION_MESSAGE_SYMBOL]) {
+      const formatted = fileFormat.transform({ ...info }, fileFormat.options)
+      if (formatted && formatted[EXCEPTION_MESSAGE_SYMBOL]) {
+        info[EXCEPTION_MESSAGE_SYMBOL] = formatted[EXCEPTION_MESSAGE_SYMBOL]
+      }
+    }
+    return info
+  })(),
   transports: [
     // 文件输出
     dailyRotateFileTransport,

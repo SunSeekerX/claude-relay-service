@@ -133,7 +133,7 @@ export const createWsFrameSniffer = ({
         payload = decoded
       }
 
-      buffer = buffer.subarray(total)
+      buffer = buffer.length === total ? Buffer.alloc(0) : buffer.subarray(total)
 
       if (opcode >= 0x8 || opcode === OP_BINARY || (opcode === OP_CONTINUATION && fragmentedOpcode === OP_BINARY)) {
         onNonTextFrame?.(rawFrame)
@@ -431,7 +431,7 @@ export const createWsClientTextRewriter = ({
         break
       }
       const rawFrame = Buffer.from(buffer.subarray(0, total))
-      buffer = buffer.subarray(total)
+      buffer = buffer.length === total ? Buffer.alloc(0) : buffer.subarray(total)
 
       // 控制帧：原样转发，不打断分片状态（除 CLOSE 清分片）
       if (opcode >= 0x8) {

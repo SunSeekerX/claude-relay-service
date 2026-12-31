@@ -21,28 +21,92 @@ import {
   normalizeAntigravityModelInput,
 } from '../relay/relay_antigravity_model.js'
 import { env, hasEnv } from '../../../config/env.js'
-// Gemini OAuth 配置 - 支持 Gemini CLI 与 Antigravity 两种 OAuth 应用
+// Gemini OAuth 配置 - 支持 Gemini CLI、Antigravity 消费版与 Unified OAuth 客户端
 const OAUTH_PROVIDER_GEMINI_CLI = 'gemini-cli'
 const OAUTH_PROVIDER_ANTIGRAVITY = 'antigravity'
+const ANTIGRAVITY_AICODE_SCOPE = 'https://www.googleapis.com/auth/aicode'
+const GOOGLE_OAUTH_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 
-// OAuth clientId/clientSecret 只从环境变量读取，禁止硬编码（GitHub push protection 会拦截）
-const OAUTH_PROVIDERS = {
-  [OAUTH_PROVIDER_GEMINI_CLI]: {
-    clientId: env.GEMINI_OAUTH_CLIENT_ID,
-    clientSecret: env.GEMINI_OAUTH_CLIENT_SECRET,
-    scopes: ['https://www.googleapis.com/auth/cloud-platform'],
-  },
-  [OAUTH_PROVIDER_ANTIGRAVITY]: {
-    clientId: env.ANTIGRAVITY_OAUTH_CLIENT_ID,
-    clientSecret: env.ANTIGRAVITY_OAUTH_CLIENT_SECRET,
-    scopes: [
-      'https://www.googleapis.com/auth/cloud-platform',
-      'https://www.googleapis.com/auth/userinfo.email',
-      'https://www.googleapis.com/auth/userinfo.profile',
-      'https://www.googleapis.com/auth/cclog',
-      'https://www.googleapis.com/auth/experimentsandconfigs',
-    ],
-  },
+const GEMINI_CLI_SCOPES = ['https://www.googleapis.com/auth/cloud-platform']
+const ANTIGRAVITY_BASE_SCOPES = [
+  'https://www.googleapis.com/auth/cloud-platform',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+  'https://www.googleapis.com/auth/cclog',
+  'https://www.googleapis.com/auth/experimentsandconfigs',
+]
+const ANTIGRAVITY_UNIFIED_SCOPES = [
+  'https://www.googleapis.com/auth/cloud-platform',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+  ANTIGRAVITY_AICODE_SCOPE,
+  'https://www.googleapis.com/auth/cclog',
+  'https://www.googleapis.com/auth/experimentsandconfigs',
+]
+
+// 对齐 CLIProxyAPI internal/auth/antigravity/oauth_grant.go：Google OAuth 8 种 scope 拒签错误码
+const UNIFIED_OAUTH_SCOPE_REFUSAL_CODES = new Set([
+  'org_internal',
+  'access_denied',
+  'invalid_scope',
+  'policy_enforced',
+  'restricted_client',
+  'access_not_configured',
+  'admin_policy_enforced',
+  'insufficient_scope_authorize',
+])
+
+const isUnifiedAntigravityAccount = (accountMeta) => {
+  if (!accountMeta || typeof accountMeta !== 'object') {
+    return false
+  }
+  if (typeof accountMeta.oauthClient === 'string') {
+    const client = accountMeta.oauthClient.trim().toLowerCase()
+    if (client === 'unified' || client === 'enterprise' || client === 'gcp') {
+      return true
+    }
+    if (client === 'consumer' || client === 'legacy') {
+      return false
+    }
+  }
+  if (accountMeta.unified === true || accountMeta.unified === 'true') {
+    return true
+  }
+  return typeof accountMeta.accountTrack === 'string' && accountMeta.accountTrack.trim().length > 0
+}
+
+export const resolveAntigravityAccountTrack = (accountMeta) => {
+  if (!isUnifiedAntigravityAccount(accountMeta)) {
+    return null
+  }
+  if (typeof accountMeta.accountTrack === 'string') {
+    const normalized = accountMeta.accountTrack.trim().toLowerCase()
+    if (normalized === 'business' || normalized === 'consumer') {
+      return normalized
+    }
+  }
+  return 'consumer'
+}
+
+export const isUnifiedOAuthScopeRefusal = (status, body) => {
+  if (status !== 400 && status !== 403) {
+    return false
+  }
+  let parsed = body
+  if (Buffer.isBuffer(parsed)) {
+    parsed = parsed.toString('utf8')
+  }
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed)
+    } catch {
+      return false
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.error !== 'string') {
+    return false
+  }
+  return UNIFIED_OAUTH_SCOPE_REFUSAL_CODES.has(parsed.error.trim().toLowerCase())
 }
 
 const normalizeOauthProvider = (oauthProvider) => {
@@ -52,11 +116,48 @@ const normalizeOauthProvider = (oauthProvider) => {
   return oauthProvider === OAUTH_PROVIDER_ANTIGRAVITY ? OAUTH_PROVIDER_ANTIGRAVITY : OAUTH_PROVIDER_GEMINI_CLI
 }
 
+// OAuth clientId/clientSecret 只从环境变量读取，禁止硬编码
 // requireCredentials=true：授权/换 token/刷新 等真 OAuth 路径必须有完整 env
 // requireCredentials=false：允许双空（无凭证直转发）；半套 env 一律 fail-fast，禁止静默降级
-const getOauthProviderConfig = (oauthProvider, { requireCredentials = true } = {}) => {
+const getOauthProviderConfig = (oauthProvider, { requireCredentials = true, accountMeta = null } = {}) => {
   const normalized = normalizeOauthProvider(oauthProvider)
-  const config = OAUTH_PROVIDERS[normalized] || OAUTH_PROVIDERS[OAUTH_PROVIDER_GEMINI_CLI]
+
+  if (normalized === OAUTH_PROVIDER_ANTIGRAVITY && isUnifiedAntigravityAccount(accountMeta)) {
+    const unifiedClientId = env.ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_ID
+    const unifiedClientSecret = env.ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_SECRET
+    const hasUnifiedId = Boolean(unifiedClientId)
+    const hasUnifiedSecret = Boolean(unifiedClientSecret)
+    if (hasUnifiedId !== hasUnifiedSecret) {
+      throw new Error(
+        'ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_ID / ANTIGRAVITY_UNIFIED_OAUTH_CLIENT_SECRET 必须成对配置，当前只配置了其中一个',
+      )
+    }
+    if (requireCredentials && !hasUnifiedId) {
+      throw new Error('未配置 Antigravity Unified OAuth 客户端凭据')
+    }
+    return {
+      clientId: unifiedClientId,
+      clientSecret: unifiedClientSecret,
+      scopes: ANTIGRAVITY_UNIFIED_SCOPES,
+      isUnified: true,
+    }
+  }
+
+  const config =
+    normalized === OAUTH_PROVIDER_ANTIGRAVITY
+      ? {
+          clientId: env.ANTIGRAVITY_OAUTH_CLIENT_ID,
+          clientSecret: env.ANTIGRAVITY_OAUTH_CLIENT_SECRET,
+          scopes: ANTIGRAVITY_BASE_SCOPES,
+          isUnified: false,
+        }
+      : {
+          clientId: env.GEMINI_OAUTH_CLIENT_ID,
+          clientSecret: env.GEMINI_OAUTH_CLIENT_SECRET,
+          scopes: GEMINI_CLI_SCOPES,
+          isUnified: false,
+        }
+
   const hasClientId = !!config.clientId
   const hasClientSecret = !!config.clientSecret
   const envPrefix = normalized === OAUTH_PROVIDER_ANTIGRAVITY ? 'ANTIGRAVITY_OAUTH' : 'GEMINI_OAUTH'
@@ -88,12 +189,23 @@ logger.info('Gemini HTTPS Agent initialized with TCP Keep-Alive support')
 export const encryptor = createEncryptor('gemini-account-salt')
 const { encrypt, decrypt } = encryptor
 
-export const fetchAvailableModelsAntigravity = async (accessToken, proxyConfig = null, refreshToken = null) => {
+export const fetchAvailableModelsAntigravity = async (
+  accessToken,
+  proxyConfig = null,
+  refreshToken = null,
+  accountMeta = null,
+) => {
   try {
     let effectiveToken = accessToken
     if (refreshToken) {
       try {
-        const client = await getOauthClient(accessToken, refreshToken, proxyConfig, OAUTH_PROVIDER_ANTIGRAVITY)
+        const client = await getOauthClient(
+          accessToken,
+          refreshToken,
+          proxyConfig,
+          OAUTH_PROVIDER_ANTIGRAVITY,
+          accountMeta,
+        )
         if (client && client.getAccessToken) {
           const latest = await client.getAccessToken()
           if (latest?.token) {
@@ -110,6 +222,7 @@ export const fetchAvailableModelsAntigravity = async (accessToken, proxyConfig =
     const data = await antigravityClient.fetchAvailableModels({
       accessToken: effectiveToken,
       proxyConfig,
+      accountTrack: resolveAntigravityAccountTrack(accountMeta),
     })
     const modelsDict = data?.models
     const created = Math.floor(Date.now() / 1000)
@@ -173,13 +286,14 @@ export const fetchAvailableModelsAntigravity = async (accessToken, proxyConfig =
   }
 }
 
-export const countTokensAntigravity = async (client, contents, model, proxyConfig = null) => {
+export const countTokensAntigravity = async (client, contents, model, proxyConfig = null, accountTrack = null) => {
   const { token } = await client.getAccessToken()
   const response = await antigravityClient.countTokens({
     accessToken: token,
     proxyConfig,
     contents,
     model,
+    accountTrack,
   })
   return response
 }
@@ -199,11 +313,11 @@ const createOAuth2Client = (
   redirectUri = null,
   proxyConfig = null,
   oauthProvider = null,
-  { requireCredentials = true } = {},
+  { requireCredentials = true, accountMeta = null } = {},
 ) => {
   // 如果没有提供 redirectUri，使用默认值
   const uri = redirectUri || 'http://localhost:45462'
-  const oauthConfig = getOauthProviderConfig(oauthProvider, { requireCredentials })
+  const oauthConfig = getOauthProviderConfig(oauthProvider, { requireCredentials, accountMeta })
 
   // 准备客户端选项
   const clientOptions = {
@@ -228,13 +342,19 @@ const createOAuth2Client = (
   return new OAuth2Client(clientOptions)
 }
 
-// 生成授权 URL (支持 PKCE 和代理)
-export const generateAuthUrl = async (state = null, redirectUri = null, proxyConfig = null, oauthProvider = null) => {
+// 生成授权 URL (支持 PKCE 和代理；支持 Antigravity Unified OAuth 双客户端)
+export const generateAuthUrl = async (
+  state = null,
+  redirectUri = null,
+  proxyConfig = null,
+  oauthProvider = null,
+  accountMeta = null,
+) => {
   // 使用新的 redirect URI
   const finalRedirectUri = redirectUri || 'https://codeassist.google.com/authcode'
   const normalizedProvider = normalizeOauthProvider(oauthProvider)
-  const oauthConfig = getOauthProviderConfig(normalizedProvider)
-  const oAuth2Client = createOAuth2Client(finalRedirectUri, proxyConfig, normalizedProvider)
+  const oauthConfig = getOauthProviderConfig(normalizedProvider, { accountMeta })
+  const oAuth2Client = createOAuth2Client(finalRedirectUri, proxyConfig, normalizedProvider, { accountMeta })
 
   if (proxyConfig) {
     logger.info(`Using proxy for Gemini auth URL generation: ${ProxyHelper.getProxyDescription(proxyConfig)}`)
@@ -265,19 +385,20 @@ export const generateAuthUrl = async (state = null, redirectUri = null, proxyCon
   }
 }
 
-// 交换授权码获取 tokens (支持 PKCE 和代理)
+// 交换授权码获取 tokens (支持 PKCE 和代理；支持 Antigravity Unified OAuth 双客户端)
 export const exchangeCodeForTokens = async (
   code,
   redirectUri = null,
   codeVerifier = null,
   proxyConfig = null,
   oauthProvider = null,
+  accountMeta = null,
 ) => {
   try {
     const normalizedProvider = normalizeOauthProvider(oauthProvider)
-    const oauthConfig = getOauthProviderConfig(normalizedProvider)
+    const oauthConfig = getOauthProviderConfig(normalizedProvider, { accountMeta })
     // 创建带代理配置的 OAuth2Client
-    const oAuth2Client = createOAuth2Client(redirectUri, proxyConfig, normalizedProvider)
+    const oAuth2Client = createOAuth2Client(redirectUri, proxyConfig, normalizedProvider, { accountMeta })
 
     if (proxyConfig) {
       logger.info(`Using proxy for Gemini token exchange: ${ProxyHelper.getProxyDescription(proxyConfig)}`)
@@ -311,12 +432,120 @@ export const exchangeCodeForTokens = async (
   }
 }
 
-// 刷新访问令牌
-export const refreshAccessToken = async (refreshToken, proxyConfig = null, oauthProvider = null) => {
+const postUnifiedOAuthRefresh = async ({ refreshToken, clientId, clientSecret, scopes, proxyConfig }) => {
+  const form = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+    client_id: clientId,
+    client_secret: clientSecret,
+    scope: scopes.join(' '),
+  })
+  const axiosConfig = {
+    url: GOOGLE_OAUTH_TOKEN_ENDPOINT,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    data: form.toString(),
+    timeout: 30000,
+    maxRedirects: 0,
+  }
+  const proxyAgent = ProxyHelper.createProxyAgent(proxyConfig)
+  if (proxyAgent) {
+    axiosConfig.httpsAgent = proxyAgent
+    axiosConfig.proxy = false
+  }
+  const response = await axios(axiosConfig)
+  const { data: payload } = response
+  if (!payload || !payload.access_token) {
+    throw new Error('No access token returned from unified refresh')
+  }
+  const expiresIn = Number(payload.expires_in)
+  return {
+    access_token: payload.access_token,
+    refresh_token: payload.refresh_token || refreshToken,
+    scope: payload.scope || scopes.join(' '),
+    token_type: payload.token_type || 'Bearer',
+    expiry_date: Number.isFinite(expiresIn) && expiresIn > 0 ? Date.now() + expiresIn * 1000 : Date.now() + 3600000,
+  }
+}
+
+// 刷新访问令牌（Unified 账号支持 6-scope 刷新及 8 种拒签错误码自动降级 5-scope 重试）
+export const refreshAccessToken = async (
+  refreshToken,
+  proxyConfig = null,
+  oauthProvider = null,
+  accountMeta = null,
+) => {
   const normalizedProvider = normalizeOauthProvider(oauthProvider)
-  const oauthConfig = getOauthProviderConfig(normalizedProvider)
+  const oauthConfig = getOauthProviderConfig(normalizedProvider, { accountMeta })
+
+  if (oauthConfig.isUnified) {
+    const alreadyDowngraded =
+      accountMeta?.aicodeScopeDowngraded === true ||
+      accountMeta?.aicodeScopeDowngraded === 'true' ||
+      resolveAntigravityAccountTrack(accountMeta) === 'business'
+    const initialScopes = alreadyDowngraded ? ANTIGRAVITY_BASE_SCOPES : ANTIGRAVITY_UNIFIED_SCOPES
+
+    try {
+      const refreshed = await postUnifiedOAuthRefresh({
+        refreshToken,
+        clientId: oauthConfig.clientId,
+        clientSecret: oauthConfig.clientSecret,
+        scopes: initialScopes,
+        proxyConfig,
+      })
+      logger.info(
+        `Successfully refreshed Antigravity unified token. New expiry: ${new Date(refreshed.expiry_date).toISOString()}`,
+      )
+      return {
+        ...refreshed,
+        aicodeScopeDowngraded: alreadyDowngraded,
+      }
+    } catch (error) {
+      const status = error?.response?.status
+      const body = error?.response?.data
+      if (!alreadyDowngraded && isUnifiedOAuthScopeRefusal(status, body)) {
+        logger.warn(
+          `Antigravity unified token refresh refused 6-scope (status=${status}), retrying with 5-scope without auth/aicode`,
+        )
+        try {
+          const downgraded = await postUnifiedOAuthRefresh({
+            refreshToken,
+            clientId: oauthConfig.clientId,
+            clientSecret: oauthConfig.clientSecret,
+            scopes: ANTIGRAVITY_BASE_SCOPES,
+            proxyConfig,
+          })
+          logger.info(
+            `Successfully refreshed Antigravity unified token with downgraded 5-scope. New expiry: ${new Date(downgraded.expiry_date).toISOString()}`,
+          )
+          return {
+            ...downgraded,
+            aicodeScopeDowngraded: true,
+          }
+        } catch (retryError) {
+          logger.error('Error refreshing Antigravity unified token after 5-scope downgrade:', {
+            message: retryError.message,
+            code: retryError.code,
+            response: retryError.response?.data,
+          })
+          throw new Error(`Failed to refresh access token: ${retryError.message}`, { cause: retryError })
+        }
+      }
+      logger.error('Error refreshing Antigravity unified access token:', {
+        message: error.message,
+        code: error.code,
+        response: error.response?.data,
+        hasProxy: !!proxyConfig,
+        proxy: proxyConfig ? ProxyHelper.maskProxyInfo(proxyConfig) : 'No proxy',
+      })
+      throw new Error(`Failed to refresh access token: ${error.message}`, { cause: error })
+    }
+  }
+
   // 创建带代理配置的 OAuth2Client
-  const oAuth2Client = createOAuth2Client(null, proxyConfig, normalizedProvider)
+  const oAuth2Client = createOAuth2Client(null, proxyConfig, normalizedProvider, { accountMeta })
 
   try {
     // 设置 refresh_token
@@ -366,7 +595,10 @@ export const createAccount = async (accountData) => {
   const now = new Date().toISOString()
   const oauthProvider = normalizeOauthProvider(accountData.oauthProvider)
   // 创建/导入只需要 scopes，不强制 OAuth 凭证 env
-  const oauthConfig = getOauthProviderConfig(oauthProvider, { requireCredentials: false })
+  const oauthConfig = getOauthProviderConfig(oauthProvider, {
+    requireCredentials: false,
+    accountMeta: accountData,
+  })
 
   // 处理凭证数据
   let geminiOauth = null
@@ -425,6 +657,10 @@ export const createAccount = async (accountData) => {
     // 只有OAuth方式才有scopes，手动添加的没有
     scopes: accountData.geminiOauth ? accountData.scopes || oauthConfig.scopes.join(' ') : '',
     oauthProvider,
+    oauthClient: accountData.oauthClient ? String(accountData.oauthClient) : '',
+    accountTrack: accountData.accountTrack ? String(accountData.accountTrack) : '',
+    aicodeScopeDowngraded:
+      accountData.aicodeScopeDowngraded === true || accountData.aicodeScopeDowngraded === 'true' ? 'true' : 'false',
 
     // 新增：账户订阅到期时间（业务字段，手动管理）
     subscriptionExpiresAt: accountData.subscriptionExpiresAt || null,
@@ -971,6 +1207,7 @@ export const refreshAccountToken = async (accountId) => {
         // 仅回填 scope，不触发凭证校验（真正刷新走 refreshAccessToken）
         const oauthConfig = getOauthProviderConfig(updatedAccount.oauthProvider, {
           requireCredentials: false,
+          accountMeta: updatedAccount,
         })
         const accessToken = decrypt(updatedAccount.accessToken)
         return {
@@ -990,8 +1227,8 @@ export const refreshAccountToken = async (accountId) => {
     logger.info(`Starting token refresh for Gemini account: ${account.name} (${accountId})`)
 
     // account.refreshToken 已经是解密后的值（从 getAccount 返回）
-    // 传入账户的代理配置
-    const newTokens = await refreshAccessToken(account.refreshToken, account.proxy, account.oauthProvider)
+    // 传入账户的代理配置与元数据（用于 Unified 双客户端与降级）
+    const newTokens = await refreshAccessToken(account.refreshToken, account.proxy, account.oauthProvider, account)
 
     // 更新账户信息
     const updates = {
@@ -1002,6 +1239,12 @@ export const refreshAccountToken = async (accountId) => {
       geminiOauth: JSON.stringify(newTokens),
       status: 'active', // 刷新成功后，将状态更新为 active
       errorMessage: '', // 清空错误信息
+    }
+    if (newTokens.scope) {
+      updates.scopes = newTokens.scope
+    }
+    if (newTokens.aicodeScopeDowngraded) {
+      updates.aicodeScopeDowngraded = 'true'
     }
 
     await updateAccount(accountId, updates)
@@ -1125,12 +1368,22 @@ export const getAccountRateLimitInfo = async (accountId) => {
 // 获取配置的OAuth客户端 - 参考GeminiCliSimulator的getOauthClient方法（支持代理）
 // 有 CLIENT_ID/SECRET 时：强制 refresh 拿新 token（旧行为）
 // 无凭证 env 时：不触发 refresh，直接使用账户已有 access_token 转发（secret 移除后的兼容）
-export const getOauthClient = async (accessToken, refreshToken, proxyConfig = null, oauthProvider = null) => {
+export const getOauthClient = async (
+  accessToken,
+  refreshToken,
+  proxyConfig = null,
+  oauthProvider = null,
+  accountMeta = null,
+) => {
   const normalizedProvider = normalizeOauthProvider(oauthProvider)
-  const oauthConfig = getOauthProviderConfig(normalizedProvider, { requireCredentials: false })
+  const oauthConfig = getOauthProviderConfig(normalizedProvider, {
+    requireCredentials: false,
+    accountMeta,
+  })
   const hasClientCreds = !!(oauthConfig.clientId && oauthConfig.clientSecret)
   const client = createOAuth2Client(null, proxyConfig, normalizedProvider, {
     requireCredentials: false,
+    accountMeta,
   })
 
   const creds = {
@@ -1651,6 +1904,7 @@ export const generateContentAntigravity = async (
   sessionId = null,
   proxyConfig = null,
   signal = null,
+  accountTrack = null,
 ) => {
   const { token } = await client.getAccessToken()
   const { model } = antigravityClient.buildAntigravityEnvelope({
@@ -1674,6 +1928,7 @@ export const generateContentAntigravity = async (
     sessionId,
     stream: false,
     signal,
+    accountTrack,
   })
   logger.info('Antigravity generateContent API调用成功')
   return response.data
@@ -1753,6 +2008,7 @@ export const generateContentStreamAntigravity = async (
   sessionId = null,
   signal = null,
   proxyConfig = null,
+  accountTrack = null,
 ) => {
   const { token } = await client.getAccessToken()
   const { model } = antigravityClient.buildAntigravityEnvelope({
@@ -1777,6 +2033,7 @@ export const generateContentStreamAntigravity = async (
     stream: true,
     signal,
     params: { alt: 'sse' },
+    accountTrack,
   })
   logger.info('Antigravity streamGenerateContent API调用成功，开始流式传输')
   return response.data

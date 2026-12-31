@@ -1,5 +1,7 @@
 import { apiKeyService } from '../modules/apikey/apikey_service.js'
 import { redis } from '../infra/redis.js'
+import { RedisKeys } from '../infra/redis_key.js'
+import { RedisLua } from '../infra/redis_lua.js'
 import { logger } from './logger.js'
 import { ClientValidator } from './validator_client_validator.js'
 import { balanceLedger } from '../modules/payment/payment_balance_ledger.js'
@@ -138,12 +140,122 @@ export const startConcurrencyLeaseRenewal = ({
  * @param {URL} url
  * @param {{ requiredPermission?: string, maxLifetimeMinutes?: number }} [opts]
  */
+const isClaudeFamilyModel = (model) => typeof model === 'string' && model.toLowerCase().includes('claude')
+
+// WebSocket 窗口限流与周 Claude 费用校验（对齐 HTTP authenticateApiKey）
+export const checkWsRateLimit = async (keyData, model = '') => {
+  if (!keyData?.id) {
+    return { ok: true, rateLimitInfo: null }
+  }
+  const isPrepaid = keyData.billingMode === 'prepaid'
+  const weeklyOpusCostLimit = Number(keyData.weeklyOpusCostLimit) || 0
+  if (!isPrepaid && weeklyOpusCostLimit > 0 && isClaudeFamilyModel(model)) {
+    const weeklyOpusCost = Number(keyData.weeklyOpusCost) || 0
+    if (weeklyOpusCost >= weeklyOpusCostLimit) {
+      return fail(
+        402,
+        `已达到 Claude 每周费用限制 ($${weeklyOpusCostLimit}) / Weekly Claude cost limit ($${weeklyOpusCostLimit}) exceeded.`,
+        'weekly_opus_cost_limit_exceeded',
+      )
+    }
+  }
+
+  const rateLimitWindow = Number(keyData.rateLimitWindow) || 0
+  const rateLimitRequests = Number(keyData.rateLimitRequests) || 0
+  const tokenLimit = Number(keyData.tokenLimit) || 0
+  const rateLimitCost = Number(keyData.rateLimitCost) || 0
+  if (rateLimitWindow <= 0 || (rateLimitRequests <= 0 && tokenLimit <= 0 && rateLimitCost <= 0)) {
+    return { ok: true, rateLimitInfo: null }
+  }
+
+  const client = redis.getClient()
+  if (!client) {
+    return { ok: true, rateLimitInfo: null }
+  }
+  const windowDuration = rateLimitWindow * 60 * 1000
+  const windowStartKey = RedisKeys.rateLimit.windowStart(keyData.id)
+  const requestCountKey = RedisKeys.rateLimit.requests(keyData.id)
+  const tokenCountKey = RedisKeys.rateLimit.tokens(keyData.id)
+  const costCountKey = RedisKeys.rateLimit.cost(keyData.id)
+  const now = Date.now()
+
+  const args = [
+    windowStartKey,
+    requestCountKey,
+    tokenCountKey,
+    costCountKey,
+    String(now),
+    String(windowDuration),
+    String(rateLimitRequests),
+    String(tokenLimit),
+    String(rateLimitCost),
+  ]
+  const raw =
+    typeof client.crsRateLimitCheckAndIncr === 'function'
+      ? await client.crsRateLimitCheckAndIncr(...args)
+      : await client.eval(RedisLua.rateLimit.checkAndIncr, 4, ...args)
+  const status = Number(raw?.[0] ?? 0)
+  const windowStart = Number(raw?.[1] ?? now)
+  const currentRequests = Number(raw?.[2] ?? 0)
+  const currentTokens = Number(raw?.[3] ?? 0)
+  const currentCost = Number(raw?.[4] ?? 0)
+
+  if (status === 1) {
+    return fail(
+      429,
+      `已超出请求频率限制 (${rateLimitRequests}/${rateLimitWindow}分钟) / Rate limit exceeded (${rateLimitRequests} requests per ${rateLimitWindow} minutes).`,
+      'rate_limit_exceeded',
+    )
+  }
+  if (status === 2) {
+    return fail(
+      429,
+      `已超出 Token 频率限制 (${tokenLimit}/${rateLimitWindow}分钟) / Token rate limit exceeded.`,
+      'token_rate_limit_exceeded',
+    )
+  }
+  if (status === 3) {
+    return fail(
+      429,
+      `已超出费用频率限制 ($${rateLimitCost}/${rateLimitWindow}分钟) / Cost rate limit exceeded.`,
+      'cost_rate_limit_exceeded',
+    )
+  }
+
+  return {
+    ok: true,
+    rateLimitInfo: {
+      windowStartKey,
+      windowStart,
+      windowDuration,
+      requestCountKey,
+      tokenCountKey,
+      costCountKey,
+      currentRequests: currentRequests + 1,
+      currentTokens,
+      currentCost,
+      rateLimitRequests,
+      tokenLimit,
+      rateLimitCost,
+    },
+  }
+}
+
 export const authenticateApiKeyForUpgrade = async (req, url, opts = {}) => {
   const auth = await validateWsApiKey(req, url, opts.requiredPermission ?? 'openai')
   if (!auth.ok) {
     return auth
   }
   const { keyData } = auth
+  if (opts.skipRateLimit !== true) {
+    const rateLimit = await checkWsRateLimit(keyData, url?.searchParams?.get('model') || '')
+    if (!rateLimit.ok) {
+      return rateLimit
+    }
+    if (req && typeof req === 'object') {
+      req.rateLimitInfo = rateLimit.rateLimitInfo
+    }
+  }
   return acquireWsTurnConcurrency(keyData, opts)
 }
 
@@ -312,11 +424,12 @@ export const acquireWsTurnConcurrency = async (keyData, opts = {}) => {
     }
     // 连接结束兜底释放分组 hold（选号成功但未/零计费时）
     const holdGroupId = keyData.groupCostHoldGroupId
+    const holdId = keyData.groupCostHoldMeta?.holdId || null
     if (holdGroupId) {
       keyData.groupCostHoldGroupId = null
       keyData.groupCostHoldMeta = null
       try {
-        await groupPolicy.releaseGroupCostHolds(holdGroupId)
+        await groupPolicy.releaseGroupCostHolds(holdGroupId, holdId)
       } catch (error) {
         console.error(error)
       }

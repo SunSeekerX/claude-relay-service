@@ -362,15 +362,49 @@ class ApiKeyIndexService {
 
     let reason = null
 
-    // 反向：任一索引成员无对应 hash = 僵尸（假阳性，让 total/页数虚高、回收站残留）
-    const firstOrphan = (members) => members.find((id) => !hashSet.has(id))
-    const orphan =
-      firstOrphan(allMembers) ||
-      firstOrphan(activeMembers) ||
-      firstOrphan(deletedMembers) ||
-      firstOrphan([...deletedAtScores.keys()])
-    if (orphan) {
-      reason = `僵尸索引项 ${orphan}`
+    // 反向：任一索引成员无对应 hash = 僵尸（常见于 API Key Hash 随 expiresAt 自然 TTL 过期）；
+    // 对自然过期孤儿直接定点清理索引成员，避免每小时误报并触发全量索引重建
+    const orphanIds = new Set()
+    for (const list of [allMembers, activeMembers, deletedMembers, [...deletedAtScores.keys()]]) {
+      for (const id of list) {
+        if (!hashSet.has(id)) {
+          orphanIds.add(id)
+        }
+      }
+    }
+    if (orphanIds.size > 0) {
+      const orphanList = [...orphanIds]
+      const multi = client.multi()
+      multi.srem(K.ALL_SET, ...orphanList)
+      multi.srem(K.ACTIVE_SET, ...orphanList)
+      multi.srem(K.DELETED_SET, ...orphanList)
+      multi.zrem(K.CREATED_AT, ...orphanList)
+      multi.zrem(K.LAST_USED_AT, ...orphanList)
+      multi.zrem(K.DELETED_AT, ...orphanList)
+      const orphanNameMembers = nameMembers.filter((m) => {
+        const sep = m.lastIndexOf('\x00')
+        return sep >= 0 && orphanIds.has(m.slice(sep + 1))
+      })
+      if (orphanNameMembers.length > 0) {
+        multi.zrem(K.NAME, ...orphanNameMembers)
+      }
+      // 同步清理已过期孤儿在各标签集合里的残留成员，防止后续标签核对仍触发全量重建
+      let tagCursor = '0'
+      do {
+        const [nextCursor, tagKeys] = await client.scan(tagCursor, 'MATCH', RedisKeys.apiKey.tagPattern, 'COUNT', 200)
+        tagCursor = nextCursor
+        for (const tagKey of tagKeys) {
+          multi.srem(tagKey, ...orphanList)
+        }
+      } while (tagCursor !== '0')
+      await multi.exec()
+      for (const id of orphanIds) {
+        all.delete(id)
+        active.delete(id)
+        deleted.delete(id)
+        deletedAtScores.delete(id)
+      }
+      logger.debug(`API Key 索引已定点清理 ${orphanIds.size} 个过期孤儿项`)
     }
 
     // 正向：逐 key 以 hash 真实状态核对成员资格 + 排序分数 + 名称成员

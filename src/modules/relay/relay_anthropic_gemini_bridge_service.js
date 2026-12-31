@@ -1,10 +1,15 @@
 import util from 'node:util'
-import { StringDecoder } from 'node:string_decoder'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { logger } from '../../common/logger.js'
 import * as geminiSignature from './translator/relay_translator_gemini_signature.js'
+import {
+  claudeThinkingToEffort,
+  convertLevelToBudget,
+  geminiThinkingConfig,
+  supportsGeminiThinkingLevel,
+} from './translator/relay_translator_thinking.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { getProjectRoot } from '../../common/project_paths.js'
 import {
@@ -15,30 +20,37 @@ import {
 } from './relay_request_detail_helper.js'
 import * as geminiAccountService from '../account/account_gemini_service.js'
 import { unifiedGeminiScheduler } from './relay_unified_gemini_scheduler.js'
+import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { sessionHelper } from './relay_session_helper.js'
 import * as signatureCache from '../../common/signature_cache.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
-import { parseSSELine } from './relay_sse_parser.js'
+import { IncrementalSSEParser } from './relay_sse_parser.js'
 import { sanitizeUpstreamError as sanitizeProviderError } from '../../common/error_sanitizer.js'
-import { extractSafeMessage } from '../../common/client_error_builder.js'
+import { extractSafeMessage, summarizeErrorForLog } from '../../common/client_error_builder.js'
 import { cleanJsonSchemaForGemini } from './relay_gemini_schema_cleaner.js'
 import { dumpAnthropicNonStreamResponse, dumpAnthropicStreamSummary } from './relay_anthropic_response_dump.js'
 import { dumpAntigravityStreamEvent, dumpAntigravityStreamSummary } from './relay_antigravity_upstream_response_dump.js'
 import { env } from '../../../config/env.js'
 import { ensureAntigravityProjectId } from './relay_antigravity_client.js'
 
-const sanitizeUpstreamError = (error) =>
-  error?.code === 'unsupported_tool_schema'
-    ? {
-        statusCode: 400,
-        error: {
-          type: 'invalid_request_error',
-          code: error.code,
-          message: extractSafeMessage(error.message),
-        },
-      }
-    : sanitizeProviderError(error)
+const sanitizeUpstreamError = (error) => {
+  if (error?.code === 'unsupported_tool_schema') {
+    return {
+      statusCode: 400,
+      error: {
+        type: 'invalid_request_error',
+        code: error.code,
+        message: extractSafeMessage(error.message),
+      },
+    }
+  }
+  const safe = sanitizeProviderError(error)
+  if (error?.antigravityError && error.response?.status === 429) {
+    return { statusCode: 429, message: safe.error.message }
+  }
+  return safe
+}
 /**
  * ===
  * Anthropic → Gemini/Antigravity 桥接服务
@@ -845,6 +857,7 @@ const convertAnthropicMessagesToGeminiContents = (
     const parts = []
     const toolMedia = []
     let lastAntigravityThoughtSignature = ''
+    let hasEmittedToolCallInTurn = false
 
     if (typeof content === 'string') {
       const text = extractAnthropicText(content)
@@ -932,20 +945,19 @@ const convertAnthropicMessagesToGeminiContents = (
               args,
             }
 
-            // Antigravity 对历史工具调用的 functionCall 会校验 thoughtSignature；
-            // Claude Code 侧的签名存放在 thinking block（part.signature），这里需要回填到 functionCall part 上。
-            // [大东的绝杀补丁] 再次尝试！
+            // 仅对同轮第一个 tool_use 写入 thoughtSignature（及 thought: true），后续并行 tool_use 不重复写签名
             if (vendor === 'antigravity') {
-              // 如果没有真签名，就用“免检金牌”
-              const effectiveSignature = lastAntigravityThoughtSignature || THOUGHT_SIGNATURE_FALLBACK
-
-              // 必须把这个塞进去
-              // Antigravity 要求：每个包含 thoughtSignature 的 part 都必须有 thought: true
-              parts.push({
-                thought: true,
-                thoughtSignature: effectiveSignature,
-                functionCall,
-              })
+              if (!hasEmittedToolCallInTurn) {
+                hasEmittedToolCallInTurn = true
+                const effectiveSignature = lastAntigravityThoughtSignature || THOUGHT_SIGNATURE_FALLBACK
+                parts.push({
+                  thought: true,
+                  thoughtSignature: effectiveSignature,
+                  functionCall,
+                })
+              } else {
+                parts.push({ functionCall })
+              }
             } else {
               parts.push({ functionCall })
             }
@@ -1111,18 +1123,74 @@ const canEnableAntigravityThinking = (messages) => {
  * @param {Object} options - 选项，包含 vendor
  * @returns {Object} { model, request } Gemini 请求对象
  */
+const resolveBridgeThinkingConfig = (body, baseModel, vendor, normalizedMessages) => {
+  const thinkingType = typeof body?.thinking?.type === 'string' ? body.thinking.type.trim().toLowerCase() : ''
+  if (thinkingType !== 'enabled' && thinkingType !== 'adaptive') {
+    return { enabled: false, dropped: false, thinkingConfig: null }
+  }
+
+  const normalizedModel = String(baseModel || '').replace(/^models\//, '')
+  const usesThinkingLevel = supportsGeminiThinkingLevel(normalizedModel)
+
+  if (vendor !== 'antigravity' && !usesThinkingLevel) {
+    return { enabled: false, dropped: false, thinkingConfig: null }
+  }
+
+  if (vendor === 'antigravity' && !canEnableAntigravityThinking(normalizedMessages)) {
+    return { enabled: false, dropped: true, thinkingConfig: null }
+  }
+
+  if (usesThinkingLevel) {
+    const effort = claudeThinkingToEffort(body.thinking, body.output_config) || 'high'
+    const levelCfg = geminiThinkingConfig(normalizedModel, effort)
+    if (!levelCfg) {
+      return { enabled: false, dropped: false, thinkingConfig: null }
+    }
+    return {
+      enabled: true,
+      dropped: false,
+      thinkingConfig: {
+        ...levelCfg,
+        includeThoughts: true,
+      },
+    }
+  }
+
+  if (thinkingType === 'adaptive') {
+    const effort = claudeThinkingToEffort(body.thinking, body.output_config) || 'high'
+    const mapped = convertLevelToBudget(effort)
+    const budget = mapped.ok && mapped.budget > 0 ? mapped.budget : 8192
+    return {
+      enabled: true,
+      dropped: false,
+      thinkingConfig: {
+        thinkingBudget: budget,
+        includeThoughts: true,
+      },
+    }
+  }
+
+  const budgetRaw = Number(body.thinking.budget_tokens)
+  if (!Number.isFinite(budgetRaw)) {
+    return { enabled: false, dropped: false, thinkingConfig: null }
+  }
+  return {
+    enabled: true,
+    dropped: false,
+    thinkingConfig: {
+      thinkingBudget: Math.trunc(budgetRaw),
+      includeThoughts: true,
+    },
+  }
+}
+
 const buildGeminiRequestFromAnthropic = (body, baseModel, { vendor = null, sessionId = null } = {}) => {
   const normalizedMessages = normalizeAnthropicMessages(body.messages || [], { vendor })
   const toolUseIdToName = buildToolUseIdToNameMap(normalizedMessages || [])
 
   // 提前判断是否可以启用 thinking，以便决定是否需要剥离 thinking blocks
-  let canEnableThinking = false
-  if (vendor === 'antigravity' && body?.thinking?.type === 'enabled') {
-    const budgetRaw = Number(body.thinking.budget_tokens)
-    if (Number.isFinite(budgetRaw)) {
-      canEnableThinking = canEnableAntigravityThinking(normalizedMessages)
-    }
-  }
+  const resolvedThinking = resolveBridgeThinkingConfig(body, baseModel, vendor, normalizedMessages)
+  const canEnableThinking = resolvedThinking.enabled
 
   let contents = convertAnthropicMessagesToGeminiContents(normalizedMessages || [], toolUseIdToName, {
     vendor,
@@ -1159,21 +1227,12 @@ const buildGeminiRequestFromAnthropic = (body, baseModel, { vendor = null, sessi
     generationConfig.topK = body.top_k
   }
 
-  // 使用前面已经计算好的 canEnableThinking 结果
-  if (vendor === 'antigravity' && body?.thinking?.type === 'enabled') {
-    const budgetRaw = Number(body.thinking.budget_tokens)
-    if (Number.isFinite(budgetRaw)) {
-      if (canEnableThinking) {
-        generationConfig.thinkingConfig = {
-          thinkingBudget: Math.trunc(budgetRaw),
-          include_thoughts: true,
-        }
-      } else {
-        logger.warn('Antigravity thinking request dropped: last assistant message lacks usable thinking block', {
-          model: baseModel,
-        })
-      }
-    }
+  if (resolvedThinking.enabled && resolvedThinking.thinkingConfig) {
+    generationConfig.thinkingConfig = resolvedThinking.thinkingConfig
+  } else if (resolvedThinking.dropped) {
+    logger.warn('Antigravity thinking request dropped: last assistant message lacks usable thinking block', {
+      model: baseModel,
+    })
   }
 
   const geminiRequestBody = {
@@ -1711,37 +1770,55 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
     return res.status(400).json(buildAnthropicError('Only Gemini OAuth accounts are supported for this vendor'))
   }
 
-  const account = await geminiAccountService.getAccount(accountId)
-  if (!account) {
+  const resolveAccountRuntime = async (targetAccountId) => {
+    const nextAccount = await geminiAccountService.getAccount(targetAccountId)
+    if (!nextAccount) {
+      return null
+    }
+    await geminiAccountService.markAccountUsed(nextAccount.id)
+    let nextProxyConfig = null
+    if (nextAccount.proxy) {
+      try {
+        nextProxyConfig = typeof nextAccount.proxy === 'string' ? JSON.parse(nextAccount.proxy) : nextAccount.proxy
+      } catch (e) {
+        logger.warn('Failed to parse proxy configuration:', e)
+      }
+    }
+    const nextClient = await geminiAccountService.getOauthClient(
+      nextAccount.accessToken,
+      nextAccount.refreshToken,
+      nextProxyConfig,
+      nextAccount.oauthProvider,
+      nextAccount,
+    )
+    if (!nextClient) {
+      return null
+    }
+    let nextProjectId = nextAccount.projectId
+    if (vendor === 'antigravity') {
+      nextProjectId = ensureAntigravityProjectId(nextAccount)
+      if (!nextAccount.projectId && nextAccount.tempProjectId !== nextProjectId) {
+        await geminiAccountService.updateTempProjectId(nextAccount.id, nextProjectId)
+        nextAccount.tempProjectId = nextProjectId
+      }
+    }
+    const nextAccountTrack =
+      vendor === 'antigravity' ? geminiAccountService.resolveAntigravityAccountTrack(nextAccount) : null
+    return {
+      account: nextAccount,
+      client: nextClient,
+      projectId: nextProjectId,
+      proxyConfig: nextProxyConfig,
+      accountTrack: nextAccountTrack,
+    }
+  }
+
+  const initialRuntime = await resolveAccountRuntime(accountId)
+  if (!initialRuntime) {
     return res.status(503).json(buildAnthropicError('Gemini OAuth account not found'))
   }
-
-  await geminiAccountService.markAccountUsed(account.id)
-
-  let proxyConfig = null
-  if (account.proxy) {
-    try {
-      proxyConfig = typeof account.proxy === 'string' ? JSON.parse(account.proxy) : account.proxy
-    } catch (e) {
-      logger.warn('Failed to parse proxy configuration:', e)
-    }
-  }
-
-  const client = await geminiAccountService.getOauthClient(
-    account.accessToken,
-    account.refreshToken,
-    proxyConfig,
-    account.oauthProvider,
-  )
-
-  let { projectId } = account
-  if (vendor === 'antigravity') {
-    projectId = ensureAntigravityProjectId(account)
-    if (!account.projectId && account.tempProjectId !== projectId) {
-      await geminiAccountService.updateTempProjectId(account.id, projectId)
-      account.tempProjectId = projectId
-    }
-  }
+  const { account } = initialRuntime
+  let { client, projectId, proxyConfig, accountTrack } = initialRuntime
 
   const effectiveModel = pickFallbackModel(account, baseModel)
   if (effectiveModel !== baseModel) {
@@ -1789,6 +1866,31 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
     'Anthropic-Gemini bridge',
   )
 
+  const switchQuotaExhaustedAccount = async (error) => {
+    const { resetDelayMs } = error.antigravityError
+    const resetSeconds = resetDelayMs > 0 ? Math.ceil(resetDelayMs / 1000) : null
+    // 有明确重置时间时只应用这一个冷却周期，避免再叠加默认限流时长。
+    if (resetSeconds === null) {
+      await unifiedGeminiScheduler.markAccountRateLimited(accountId, 'gemini')
+    }
+    await upstreamErrorHelper.markTempUnavailable(accountId, 'gemini', 429, resetSeconds)
+    if (sessionHash) {
+      await unifiedGeminiScheduler._deleteSessionMapping(sessionHash)
+    }
+    abortController.signal.throwIfAborted()
+    const next = await unifiedGeminiScheduler.selectAccountForApiKey(req.apiKey, sessionHash, effectiveModel, {
+      oauthProvider: vendor,
+      excludedAccountIds: new Set([accountId]),
+    })
+    const runtime = await resolveAccountRuntime(next.accountId)
+    if (!runtime) {
+      throw error
+    }
+    abortController.signal.throwIfAborted()
+    ;({ accountId } = next)
+    ;({ client, projectId, proxyConfig, accountTrack } = runtime)
+  }
+
   if (!isStream) {
     try {
       const attemptRequest = async (payload) => {
@@ -1800,6 +1902,8 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
             projectId,
             upstreamSessionId,
             proxyConfig,
+            abortController.signal,
+            accountTrack,
           )
         }
         return await geminiAccountService.generateContent(
@@ -1809,6 +1913,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
           projectId,
           upstreamSessionId,
           proxyConfig,
+          abortController.signal,
         )
       }
 
@@ -1823,61 +1928,13 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
             accountId,
           })
           rawResponse = await attemptRequest(stripToolsFromRequest(requestData))
-        } else if (
-          // [429 账户切换] 检测到 Antigravity 配额耗尽错误时，尝试切换账户重试
-          vendor === 'antigravity' &&
-          sanitized.statusCode === 429 &&
-          (sanitized.message?.toLowerCase()?.includes('exhausted') ||
-            sanitized.upstreamMessage?.toLowerCase()?.includes('exhausted') ||
-            sanitized.message?.toLowerCase()?.includes('capacity'))
-        ) {
-          logger.warn('Antigravity 429 quota exhausted (non-stream), switching account and retrying', {
-            vendor,
-            accountId,
-            model: effectiveModel,
-          })
-          // 删除当前会话映射，让调度器选择其他账户
-          if (sessionHash) {
-            await unifiedGeminiScheduler._deleteSessionMapping(sessionHash)
-          }
-          // 重新选择账户
+        } else if (error.antigravityError?.kind === 'QUOTA_EXHAUSTED') {
           try {
-            const newAccountSelection = await unifiedGeminiScheduler.selectAccountForApiKey(
-              req.apiKey,
-              sessionHash,
-              effectiveModel,
-              { oauthProvider: vendor },
-            )
-            const newAccountId = newAccountSelection.accountId
-            const newClient = await geminiAccountService.getGeminiClient(newAccountId)
-            if (!newClient) {
-              throw new Error('Failed to get new Gemini client for retry', { cause: error })
-            }
-            logger.info(`Retrying non-stream with new account: ${newAccountId} (was: ${accountId})`)
-            // 用新账户的 client 重试
-            rawResponse =
-              vendor === 'antigravity'
-                ? await geminiAccountService.generateContentAntigravity(
-                    newClient,
-                    requestData,
-                    null,
-                    projectId,
-                    upstreamSessionId,
-                    proxyConfig,
-                  )
-                : await geminiAccountService.generateContent(
-                    newClient,
-                    requestData,
-                    null,
-                    projectId,
-                    upstreamSessionId,
-                    proxyConfig,
-                  )
-            // 更新 accountId 以便后续使用记录
-            accountId = newAccountId
+            await switchQuotaExhaustedAccount(error)
+            rawResponse = await attemptRequest(requestData)
           } catch (retryError) {
-            logger.error('Failed to retry non-stream with new account:', retryError)
-            throw error // 抛出原始错误
+            logger.error('Antigravity quota failover failed', summarizeErrorForLog(retryError))
+            throw error
           }
         } else {
           throw error
@@ -1916,13 +1973,13 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
       }
 
       const usageMetadata = payload?.usageMetadata || {}
-      const { inputTokens, cacheReadTokens } = normalizeGeminiTokenUsage(usageMetadata)
+      const { inputTokens, cacheReadTokens, cacheCreateTokens } = normalizeGeminiTokenUsage(usageMetadata)
       const outputTokens = resolveUsageOutputTokens(usageMetadata)
       const finishReason = payload?.candidates?.[0]?.finishReason
 
       const stopReason = hasToolUse ? 'tool_use' : mapGeminiFinishReasonToAnthropicStopReason(finishReason)
 
-      if (req.apiKey?.id && (inputTokens > 0 || outputTokens > 0)) {
+      if (req.apiKey?.id && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0)) {
         const bridgeCosts = await apiKeyService.recordUsage(
           req.apiKey.id,
           buildGeminiTokenUsagePayload(usageMetadata ?? {}),
@@ -1942,7 +1999,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
             inputTokens,
             // 限流与计费一致：candidate + thought
             outputTokens: (usageMetadata.candidatesTokenCount || 0) + (usageMetadata.thoughtsTokenCount || 0),
-            cacheCreateTokens: 0,
+            cacheCreateTokens,
             cacheReadTokens,
           },
           effectiveModel,
@@ -2004,6 +2061,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
           upstreamSessionId,
           abortController.signal,
           proxyConfig,
+          accountTrack,
         )
       }
       return await geminiAccountService.generateContentStream(
@@ -2028,63 +2086,13 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
           accountId,
         })
         streamResponse = await startStream(stripToolsFromRequest(requestData))
-      } else if (
-        // [429 账户切换] 检测到 Antigravity 配额耗尽错误时，尝试切换账户重试
-        vendor === 'antigravity' &&
-        sanitized.statusCode === 429 &&
-        (sanitized.message?.toLowerCase()?.includes('exhausted') ||
-          sanitized.upstreamMessage?.toLowerCase()?.includes('exhausted') ||
-          sanitized.message?.toLowerCase()?.includes('capacity'))
-      ) {
-        logger.warn('Antigravity 429 quota exhausted, switching account and retrying', {
-          vendor,
-          accountId,
-          model: effectiveModel,
-        })
-        // 删除当前会话映射，让调度器选择其他账户
-        if (sessionHash) {
-          await unifiedGeminiScheduler._deleteSessionMapping(sessionHash)
-        }
-        // 重新选择账户
+      } else if (error.antigravityError?.kind === 'QUOTA_EXHAUSTED') {
         try {
-          const newAccountSelection = await unifiedGeminiScheduler.selectAccountForApiKey(
-            req.apiKey,
-            sessionHash,
-            effectiveModel,
-            { oauthProvider: vendor },
-          )
-          const newAccountId = newAccountSelection.accountId
-          const newClient = await geminiAccountService.getGeminiClient(newAccountId)
-          if (!newClient) {
-            throw new Error('Failed to get new Gemini client for retry', { cause: error })
-          }
-          logger.info(`Retrying with new account: ${newAccountId} (was: ${accountId})`)
-          // 用新账户的 client 重试
-          streamResponse =
-            vendor === 'antigravity'
-              ? await geminiAccountService.generateContentStreamAntigravity(
-                  newClient,
-                  requestData,
-                  null,
-                  projectId,
-                  upstreamSessionId,
-                  abortController.signal,
-                  proxyConfig,
-                )
-              : await geminiAccountService.generateContentStream(
-                  newClient,
-                  requestData,
-                  null,
-                  projectId,
-                  upstreamSessionId,
-                  abortController.signal,
-                  proxyConfig,
-                )
-          // 更新 accountId 以便后续使用记录
-          accountId = newAccountId
+          await switchQuotaExhaustedAccount(error)
+          streamResponse = await startStream(requestData)
         } catch (retryError) {
-          logger.error('Failed to retry with new account:', retryError)
-          throw error // 抛出原始错误
+          logger.error('Antigravity stream quota failover failed', summarizeErrorForLog(retryError))
+          throw error
         }
       } else {
         throw error
@@ -2096,7 +2104,9 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
     // 我们可以返回真实 HTTP 状态码，而不是先 200 再在 SSE 内发 error 事件。
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-cache')
-    res.setHeader('Connection', 'keep-alive')
+    if (!res.getHeader?.('Connection')) {
+      res.setHeader('Connection', 'keep-alive')
+    }
     res.setHeader('X-Accel-Buffering', 'no')
 
     writeAnthropicSseEvent(res, 'message_start', {
@@ -2118,7 +2128,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
 
     const isAntigravityVendor = vendor === 'antigravity'
     const wantsThinkingBlockFirst =
-      isAntigravityVendor && requestData?.request?.generationConfig?.thinkingConfig?.include_thoughts === true
+      isAntigravityVendor && requestData?.request?.generationConfig?.thinkingConfig?.includeThoughts === true
 
     // ===
     // [大东的 2.0 补丁 - 修复版] 活跃度看门狗 (Watchdog)
@@ -2161,8 +2171,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
     resetActivityTimeout()
     // ===
 
-    let buffer = ''
-    const streamDecoder = new StringDecoder('utf8')
+    const sseParser = new IncrementalSSEParser()
     let emittedText = ''
     let emittedThinking = ''
     let emittedThoughtSignature = ''
@@ -2417,7 +2426,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
         return
       }
 
-      const { inputTokens, cacheReadTokens } = normalizeGeminiTokenUsage(usageMetadata ?? {})
+      const { inputTokens, cacheReadTokens, cacheCreateTokens } = normalizeGeminiTokenUsage(usageMetadata ?? {})
       const outputTokens = resolveUsageOutputTokens(usageMetadata)
 
       if (currentBlockType === 'text' || currentBlockType === 'thinking') {
@@ -2474,7 +2483,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
         }).catch(() => {})
       }
 
-      if (req.apiKey?.id && (inputTokens > 0 || outputTokens > 0)) {
+      if (req.apiKey?.id && (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0)) {
         const bridgeStreamCosts = await apiKeyService.recordUsage(
           req.apiKey.id,
           buildGeminiTokenUsagePayload(usageMetadata ?? {}),
@@ -2493,7 +2502,7 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
           {
             inputTokens,
             outputTokens: (usageMetadata?.candidatesTokenCount || 0) + (usageMetadata?.thoughtsTokenCount || 0),
-            cacheCreateTokens: 0,
+            cacheCreateTokens,
             cacheReadTokens,
           },
           effectiveModel,
@@ -2504,20 +2513,8 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
       }
     }
 
-    const consumeStreamText = (text) => {
-      buffer += text
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
-
-      for (const line of lines) {
-        if (!line.trim()) {
-          continue
-        }
-
-        const parsed = parseSSELine(line)
-        if (parsed.type === 'control') {
-          continue
-        }
+    const consumeStreamEvents = (events) => {
+      for (const parsed of events) {
         if (parsed.type !== 'data' || !parsed.data) {
           continue
         }
@@ -2692,13 +2689,37 @@ export const handleAnthropicMessagesToGemini = async (req, res, { vendor, baseMo
     streamResponse.on('data', (chunk) => {
       resetActivityTimeout()
       if (!finished) {
-        consumeStreamText(streamDecoder.write(chunk))
+        try {
+          consumeStreamEvents(sseParser.feed(chunk))
+        } catch (parseError) {
+          finished = true
+          if (activityTimeout) {
+            clearTimeout(activityTimeout)
+          }
+          if (!abortController.signal.aborted) {
+            abortController.abort()
+          }
+          logger.error('Failed to parse upstream SSE chunk (via /v1/messages):', parseError)
+          writeAnthropicSseEvent(res, 'error', buildAnthropicError(parseError.message))
+          res.end()
+        }
       }
     })
 
     streamResponse.on('end', () => {
       if (!finished) {
-        consumeStreamText(`${streamDecoder.end()}\n`)
+        try {
+          consumeStreamEvents(sseParser.finish())
+        } catch (parseError) {
+          finished = true
+          if (activityTimeout) {
+            clearTimeout(activityTimeout)
+          }
+          logger.error('Failed to flush upstream SSE buffer (via /v1/messages):', parseError)
+          writeAnthropicSseEvent(res, 'error', buildAnthropicError(parseError.message))
+          res.end()
+          return
+        }
       }
       if (activityTimeout) {
         clearTimeout(activityTimeout)
@@ -2821,18 +2842,14 @@ export const handleAnthropicCountTokensToGemini = async (req, res, { vendor }) =
     account.refreshToken,
     proxyConfig,
     account.oauthProvider,
+    account,
   )
+  const accountTrack = vendor === 'antigravity' ? geminiAccountService.resolveAntigravityAccountTrack(account) : null
 
   const normalizedMessages = normalizeAnthropicMessages(req.body.messages || [], { vendor })
   const toolUseIdToName = buildToolUseIdToNameMap(normalizedMessages || [])
 
-  let canEnableThinking = false
-  if (vendor === 'antigravity' && req.body?.thinking?.type === 'enabled') {
-    const budgetRaw = Number(req.body.thinking.budget_tokens)
-    if (Number.isFinite(budgetRaw)) {
-      canEnableThinking = canEnableAntigravityThinking(normalizedMessages)
-    }
-  }
+  const { enabled: canEnableThinking } = resolveBridgeThinkingConfig(req.body, model, vendor, normalizedMessages)
 
   const contents = convertAnthropicMessagesToGeminiContents(normalizedMessages || [], toolUseIdToName, {
     vendor,
@@ -2844,7 +2861,7 @@ export const handleAnthropicCountTokensToGemini = async (req, res, { vendor }) =
   try {
     const countResult =
       vendor === 'antigravity'
-        ? await geminiAccountService.countTokensAntigravity(client, contents, model, proxyConfig)
+        ? await geminiAccountService.countTokensAntigravity(client, contents, model, proxyConfig, accountTrack)
         : await geminiAccountService.countTokens(client, contents, model, proxyConfig)
 
     const totalTokens = countResult?.totalTokens || 0

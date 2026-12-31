@@ -253,6 +253,7 @@ const handleGetModels = async (req, res) => {
                 account.accessToken,
                 account.proxy,
                 account.refreshToken,
+                account,
               )
             : await getAvailableModels(account.accessToken, account.proxy)
       } catch (error) {

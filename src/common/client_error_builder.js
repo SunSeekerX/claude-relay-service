@@ -240,6 +240,8 @@ const ERROR_CODE_ZH_HINTS = {
   rate_limit_error: '请求频率受限，请稍后重试',
   rate_limit_exceeded: '请求频率受限，请稍后重试',
   usage_limit_reached: '用量已达窗口上限，请稍后重试',
+  gateway_concurrency_limit: '并发请求数已达上限，请稍后重试',
+  gateway_queue_full: '上游排队请求过多，请稍后重试',
   slow_down: '服务繁忙降载，请稍后重试',
   overloaded_error: '服务暂时过载，请稍后重试',
   server_is_overloaded: '服务暂时过载，请稍后重试',
@@ -939,7 +941,7 @@ export const writeUpstreamHttpUpgradeError = (socket, { req = null, statusCode =
 }
 
 const resolveErrorStatusHint = (code) =>
-  /rate_limit|usage_limit|slow_down/i.test(code)
+  /rate_limit|usage_limit|slow_down|concurrency_limit|queue_full/i.test(code)
     ? 429
     : /timeout|first_response_budget/i.test(code)
       ? 504

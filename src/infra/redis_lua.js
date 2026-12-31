@@ -1274,7 +1274,7 @@ end
   // === 账户分组 USD 额度 ===
   groupPolicy: {
     // KEYS[1]=hold KEYS[2]=dailyCost KEYS[3]=weeklyCost KEYS[4]=monthlyCost
-    // ARGV: dLimit wLimit mLimit epsilon holdTtl day week month dTtl wTtl mTtl
+    // ARGV: dLimit wLimit mLimit epsilon holdTtl day week month dTtl wTtl mTtl holdId
     acquire: `
 local holdKey = KEYS[1]
 local dCost = KEYS[2]
@@ -1291,6 +1291,7 @@ local month = ARGV[8]
 local dTtl = tonumber(ARGV[9]) or 2851200
 local wTtl = tonumber(ARGV[10]) or 3456000
 local mTtl = tonumber(ARGV[11]) or 6048000
+local holdId = ARGV[12] or ''
 
 if redis.call('EXISTS', holdKey) == 1 then
   return {0, 'busy'}
@@ -1341,13 +1342,13 @@ if mRes > 0 then
   redis.call('EXPIRE', mCost, mTtl)
 end
 
-local payload = string.format('%.8f|%.8f|%.8f|%s|%s|%s', dRes, wRes, mRes, day, week, month)
+local payload = string.format('%.8f|%.8f|%.8f|%s|%s|%s|%s', dRes, wRes, mRes, day, week, month, holdId)
 redis.call('SET', holdKey, payload, 'EX', holdTtl)
 return {1, payload}
 `,
 
     // KEYS[1]=hold
-    // ARGV: groupId actual epsilon dTtl wTtl mTtl fallbackDay fallbackWeek fallbackMonth costPrefix
+    // ARGV: groupId actual epsilon dTtl wTtl mTtl fallbackDay fallbackWeek fallbackMonth costPrefix expectedHoldId
     settle: `
 local holdKey = KEYS[1]
 local groupId = ARGV[1]
@@ -1359,20 +1360,25 @@ local mTtl = tonumber(ARGV[6]) or 6048000
 local day = ARGV[7]
 local week = ARGV[8]
 local month = ARGV[9]
+local expectedHoldId = ARGV[11] or ''
 
 local dRes, wRes, mRes = 0, 0, 0
-local payload = redis.call('GETDEL', holdKey)
+local payload = redis.call('GET', holdKey)
 if payload then
   local parts = {}
   for part in string.gmatch(payload, '[^|]+') do
     parts[#parts + 1] = part
   end
-  dRes = tonumber(parts[1]) or 0
-  wRes = tonumber(parts[2]) or 0
-  mRes = tonumber(parts[3]) or 0
-  if parts[4] then day = parts[4] end
-  if parts[5] then week = parts[5] end
-  if parts[6] then month = parts[6] end
+  local storedHoldId = parts[7] or ''
+  if storedHoldId == '' or (expectedHoldId ~= '' and storedHoldId == expectedHoldId) then
+    redis.call('DEL', holdKey)
+    dRes = tonumber(parts[1]) or 0
+    wRes = tonumber(parts[2]) or 0
+    mRes = tonumber(parts[3]) or 0
+    if parts[4] then day = parts[4] end
+    if parts[5] then week = parts[5] end
+    if parts[6] then month = parts[6] end
+  end
 end
 
 local function apply_axis(axis, reserved, period, ttl)
@@ -1395,7 +1401,7 @@ apply_axis('monthly', mRes, month, mTtl)
 return 1
 `,
 
-    // KEYS[1]=hold  ARGV: groupId epsilon dTtl wTtl mTtl costPrefix
+    // KEYS[1]=hold  ARGV: groupId epsilon dTtl wTtl mTtl costPrefix expectedHoldId
     release: `
 local holdKey = KEYS[1]
 local groupId = ARGV[1]
@@ -1403,8 +1409,9 @@ local epsilon = tonumber(ARGV[2]) or 0
 local dTtl = tonumber(ARGV[3]) or 2851200
 local wTtl = tonumber(ARGV[4]) or 3456000
 local mTtl = tonumber(ARGV[5]) or 6048000
+local expectedHoldId = ARGV[7] or ''
 
-local payload = redis.call('GETDEL', holdKey)
+local payload = redis.call('GET', holdKey)
 if not payload then
   return 0
 end
@@ -1413,6 +1420,12 @@ local parts = {}
 for part in string.gmatch(payload, '[^|]+') do
   parts[#parts + 1] = part
 end
+local storedHoldId = parts[7] or ''
+if storedHoldId ~= '' and storedHoldId ~= expectedHoldId then
+  return 0
+end
+redis.call('DEL', holdKey)
+
 local dRes = tonumber(parts[1]) or 0
 local wRes = tonumber(parts[2]) or 0
 local mRes = tonumber(parts[3]) or 0
@@ -1540,6 +1553,24 @@ end
 
 local newRequests = redis.call('INCR', KEYS[2])
 return {0, tostring(windowStart), tostring(newRequests - 1), tostring(currentTokens), tostring(currentCost)}
+`,
+    // KEYS[1]=windowStart, KEYS[2]=tokens, KEYS[3]=cost
+    // ARGV[1]=expectedWindowStart, ARGV[2]=deltaTokens, ARGV[3]=deltaCost
+    // 仅在窗口仍未过期且属于同一 windowStart 时累加，避免慢请求跨窗重建无 TTL 孤儿键
+    incrementCounters: `
+local currentStart = redis.call('GET', KEYS[1])
+if not currentStart or currentStart ~= ARGV[1] then
+  return 0
+end
+local deltaTokens = tonumber(ARGV[2]) or 0
+local deltaCost = tonumber(ARGV[3]) or 0
+if deltaTokens > 0 and KEYS[2] ~= '' then
+  redis.call('INCRBY', KEYS[2], math.floor(deltaTokens + 0.5))
+end
+if deltaCost > 0 and KEYS[3] ~= '' then
+  redis.call('INCRBYFLOAT', KEYS[3], deltaCost)
+end
+return 1
 `,
   },
 }

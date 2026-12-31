@@ -172,26 +172,48 @@ export const normalizeClaudeCodeToolInput = (toolName, input) => {
   return next
 }
 
-// 归一 messages 里所有 tool_use.input
+// 归一 messages 里所有 tool_use.input（写时复制，无改动消息零分配）
 export const normalizeClaudeCodeToolUsesInMessages = (messages) => {
   if (!Array.isArray(messages)) {
     return messages
   }
-  return messages.map((message) => {
+  let messagesChanged = false
+  const nextMessages = new Array(messages.length)
+  for (let i = 0; i < messages.length; i += 1) {
+    const message = messages[i]
     if (!message || !Array.isArray(message.content)) {
-      return message
+      nextMessages[i] = message
+      continue
     }
-    const content = message.content.map((block) => {
+    let contentChanged = false
+    let nextContent = null
+    for (let j = 0; j < message.content.length; j += 1) {
+      const block = message.content[j]
       if (!block || block.type !== 'tool_use') {
-        return block
+        if (contentChanged) {
+          nextContent[j] = block
+        }
+        continue
       }
-      return {
-        ...block,
-        input: normalizeClaudeCodeToolInput(block.name, block.input || {}),
+      const nextInput = normalizeClaudeCodeToolInput(block.name, block.input || {})
+      if (nextInput !== block.input) {
+        if (!contentChanged) {
+          contentChanged = true
+          nextContent = message.content.slice(0, j)
+        }
+        nextContent.push({ ...block, input: nextInput })
+      } else if (contentChanged) {
+        nextContent.push(block)
       }
-    })
-    return { ...message, content }
-  })
+    }
+    if (contentChanged) {
+      messagesChanged = true
+      nextMessages[i] = { ...message, content: nextContent }
+    } else {
+      nextMessages[i] = message
+    }
+  }
+  return messagesChanged ? nextMessages : messages
 }
 
 // tools 定义：补 input_schema 骨架，避免空 schema

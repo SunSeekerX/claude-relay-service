@@ -17,14 +17,17 @@ import {
 import { connectWebSocketUpstream } from '../../common/gateway_ws_upstream.js'
 import { createWsFrameSniffer, parseWsClientMessage } from '../../common/gateway_ws_frame_sniffer.js'
 import { hasStreamContent, IncrementalSSEParser } from './relay_sse_parser.js'
-import { ResponsesStreamState } from './relay_responses_stream_state.js'
+import { ResponsesStreamState, isResponsesRateLimitError } from './relay_responses_stream_state.js'
 import * as groupPolicy from '../account/account_group_policy.js'
 import { filterForOpenAI, codexCriticalRequestHeaders } from './relay_header_filter.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
+import { getHttpsAgentForStream } from '../../common/performance_optimizer.js'
+import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
+import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { unifiedOpenAIScheduler } from './relay_unified_openai_scheduler.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
-import { validateWsApiKey, acquireWsTurnConcurrency } from '../../common/gateway_ws_api_key_auth.js'
+import * as wsAuth from '../../common/gateway_ws_api_key_auth.js'
 import {
   createRequestDetailMeta,
   upstreamTrace,
@@ -56,6 +59,47 @@ import {
   toClientWebSocketEvent,
 } from '../../common/client_error_builder.js'
 import { assertModelAccess, createWsModelAccessGuard } from './relay_model_access.js'
+
+const MAX_WS_BRIDGE_LANE_HISTORY_BYTES = 16 * 1024 * 1024
+
+// 提取轻量请求模板（剥离 input 避免在 lastRequestBody 重复持有多 MB 历史）
+const compactBridgeRequestTemplate = (body) => {
+  if (!body || typeof body !== 'object') {
+    return null
+  }
+  const template = { ...body }
+  delete template.input
+  delete template.generate
+  return template
+}
+
+// 保存多轮续写历史：剔除已消费的 compaction_trigger；若总字节超 16MiB 上限则放弃本地历史缓存（绝不静默截断早期指令），
+// 下一轮续写将明确返回 previous_response_not_found 提示客户端携带完整上下文重发。
+export const saveBridgeLaneHistory = (state, responseId, body, outputItems = []) => {
+  const merged = [
+    ...(Array.isArray(body?.input) ? body.input.filter((item) => item?.type !== 'compaction_trigger') : []),
+    ...(Array.isArray(outputItems) ? outputItems.filter((item) => item?.type !== 'compaction_trigger') : []),
+  ]
+  let totalBytes = 0
+  for (const item of merged) {
+    totalBytes += Buffer.byteLength(JSON.stringify(item ?? null), 'utf8')
+    if (totalBytes > MAX_WS_BRIDGE_LANE_HISTORY_BYTES) {
+      state.lastResponseId = null
+      state.inputItems = []
+      state.lastRequestBody = compactBridgeRequestTemplate(body)
+      state.model = body?.model ?? state.model
+      logger.warn('WS bridge lane history exceeded 16MiB budget; cleared replay state to prevent silent truncation', {
+        responseId,
+      })
+      return false
+    }
+  }
+  state.lastResponseId = responseId
+  state.inputItems = merged
+  state.lastRequestBody = compactBridgeRequestTemplate(body)
+  state.model = body?.model ?? state.model
+  return true
+}
 
 // 会话内对话状态：支持 append / previous_response_id 增量
 const createBridgeSessionState = () => ({
@@ -342,11 +386,7 @@ export const completeHttpBridgeWarmup = (body, state) => {
     status: 'completed',
     usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
   }
-  state.lastResponseId = response.id
-  state.inputItems = [...body.input]
-  state.model = body.model
-  state.lastRequestBody = { ...body }
-  delete state.lastRequestBody.generate
+  saveBridgeLaneHistory(state, response.id, body, [])
   return [
     { type: 'response.created', response: { ...response, status: 'in_progress' }, sequence_number: 0 },
     { type: 'response.completed', response, sequence_number: 1 },
@@ -392,8 +432,9 @@ const relayOneHttpTurn = async ({
       sendText(JSON.stringify(event))
     }
     const groupId = apiKeyData?.groupCostHoldGroupId
+    const holdId = apiKeyData?.groupCostHoldMeta?.holdId || null
     if (groupId) {
-      await groupPolicy.releaseGroupCostHolds(groupId)
+      await groupPolicy.releaseGroupCostHolds(groupId, holdId)
       apiKeyData.groupCostHoldGroupId = null
       apiKeyData.groupCostHoldMeta = null
     }
@@ -428,6 +469,8 @@ const relayOneHttpTurn = async ({
     axiosConfig.httpAgent = proxyResolution.agent
     axiosConfig.httpsAgent = proxyResolution.agent
     axiosConfig.proxy = false
+  } else {
+    axiosConfig.httpsAgent = getHttpsAgentForStream()
   }
 
   let upstream
@@ -464,7 +507,8 @@ const relayOneHttpTurn = async ({
     return
   }
 
-  // DEC_20260905_194420 bridge 成功/失败都挂上游头到 reqMeta
+  // DEC_20260905_194420 bridge 成功/失败都挂上游头到 reqMeta；拿到 HTTP 响应即代理传输成功
+  proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, null)
   reqMeta._crsUpstreamHeaders = upstream.headers
   reqMeta._crsUpstreamRequestIdHeader = account.upstreamRequestIdHeader ?? account.extra?.upstreamRequestIdHeader
 
@@ -475,7 +519,34 @@ const relayOneHttpTurn = async ({
     const rawCapacitySanitized = sanitizeOpenAICapacityShedForClient(errBody)
     noteCyberPolicyFromUpstream(state, rawCapacitySanitized.payload, 'http_error')
     noteCyberPolicyFromUpstream(state, errBody, 'http_error_raw')
-    proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, new Error(`status ${upstream.status}`))
+    const errorContext = upstreamErrorHelper.buildErrorContext({
+      url: upstreamUrl,
+      method: 'POST',
+      requestHeaders: headers,
+      requestBody: body,
+      model: body?.model,
+      responseStatus: upstream.status,
+      responseHeaders: upstream.headers,
+      responseBody: errBody,
+    })
+    if (upstream.status === 429) {
+      const retryAfter = upstreamErrorHelper.parseRetryAfter(upstream.headers)
+      await unifiedOpenAIScheduler
+        .markAccountRateLimited(accountId, 'openai', null, retryAfter)
+        .catch((error) => logger.error('WS bridge failed to mark OpenAI rate limit', { error, accountId }))
+      await upstreamErrorHelper.markTempUnavailable(accountId, 'openai', 429, retryAfter, errorContext).catch(() => {})
+    } else if (upstream.status === 401 || upstream.status === 402) {
+      await unifiedOpenAIScheduler
+        .markAccountUnauthorized(accountId, 'openai', null, `HTTP ${upstream.status}`)
+        .catch((error) => logger.error('WS bridge failed to mark OpenAI unauthorized', { error, accountId }))
+      await upstreamErrorHelper
+        .markTempUnavailable(accountId, 'openai', upstream.status, null, errorContext)
+        .catch(() => {})
+    } else if (upstream.status >= 500) {
+      await upstreamErrorHelper
+        .markTempUnavailable(accountId, 'openai', upstream.status, null, errorContext)
+        .catch(() => {})
+    }
     const clientError = buildClientError({
       statusCode: upstream.status,
       protocol: 'openai',
@@ -498,6 +569,8 @@ const relayOneHttpTurn = async ({
   const parser = new IncrementalSSEParser()
   const upstreamState = turn.upstream
   let streamError = null
+  let nextSequenceNumber = 0
+  let droppedPrivateEvents = 0
   const consumeEvents = (events) => {
     for (const event of events) {
       if (upstreamState.terminalType) {
@@ -517,16 +590,24 @@ const relayOneHttpTurn = async ({
       if (turn.interrupted) {
         continue
       }
+      if (typeof data?.type === 'string' && data.type.startsWith('codex.')) {
+        droppedPrivateEvents += 1
+        continue
+      }
       if (!Number.isFinite(reqMeta.firstTokenMs) && hasStreamContent(data)) {
         reqMeta.firstTokenMs = Date.now() - reqMeta.requestStartedAt
       }
       const capacitySanitized = sanitizeOpenAICapacityShedForClient(data).payload
-      sendText(JSON.stringify(toClientWebSocketEvent(capacitySanitized, reqMeta?.requestId)))
+      const outboundEvent = toClientWebSocketEvent(capacitySanitized, reqMeta?.requestId)
+      if (droppedPrivateEvents > 0 && Number.isInteger(outboundEvent?.sequence_number)) {
+        outboundEvent.sequence_number = nextSequenceNumber
+      }
+      if (Number.isInteger(outboundEvent?.sequence_number)) {
+        nextSequenceNumber = outboundEvent.sequence_number + 1
+      }
+      sendText(JSON.stringify(outboundEvent))
       if (['response.completed', 'response.done'].includes(upstreamState.terminalType) && data.response?.id) {
-        state.lastResponseId = data.response.id
-        state.inputItems = [...body.input, ...(Array.isArray(data.response.output) ? data.response.output : [])]
-        state.lastRequestBody = { ...body }
-        state.model = body.model
+        saveBridgeLaneHistory(state, data.response.id, body, data.response.output)
       }
     }
   }
@@ -570,7 +651,31 @@ const relayOneHttpTurn = async ({
     sendText(JSON.stringify(result.clientError))
   }
 
-  proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, null)
+  if (isResponsesRateLimitError(upstreamState.error)) {
+    const resetSeconds = Number(upstreamState.error?.resets_in_seconds)
+    const rateLimitResetsInSeconds = Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds : null
+    await unifiedOpenAIScheduler
+      .markAccountRateLimited(accountId, 'openai', null, rateLimitResetsInSeconds)
+      .catch((error) => logger.error('WS bridge failed to mark OpenAI stream rate limit', { error, accountId }))
+    await upstreamErrorHelper
+      .markTempUnavailable(
+        accountId,
+        'openai',
+        429,
+        rateLimitResetsInSeconds,
+        upstreamErrorHelper.buildErrorContext({
+          url: upstreamUrl,
+          method: 'POST',
+          requestHeaders: headers,
+          requestBody: body,
+          model: actualModel,
+          responseStatus: 429,
+          responseHeaders: upstream.headers,
+          responseBody: upstreamState.error,
+        }),
+      )
+      .catch(() => {})
+  }
 
   const detail = {
     ...result,
@@ -609,6 +714,16 @@ const relayOneHttpTurn = async ({
       reqMeta._opsResult.cost = charge?.ratedCost
       reqMeta.apiKey.groupCostHoldGroupId = null
       reqMeta.apiKey.groupCostHoldMeta = null
+      if (!charge?.duplicate && reqMeta.rateLimitInfo) {
+        await updateRateLimitCounters(
+          reqMeta.rateLimitInfo,
+          normalizeOpenAITokenUsage(usage),
+          actualModel,
+          apiKeyData.id,
+          'openai',
+          charge,
+        ).catch((error) => logger.error('WS bridge failed to update rate limit counters', { error, accountId }))
+      }
     } catch (error) {
       logger.error('Responses WebSocket bridge billing failed', { error, requestId: reqMeta.requestId })
       throw Object.assign(new Error('WebSocket billing unavailable'), {
@@ -641,7 +756,7 @@ const runOneTurn = async (args) => {
     [PROMO_SNAPSHOT]: args.turn[PROMO_SNAPSHOT],
   }
   const url = new URL(reqMeta.url, `http://${reqMeta.headers.host ?? 'localhost'}`)
-  const auth = await validateWsApiKey(reqMeta, url)
+  const auth = await wsAuth.validateWsApiKey(reqMeta, url)
   if (!auth.ok) {
     throw Object.assign(new Error(auth.message), { statusCode: auth.status, code: auth.code })
   }
@@ -649,10 +764,18 @@ const runOneTurn = async (args) => {
   if (args.body.generate === false) {
     return relayOneHttpTurn({ ...args, reqMeta })
   }
+  const rateLimit =
+    typeof wsAuth.checkWsRateLimit === 'function'
+      ? await wsAuth.checkWsRateLimit(auth.keyData, args.body.model)
+      : { ok: true, rateLimitInfo: null }
+  if (!rateLimit.ok) {
+    throw Object.assign(new Error(rateLimit.message), { statusCode: rateLimit.status, code: rateLimit.code })
+  }
+  reqMeta.rateLimitInfo = rateLimit.rateLimitInfo
   reqMeta._serviceTier = args.body.service_tier
   reqMeta._relayOpsRequestedTier = args.turn.requestedServiceTier ?? reqMeta._serviceTier
   admitHttpModel(reqMeta, args.body.model)
-  const lease = await acquireWsTurnConcurrency(auth.keyData)
+  const lease = await wsAuth.acquireWsTurnConcurrency(auth.keyData)
   if (!lease.ok) {
     throw Object.assign(new Error(lease.message), { statusCode: lease.status, code: lease.code })
   }
@@ -880,9 +1003,12 @@ export const createHttpBridgeLanes = ({
             }
           }
         }
-        if (!turn.interrupted && lane.state.lastResponseId && lane.state.lastResponseId !== oldId) {
+        if (!turn.interrupted && lane.state.lastResponseId !== oldId) {
           if (recentResponses.get(oldId)?.owner === streamId) {
             recentResponses.delete(oldId)
+          }
+          if (!lane.state.lastResponseId) {
+            return
           }
           recentResponses.set(lane.state.lastResponseId, {
             owner: streamId,

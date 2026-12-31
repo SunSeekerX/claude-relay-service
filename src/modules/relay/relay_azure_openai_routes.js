@@ -3,14 +3,19 @@ import { relayAzureOpenAI } from './relay_azure_openai_relay_service.js'
 import { logger } from '../../common/logger.js'
 import { authenticateApiKey } from '../../infra/middleware_auth.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
+import { buildGatewayClientError } from '../../common/client_error_builder.js'
 
 export const router = express.Router()
 
 const authorizeAzureOpenAI = (req, res, next) => {
   if (!apiKeyService.hasPermission(req.apiKey?.permissions, 'openai')) {
-    return res.status(403).json({
-      error: { type: 'permission_error', message: 'This API key does not have OpenAI permissions' },
+    const err = buildGatewayClientError({
+      req,
+      statusCode: 403,
+      code: 'permission_denied',
+      message: '当前 API Key 无权访问 OpenAI 服务 / This API key does not have OpenAI permissions.',
     })
+    return res.status(err.statusCode).json(err.body)
   }
   next()
 }
@@ -58,7 +63,13 @@ router.get(['/models', '/v1/models'], authenticateApiKey, authorizeAzureOpenAI, 
     })
   } catch (error) {
     logger.error('Error fetching Azure OpenAI models:', error)
-    res.status(500).json({ error: { message: 'Failed to fetch models' } })
+    const err = buildGatewayClientError({
+      req,
+      statusCode: 500,
+      code: 'internal_error',
+      message: '获取模型列表失败 / Failed to fetch models.',
+    })
+    res.status(err.statusCode).json(err.body)
   }
 })
 
@@ -80,6 +91,12 @@ router.get(['/usage', '/v1/usage'], authenticateApiKey, authorizeAzureOpenAI, as
     })
   } catch (error) {
     logger.error('Error fetching Azure OpenAI usage:', error)
-    res.status(500).json({ error: { message: 'Failed to fetch usage data' } })
+    const err = buildGatewayClientError({
+      req,
+      statusCode: 500,
+      code: 'internal_error',
+      message: '获取用量统计失败 / Failed to fetch usage data.',
+    })
+    res.status(err.statusCode).json(err.body)
   }
 })

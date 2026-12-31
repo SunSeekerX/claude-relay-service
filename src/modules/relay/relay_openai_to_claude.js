@@ -5,6 +5,28 @@ import { claudeSchemaFailure } from './relay_claude_stream_state.js'
 import { responsesTextToClaudeOutputConfig } from './translator/relay_translator_response_format.js'
 import { LIMITS } from '../../infra/redis_key.js'
 import * as thinkingMap from './translator/relay_translator_thinking.js'
+
+const normalizeCacheControl = (cacheControl) => {
+  if (!cacheControl || typeof cacheControl !== 'object') {
+    return null
+  }
+  const normalized = { type: cacheControl.type || 'ephemeral' }
+  if (typeof cacheControl.ttl === 'string' && cacheControl.ttl) {
+    normalized.ttl = cacheControl.ttl
+  }
+  if (typeof cacheControl.scope === 'string' && cacheControl.scope) {
+    normalized.scope = cacheControl.scope
+  }
+  return normalized
+}
+
+const attachCacheControl = (target, cacheControl) => {
+  const normalized = normalizeCacheControl(cacheControl)
+  if (normalized && target && typeof target === 'object') {
+    target.cache_control = normalized
+  }
+  return target
+}
 /**
  * OpenAI 到 Claude 格式转换服务
  * 处理 OpenAI API 格式与 Claude API 格式之间的转换
@@ -44,10 +66,11 @@ class OpenAIToClaudeConverter {
     const claudeCodeSystemMessage = "You are Claude Code, Anthropic's official CLI for Claude."
 
     // 如果 OpenAI 请求中包含系统消息,提取并检查
-    const systemMessage = this._extractSystemMessage(openaiRequest.messages)
+    const systemInfo = this._extractSystemMessageWithCache(openaiRequest.messages)
+    const systemMessage = systemInfo.text
     if (systemMessage && systemMessage.includes('You are currently in Xcode')) {
-      // Xcode 系统提示词
-      claudeRequest.system = systemMessage
+      // Xcode 系统提示词（若带 cache_control 转为数组块保留断点）
+      claudeRequest.system = systemInfo.hasCacheControl ? systemInfo.blocks : systemMessage
       logger.info(`Xcode request detected, using Xcode system prompt (${systemMessage.length} chars)`)
     } else {
       // 使用 Claude Code 默认系统提示词
@@ -275,13 +298,43 @@ class OpenAIToClaudeConverter {
    * 提取系统消息
    */
   _extractSystemMessage(messages) {
-    const systemMessages = messages.filter((msg) => msg.role === 'system')
+    return this._extractSystemMessageWithCache(messages).text
+  }
+
+  _extractSystemMessageWithCache(messages) {
+    const systemMessages = (messages || []).filter((msg) => msg && msg.role === 'system')
     if (systemMessages.length === 0) {
-      return null
+      return { text: null, blocks: [], hasCacheControl: false }
     }
 
-    // 合并所有系统消息
-    return systemMessages.map((msg) => msg.content).join('\n\n')
+    const blocks = []
+    let hasCacheControl = false
+    for (const msg of systemMessages) {
+      if (typeof msg.content === 'string') {
+        const block = attachCacheControl({ type: 'text', text: msg.content }, msg.cache_control)
+        if (block.cache_control) {
+          hasCacheControl = true
+        }
+        blocks.push(block)
+      } else if (Array.isArray(msg.content)) {
+        for (const item of msg.content) {
+          if (item && item.type === 'text' && typeof item.text === 'string') {
+            const block = attachCacheControl({ type: 'text', text: item.text }, item.cache_control)
+            if (block.cache_control) {
+              hasCacheControl = true
+            }
+            blocks.push(block)
+          }
+        }
+        if (msg.cache_control && blocks.length > 0 && !blocks.at(-1).cache_control) {
+          attachCacheControl(blocks.at(-1), msg.cache_control)
+          hasCacheControl = true
+        }
+      }
+    }
+
+    const text = blocks.map((block) => block.text).join('\n\n')
+    return { text: text || null, blocks, hasCacheControl }
   }
 
   /**
@@ -304,13 +357,17 @@ class OpenAIToClaudeConverter {
 
       // 转换消息内容
       const { content: rawContent } = msg
+      const msgCacheControl = normalizeCacheControl(msg.cache_control)
       let content
 
       if (typeof rawContent === 'string') {
-        content = rawContent
+        content = msgCacheControl ? [{ type: 'text', text: rawContent, cache_control: msgCacheControl }] : rawContent
       } else if (Array.isArray(rawContent)) {
         // 处理多模态内容
         content = this._convertMultimodalContent(rawContent)
+        if (msgCacheControl && content.length > 0 && !content.at(-1)?.cache_control) {
+          attachCacheControl(content.at(-1), msgCacheControl)
+        }
       } else if (rawContent === null || rawContent === undefined) {
         content = []
       } else {
@@ -367,11 +424,14 @@ class OpenAIToClaudeConverter {
       if (msg.role === 'tool') {
         claudeMsg.role = 'user'
         claudeMsg.content = [
-          {
-            type: 'tool_result',
-            tool_use_id: msg.tool_call_id,
-            content: msg.content,
-          },
+          attachCacheControl(
+            {
+              type: 'tool_result',
+              tool_use_id: msg.tool_call_id,
+              content: msg.content,
+            },
+            msg.cache_control,
+          ),
         ]
       }
 
@@ -387,10 +447,13 @@ class OpenAIToClaudeConverter {
   _convertMultimodalContent(content) {
     return content.map((item) => {
       if (item.type === 'text') {
-        return {
-          type: 'text',
-          text: item.text,
-        }
+        return attachCacheControl(
+          {
+            type: 'text',
+            text: item.text,
+          },
+          item.cache_control,
+        )
       } else if (item.type === 'image_url') {
         const imageUrl = item.image_url.url
 
@@ -402,35 +465,44 @@ class OpenAIToClaudeConverter {
             const mediaType = matches[1] // e.g., 'image/jpeg', 'image/png'
             const base64Data = matches[2]
 
-            return {
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: mediaType,
-                data: base64Data,
+            return attachCacheControl(
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: mediaType,
+                  data: base64Data,
+                },
               },
-            }
+              item.cache_control,
+            )
           } else {
             // 如果格式不正确，尝试使用默认处理
             logger.warn('Invalid base64 image format, using default parsing')
-            return {
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: 'image/jpeg',
-                data: imageUrl.split(',')[1] || '',
+            return attachCacheControl(
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: 'image/jpeg',
+                  data: imageUrl.split(',')[1] || '',
+                },
               },
-            }
+              item.cache_control,
+            )
           }
         } else {
           // 官方 Messages 支持 url source；优先透传 URL，避免无脑拒绝
-          return {
-            type: 'image',
-            source: {
-              type: 'url',
-              url: imageUrl,
+          return attachCacheControl(
+            {
+              type: 'image',
+              source: {
+                type: 'url',
+                url: imageUrl,
+              },
             },
-          }
+            item.cache_control,
+          )
         }
       }
       return item
@@ -443,12 +515,15 @@ class OpenAIToClaudeConverter {
   _convertTools(tools) {
     return tools.map((tool) => {
       if (tool.type === 'function') {
-        return {
-          name: tool.function.name,
-          description: tool.function.description,
-          input_schema: tool.function.parameters,
-          ...(tool.function.strict === true && { strict: true }),
-        }
+        return attachCacheControl(
+          {
+            name: tool.function.name,
+            description: tool.function.description,
+            input_schema: tool.function.parameters,
+            ...(tool.function.strict === true && { strict: true }),
+          },
+          tool.cache_control || tool.function.cache_control,
+        )
       }
       return tool
     })
@@ -641,10 +716,21 @@ class OpenAIToClaudeConverter {
       } else if (event.content_block.type === 'redacted_thinking') {
         return null
       } else if (event.content_block.type === 'tool_use') {
-        // 开始工具调用
+        // 开始工具调用：按 OpenAI 规范从 0 顺序分配 tool_calls index（不复用 Anthropic content_block.index）
+        if (!streamState.toolIndexByBlock) {
+          streamState.toolIndexByBlock = new Map()
+          streamState.nextToolIndex = 0
+        }
+        const blockIdx = event.index ?? 0
+        let toolIndex = streamState.toolIndexByBlock.get(blockIdx)
+        if (toolIndex === undefined) {
+          toolIndex = streamState.nextToolIndex
+          streamState.nextToolIndex += 1
+          streamState.toolIndexByBlock.set(blockIdx, toolIndex)
+        }
         baseChunk.choices[0].delta.tool_calls = [
           {
-            index: event.index || 0,
+            index: toolIndex,
             id: event.content_block.id,
             type: 'function',
             function: {
@@ -664,9 +750,11 @@ class OpenAIToClaudeConverter {
         baseChunk.choices[0].delta.thinking_signature = event.delta.signature || ''
       } else if (event.delta.type === 'input_json_delta') {
         // 工具调用参数的增量更新
+        const blockIdx = event.index ?? 0
+        const toolIndex = streamState.toolIndexByBlock?.get(blockIdx) ?? blockIdx
         baseChunk.choices[0].delta.tool_calls = [
           {
-            index: event.index || 0,
+            index: toolIndex,
             function: {
               arguments: event.delta.partial_json || '',
             },

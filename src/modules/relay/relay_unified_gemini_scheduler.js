@@ -90,7 +90,13 @@ class UnifiedGeminiScheduler {
   // 统一调度Gemini账号
   async selectAccountForApiKey(apiKeyData, sessionHash = null, requestedModel = null, options = {}) {
     assertModelAccess(apiKeyData, requestedModel)
-    const { allowApiAccounts = false, oauthProvider = null, preferApiAccounts = false, pinnedAccountId = null } = options
+    const {
+      allowApiAccounts = false,
+      oauthProvider = null,
+      preferApiAccounts = false,
+      pinnedAccountId = null,
+      excludedAccountIds = null,
+    } = options
     const assertPinned = (id) => {
       if (pinnedAccountId && id !== pinnedAccountId) throw Object.assign(new Error('The original interaction account is outside the current binding'), { statusCode: 503, code: 'interaction_account_unavailable' })
     }
@@ -107,13 +113,15 @@ class UnifiedGeminiScheduler {
             allowApiAccounts,
             preferApiAccounts,
             pinnedAccountId,
-            oauthProvider: normalizedOauthProvider ?? normalizeOauthProvider(route.provider)
+            excludedAccountIds,
+            oauthProvider: normalizedOauthProvider ?? normalizeOauthProvider(route.provider),
           })
         }
         const target = await getRouteAccount(route.provider, route.binding)
         if (target) assertPinned(target.accountId)
         if (
           !target ||
+          excludedAccountIds?.has(target.accountId) ||
           (target.accountType === 'gemini-api' && !allowApiAccounts) ||
           !(await this._isAccountAvailable(target.accountId, target.accountType)) ||
           !this._isGeminiModelSupported(target.account, requestedModel)
@@ -162,7 +170,13 @@ class UnifiedGeminiScheduler {
         else if (apiKeyData.geminiAccountId.startsWith('group:')) {
           const groupId = apiKeyData.geminiAccountId.replace('group:', '')
           logger.debug(`API key ${apiKeyData.name} is bound to group ${groupId}, selecting from group`)
-          return await this.selectAccountFromGroup(groupId, sessionHash, requestedModel, apiKeyData, { allowApiAccounts, preferApiAccounts, pinnedAccountId, oauthProvider: normalizedOauthProvider })
+          return await this.selectAccountFromGroup(groupId, sessionHash, requestedModel, apiKeyData, {
+            allowApiAccounts,
+            preferApiAccounts,
+            pinnedAccountId,
+            excludedAccountIds,
+            oauthProvider: normalizedOauthProvider,
+          })
         }
         // 普通 Gemini OAuth 专属账户
         else {
@@ -174,6 +188,7 @@ class UnifiedGeminiScheduler {
           // [人工决策-2026-06-02 23:30:05] 专属绑定走 _isAccountAvailable(硬门 + 开关绕过上游错误) + 模型 + oauthProvider 校验
           const usable =
             !!boundAccount &&
+            !excludedAccountIds?.has(boundAccount.id) &&
             !providerMismatch &&
             (await this._isAccountAvailable(apiKeyData.geminiAccountId, 'gemini')) &&
             this._isGeminiModelSupported(boundAccount, requestedModel)
@@ -201,7 +216,7 @@ class UnifiedGeminiScheduler {
       // 如果有会话哈希，检查是否有已映射的账户
       if (sessionHash) {
         const mappedAccount = await this._getSessionMapping(sessionHash, normalizedOauthProvider)
-        if (mappedAccount) {
+        if (mappedAccount && !excludedAccountIds?.has(mappedAccount.accountId)) {
           // 验证映射的账户是否仍然可用
           const isAvailable = await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType)
           if (isAvailable) {
@@ -226,11 +241,15 @@ class UnifiedGeminiScheduler {
 
       // 获取所有可用账户
       const availableAccounts = await this._getAllAvailableAccounts(apiKeyData, requestedModel, {
+        excludedAccountIds,
         allowApiAccounts,
         oauthProvider: normalizedOauthProvider,
       })
 
-      const eligible = pinnedAccountId ? availableAccounts.filter((account) => account.accountId === pinnedAccountId) : availableAccounts
+      const eligible = availableAccounts.filter(
+        (account) =>
+          (!pinnedAccountId || account.accountId === pinnedAccountId) && !excludedAccountIds?.has(account.accountId),
+      )
       if (eligible.length === 0) {
         // 提供更详细的错误信息
         if (requestedModel) {
@@ -320,7 +339,10 @@ class UnifiedGeminiScheduler {
         )
       }
       // 普通 Gemini OAuth 账户
-      else if (!apiKeyData.geminiAccountId.startsWith('group:')) {
+      else if (
+        !apiKeyData.geminiAccountId.startsWith('group:') &&
+        !options.excludedAccountIds?.has(apiKeyData.geminiAccountId)
+      ) {
         const boundAccount = await geminiAccountService.getAccount(apiKeyData.geminiAccountId)
         const providerMismatch =
           !!boundAccount &&
@@ -735,10 +757,14 @@ class UnifiedGeminiScheduler {
 
   // 从分组中选择账户（支持 Gemini OAuth 和 Gemini API 两种账户类型）
   async selectAccountFromGroup(groupId, sessionHash = null, requestedModel = null, holdTarget = null, routeOptions = {}) {
+    const restrictProvider = holdTarget?._relayRoute || routeOptions.excludedAccountIds
     const routeMemberAllowed = (account, accountType) => {
-      if (!holdTarget?._relayRoute) {return true}
-      if (!account) {return false}
-      if (accountType === 'gemini-api') {return routeOptions.allowApiAccounts === true && routeOptions.oauthProvider !== OAUTH_PROVIDER_ANTIGRAVITY}
+      if (!account) {
+        return false
+      }
+      if (accountType === 'gemini-api') {
+        return routeOptions.allowApiAccounts === true && routeOptions.oauthProvider !== OAUTH_PROVIDER_ANTIGRAVITY
+      }
       return normalizeOauthProvider(account.oauthProvider) === routeOptions.oauthProvider
     }
     let releaseGroupCostHoldOnce = null
@@ -755,41 +781,33 @@ class UnifiedGeminiScheduler {
 
       logger.debug(`Selecting account from Gemini group: ${group.name} (${group.platform})`)
 
-      let groupCostHoldReleased = false
-      releaseGroupCostHoldOnce = async () => {
-        if (groupCostHoldReleased) {
-          return
-        }
-        groupCostHoldReleased = true
-        if (holdTarget && holdTarget.groupCostHoldGroupId === groupId) {
-          holdTarget.groupCostHoldGroupId = null
-        }
-        if (holdTarget && holdTarget.groupCostHoldMeta && holdTarget.groupCostHoldMeta.groupId === groupId) {
-          holdTarget.groupCostHoldMeta = null
-        }
-        try {
-          await groupPolicy.releaseGroupCostHolds(groupId)
-        } catch (error) {
-          console.error(error)
-        }
-      }
-      await groupPolicy.assertGroupRequestAllowed(group, { requestedModel, holdTarget })
+      const holdGuard =
+        typeof groupPolicy.createGroupHoldGuard === 'function'
+          ? groupPolicy.createGroupHoldGuard(groupId, holdTarget)
+          : { bindFromResult: () => {}, release: async () => {} }
+      releaseGroupCostHoldOnce = holdGuard.release
+      const admission = await groupPolicy.assertGroupRequestAllowed(group, { requestedModel, holdTarget })
+      holdGuard.bindFromResult(admission)
 
       // 如果有会话哈希，检查是否有已映射的账户
       if (sessionHash) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
-        if (mappedAccount) {
+        if (mappedAccount && !routeOptions.excludedAccountIds?.has(mappedAccount.accountId)) {
           // 验证映射的账户是否属于这个分组
           const memberIds = await accountGroupService.getGroupMembers(groupId)
           if (memberIds.includes(mappedAccount.accountId)) {
             let routeEligible = true
-            if (holdTarget?._relayRoute) {
-              const mapped = mappedAccount.accountType === 'gemini-api'
-                ? await geminiApiAccountService.getAccount(mappedAccount.accountId)
-                : await geminiAccountService.getAccount(mappedAccount.accountId)
-              routeEligible = routeMemberAllowed(mapped, mappedAccount.accountType) && this._isGeminiModelSupported(mapped, requestedModel)
+            if (restrictProvider) {
+              const mapped =
+                mappedAccount.accountType === 'gemini-api'
+                  ? await geminiApiAccountService.getAccount(mappedAccount.accountId)
+                  : await geminiAccountService.getAccount(mappedAccount.accountId)
+              routeEligible =
+                routeMemberAllowed(mapped, mappedAccount.accountType) &&
+                this._isGeminiModelSupported(mapped, requestedModel)
             }
-            const isAvailable = routeEligible && await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType)
+            const isAvailable =
+              routeEligible && (await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType))
             if (isAvailable) {
               // 智能会话续期（续期 unified 映射键，按配置）
               await this._extendSessionMappingTTL(sessionHash)
@@ -819,7 +837,11 @@ class UnifiedGeminiScheduler {
       const availableAccounts = []
 
       // 获取所有成员账户的详细信息（支持 Gemini OAuth 和 Gemini API 两种类型）
+      const excluded = routeOptions.excludedAccountIds
       for (const memberId of memberIds) {
+        if (excluded?.has(memberId)) {
+          continue
+        }
         // 首先尝试从 Gemini OAuth 账户服务获取
         let account = await geminiAccountService.getAccount(memberId)
         let accountType = 'gemini'
@@ -835,7 +857,9 @@ class UnifiedGeminiScheduler {
           continue
         }
         if (routeOptions.pinnedAccountId && account.id !== routeOptions.pinnedAccountId) continue
-        if (!routeMemberAllowed(account, accountType)) {continue}
+        if (restrictProvider && !routeMemberAllowed(account, accountType)) {
+          continue
+        }
 
         // [人工决策-2026-06-03 14:51:27] 分组成员统一委托 _isAccountAvailable(硬门+开关绕过上游错误,含 token 失效硬门) + 模型,
         // 与共享/复检同一判定,不再内联手抄

@@ -181,6 +181,14 @@ test.each([false, true])(
   async (fails) => {
     const res = makeResponse()
     const { req } = res
+    req.releaseGroupCostHold = jest.fn()
+    res.once('close', () => {
+      if (req._crsDrainForUsage) {
+        req._crsGroupHoldReleaseDeferred = true
+      } else {
+        req.releaseGroupCostHold()
+      }
+    })
     Object.assign(req, { method: 'POST', url: '/v1/messages', headers: { 'content-length': '2' } })
     const budget = createRequestResourceBudget({ maxRequests: 1, maxBodyBytes: 64, maxInflightBodyBytes: 64 })
     budget.middleware(req, res, () => {})
@@ -223,8 +231,10 @@ test.each([false, true])(
     res.destroyed = true
     res.emit('close')
     expect(budget.status()).toMatchObject({ activeRequests: 1, activeBodyBytes: 2 })
+    expect(req.releaseGroupCostHold).not.toHaveBeenCalled()
     settle()
     await settled
+    expect(req.releaseGroupCostHold).toHaveBeenCalledTimes(1)
     expect(budget.status()).toMatchObject({ activeRequests: 0, activeBodyBytes: 0 })
   },
 )

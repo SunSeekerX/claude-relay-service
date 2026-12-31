@@ -290,15 +290,19 @@
               请按照以下步骤完成 {{ platform === 'gemini-antigravity' ? 'Antigravity' : 'Gemini' }} 账户的授权：
             </p>
 
-            <!-- 授权来源显示（由平台类型决定） -->
-            <div class="mb-4">
-              <p class="text-sm text-green-800 dark:text-green-300">
-                <i class="i-lucide-info mr-1"></i>
-                授权类型：<span class="font-semibold">{{
-                  platform === 'gemini-antigravity' ? 'Antigravity OAuth' : 'Gemini CLI OAuth'
-                }}</span>
-              </p>
+            <div v-if="platform === 'gemini-antigravity'" class="mb-4">
+              <p class="mb-2 text-sm font-medium">授权类型</p>
+              <CuteOptionCards
+                v-model="antigravityAuth"
+                :columns="3"
+                :disabled="loading || exchanging"
+                :options="antigravityAuthOptions"
+              />
             </div>
+            <p v-else class="mb-4 text-sm text-green-800 dark:text-green-300">
+              <i class="i-lucide-info mr-1"></i>
+              授权类型：<span class="font-semibold">Gemini CLI OAuth</span>
+            </p>
 
             <div class="space-y-4">
               <!-- 步骤1: 生成授权链接 -->
@@ -974,7 +978,18 @@ const exchanging = ref(false)
 const authUrl = ref('')
 const authCode = ref('')
 const copied = ref(false)
-// oauthProvider is now derived from platform prop
+const antigravityAuth = ref('legacy')
+const antigravityAuthOptions = [
+  { value: 'legacy', label: '传统授权' },
+  { value: 'consumer', label: 'Unified 个人版' },
+  { value: 'business', label: 'Unified 企业版' }
+]
+watch(antigravityAuth, () => {
+  authUrl.value = ''
+  authCode.value = ''
+  sessionId.value = ''
+  copied.value = false
+})
 const geminiOauthProvider = computed(() => {
   if (props.platform === 'gemini-antigravity') {
     return 'antigravity'
@@ -1228,7 +1243,10 @@ const generateAuthUrl = async () => {
     } else if (props.platform === 'gemini' || props.platform === 'gemini-antigravity') {
       const result = await accountsStore.generateGeminiAuthUrl({
         ...proxyConfig,
-        oauthProvider: geminiOauthProvider.value
+        oauthProvider: geminiOauthProvider.value,
+        ...(props.platform === 'gemini-antigravity' && antigravityAuth.value !== 'legacy'
+          ? { oauthClient: 'unified', accountTrack: antigravityAuth.value }
+          : {})
       })
       authUrl.value = result.authUrl
       sessionId.value = result.sessionId

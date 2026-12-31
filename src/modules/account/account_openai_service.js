@@ -16,10 +16,85 @@ import crypto from 'node:crypto'
 export const encryptor = createEncryptor('openai-account-salt')
 const { encrypt, decrypt } = encryptor
 
+// 刷新后 expiresAt 未明显延长（如 30 天会话尾部 96 小时封顶期）的内存退避冷却表
+const proactiveRefreshCooldowns = new Map()
+const REFRESH_MIN_EXTENSION_MS = 5 * 60 * 1000
+const PROACTIVE_REFRESH_COOLDOWN_MAX_MS = 6 * 60 * 60 * 1000
+
+const computeProactiveRefreshCooldownMs = (prevExpiryMs, nextExpiryMs, nowMs = Date.now()) => {
+  if (!Number.isFinite(prevExpiryMs) || !Number.isFinite(nextExpiryMs)) {
+    return 0
+  }
+  const remainingMs = nextExpiryMs - nowMs
+  if (remainingMs <= 0) {
+    return 0
+  }
+  if (nextExpiryMs - prevExpiryMs >= REFRESH_MIN_EXTENSION_MS) {
+    return 0
+  }
+  return Math.min(PROACTIVE_REFRESH_COOLDOWN_MAX_MS, Math.floor(remainingMs / 2))
+}
+
+export const getProactiveRefreshCooldownUntil = (accountId, nowMs = Date.now()) => {
+  if (!accountId) {
+    return null
+  }
+  const until = proactiveRefreshCooldowns.get(accountId)
+  if (!until) {
+    return null
+  }
+  if (until <= nowMs) {
+    proactiveRefreshCooldowns.delete(accountId)
+    return null
+  }
+  return until
+}
+
+export const isProactiveRefreshInCooldown = (accountId, nowMs = Date.now()) =>
+  getProactiveRefreshCooldownUntil(accountId, nowMs) !== null
+
+export const clearProactiveRefreshCooldown = (accountId) => {
+  if (accountId) {
+    proactiveRefreshCooldowns.delete(accountId)
+  }
+}
+
+export const shouldProactivelyRefreshToken = (account, refreshAheadMs = 24 * 60 * 60 * 1000, nowMs = Date.now()) => {
+  if (!account) {
+    return false
+  }
+  if (account.hasRefreshToken === false) {
+    return false
+  }
+  const hasRefreshToken =
+    typeof account.refreshToken === 'string' ? account.refreshToken.trim().length > 0 : Boolean(account.hasRefreshToken)
+  if (!hasRefreshToken) {
+    return false
+  }
+  if (isProactiveRefreshInCooldown(account.id, nowMs)) {
+    return false
+  }
+  const tokenExpiry = Object.hasOwn(account, 'tokenExpiresAt') ? account.tokenExpiresAt : account.expiresAt
+  if (!tokenExpiry) {
+    return false
+  }
+  const expiryMs = Date.parse(tokenExpiry)
+  if (Number.isNaN(expiryMs)) {
+    return false
+  }
+  return expiryMs - nowMs <= refreshAheadMs
+}
+
 // 定期清理过期缓存（每10分钟，仅清理 TTL 过期项避免整表清空引起解密风暴）
 setInterval(
   () => {
     encryptor.cleanupCache()
+    const now = Date.now()
+    for (const [id, until] of proactiveRefreshCooldowns.entries()) {
+      if (until <= now) {
+        proactiveRefreshCooldowns.delete(id)
+      }
+    }
     logger.info('OpenAI decrypt cache cleanup completed', encryptor.getStats())
   },
   10 * 60 * 1000,
@@ -269,7 +344,8 @@ const isSubscriptionExpired = (account) => {
 }
 
 // 刷新账户的 access token（带分布式锁）
-export const refreshAccountToken = async (accountId) => {
+export const refreshAccountToken = async (accountId, options = {}) => {
+  const proactive = options?.proactive === true
   let lockAcquired = false
   let account = null
   let accountName = accountId
@@ -284,12 +360,23 @@ export const refreshAccountToken = async (accountId) => {
 
     // 检查是否有 refresh token
     // account.refreshToken 在 getAccount 中已经被解密了，直接使用即可
-    const refreshToken = account.refreshToken || null
+    const refreshToken =
+      typeof account.refreshToken === 'string' && account.refreshToken.trim() ? account.refreshToken.trim() : null
 
     if (!refreshToken) {
       tokenRefreshLogger.logRefreshSkipped(accountId, accountName, 'openai', 'No refresh token available')
+      if (proactive) {
+        return null
+      }
       throw new Error('No refresh token available')
     }
+
+    if (proactive && !isTokenExpired(account) && isProactiveRefreshInCooldown(accountId)) {
+      tokenRefreshLogger.logRefreshSkipped(accountId, accountName, 'openai', 'proactive_refresh_cooldown')
+      return null
+    }
+
+    const prevExpiryMs = account.expiresAt ? Date.parse(account.expiresAt) : Number.NaN
 
     // 尝试获取分布式锁
     lockAcquired = await tokenRefreshService.acquireRefreshLock(accountId, 'openai')
@@ -398,6 +485,18 @@ export const refreshAccountToken = async (accountId) => {
     // 更新账户信息
     await updateAccount(accountId, updates)
 
+    const nowMs = Date.now()
+    const nextExpiryMs = Number(newTokens.expiry_date)
+    const cooldownMs = computeProactiveRefreshCooldownMs(prevExpiryMs, nextExpiryMs, nowMs)
+    if (cooldownMs > 0) {
+      proactiveRefreshCooldowns.set(accountId, nowMs + cooldownMs)
+      logger.warn(
+        `OpenAI token refresh did not noticeably extend expiresAt for account ${accountName} (${accountId}); cooling down proactive refresh for ${Math.round(cooldownMs / 1000)}s`,
+      )
+    } else {
+      proactiveRefreshCooldowns.delete(accountId)
+    }
+
     tokenRefreshLogger.logRefreshSuccess(accountId, accountName, 'openai', newTokens) // 传入完整的 newTokens 对象
     return newTokens
   } catch (error) {
@@ -428,6 +527,8 @@ export const refreshAccountToken = async (accountId) => {
     }
   }
 }
+
+export const proactiveRefreshAccountToken = async (accountId) => refreshAccountToken(accountId, { proactive: true })
 
 // 创建账户
 export const createAccount = async (accountData) => {
@@ -580,6 +681,7 @@ export const updateAccount = async (accountId, updates) => {
   }
   if (updates.refreshToken && updates.refreshToken.trim()) {
     updates.refreshToken = encrypt(updates.refreshToken)
+    proactiveRefreshCooldowns.delete(accountId)
   }
   if (updates.email) {
     updates.email = encrypt(updates.email)
@@ -677,6 +779,7 @@ export const deleteAccount = async (accountId) => {
     await pipeline.exec()
   }
 
+  proactiveRefreshCooldowns.delete(accountId)
   logger.info(`Deleted OpenAI account: ${accountId}`)
   return true
 }

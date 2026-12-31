@@ -2,6 +2,7 @@ import { apiKeyService } from '../apikey/apikey_service.js'
 import { grokAccountService } from '../account/account_grok_service.js'
 import { logger } from '../../common/logger.js'
 import { requestDetailService } from './relay_request_detail_service.js'
+import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import {
   buildTokenUsagePayload,
   createRequestDetailMeta,
@@ -33,13 +34,22 @@ export const recordGrokSpeechUsage = async (req, keyData, account, data, streami
       result: { ...meta, model, errorCode: meta.errorCode ?? 'upstream_usage_missing' },
     })
   }
-  return apiKeyService.recordUsage(
+  const normalized = normalizeOpenAITokenUsage(usage ?? {})
+  const settlement = await apiKeyService.recordUsage(
     keyData.id,
-    buildTokenUsagePayload({ ...normalizeOpenAITokenUsage(usage ?? {}), rawUsage: usage }),
+    buildTokenUsagePayload({ ...normalized, rawUsage: usage }),
     model,
     account.id,
     'grok',
     null,
     meta,
   )
+  if (settlement && !settlement.duplicate && req?.rateLimitInfo) {
+    await updateRateLimitCounters(req.rateLimitInfo, normalized, model, keyData.id, 'grok', settlement).catch(
+      (error) => {
+        logger.error('Failed to update Grok speech rate limit counters', { error, accountId: account.id })
+      },
+    )
+  }
+  return settlement
 }

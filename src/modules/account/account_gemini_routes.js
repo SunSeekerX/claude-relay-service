@@ -43,7 +43,10 @@ router.post(
   '/generate-auth-url',
   authenticateAdmin,
   asyncRoute('Failed to generate Gemini auth URL', async (req) => {
-    const { state, proxy, oauthProvider, proxyGroupId, proxyId } = parseObjectBody(req.body, '生成Gemini授权URL')
+    const { state, proxy, oauthProvider, oauthClient, accountTrack, proxyGroupId, proxyId } = parseObjectBody(
+      req.body,
+      '生成Gemini授权URL',
+    )
     // 账户绑代理池时授权请求也走池代理（未绑池回退静态 proxy）
     const effectiveProxy = proxyResolver.resolveAuthProxy(
       { proxyGroupId, proxyId, platform: 'gemini' },
@@ -52,6 +55,7 @@ router.post(
     )
 
     const redirectUri = getDefaultRedirectUri(oauthProvider)
+    const accountMeta = oauthClient || accountTrack ? { oauthClient, accountTrack } : null
 
     logger.info(`Generating Gemini OAuth URL with redirect_uri: ${redirectUri}`)
 
@@ -61,9 +65,9 @@ router.post(
       codeVerifier,
       redirectUri: finalRedirectUri,
       oauthProvider: resolvedOauthProvider,
-    } = await geminiAccountService.generateAuthUrl(state, redirectUri, effectiveProxy, oauthProvider)
+    } = await geminiAccountService.generateAuthUrl(state, redirectUri, effectiveProxy, oauthProvider, accountMeta)
 
-    // 创建 OAuth 会话，包含 codeVerifier 和代理配置
+    // 创建 OAuth 会话，包含 codeVerifier、代理配置与 Unified OAuth 元数据
     const sessionId = authState
     await redis.setOAuthSession(sessionId, {
       state: authState,
@@ -73,6 +77,8 @@ router.post(
       proxy: effectiveProxy, // 保存已解析代理（池或静态）
       proxyBound: !!(proxyGroupId || proxyId), // 代理来源是否池绑定，供 exchange 一致性校验
       oauthProvider: resolvedOauthProvider,
+      ...(oauthClient ? { oauthClient } : {}),
+      ...(accountTrack ? { accountTrack } : {}),
       createdAt: new Date().toISOString(),
     })
 
@@ -81,6 +87,8 @@ router.post(
       authUrl,
       sessionId,
       oauthProvider: resolvedOauthProvider,
+      ...(oauthClient ? { oauthClient } : {}),
+      ...(accountTrack ? { accountTrack } : {}),
     }
   }),
 )
@@ -90,7 +98,7 @@ router.post(
   '/exchange-code',
   authenticateAdmin,
   asyncRoute('Failed to exchange Gemini authorization code', async (req) => {
-    const { code, sessionId, oauthProvider } = parseObjectBody(req.body, 'Gemini授权码交换')
+    const { code, sessionId, oauthProvider, oauthClient, accountTrack } = parseObjectBody(req.body, 'Gemini授权码交换')
     let resolvedOauthProvider = oauthProvider
 
     if (!code) {
@@ -114,7 +122,15 @@ router.post(
       codeVerifier,
       proxy: proxyConfig,
       oauthProvider: sessionOauthProvider,
+      oauthClient: sessionOauthClient,
+      accountTrack: sessionAccountTrack,
     } = sessionData
+    const resolvedOauthClient = oauthClient || sessionOauthClient || null
+    const resolvedAccountTrack = accountTrack || sessionAccountTrack || null
+    const accountMeta =
+      resolvedOauthClient || resolvedAccountTrack
+        ? { oauthClient: resolvedOauthClient, accountTrack: resolvedAccountTrack }
+        : null
     const redirectUri = sessionRedirectUri || getDefaultRedirectUri(resolvedOauthProvider)
     // 一致性校验：会话来源为池绑定但无已解析代理，拒绝（不允许授权直连暴露真实出口）
     if (sessionData.proxyBound && !proxyConfig) {
@@ -136,6 +152,7 @@ router.post(
       codeVerifier,
       proxyConfig, // 传递代理配置
       resolvedOauthProvider,
+      accountMeta,
     )
 
     // 清理 OAuth 会话
@@ -144,7 +161,12 @@ router.post(
     }
 
     logger.success('Successfully exchanged Gemini authorization code')
-    return { tokens, oauthProvider: resolvedOauthProvider }
+    return {
+      tokens,
+      oauthProvider: resolvedOauthProvider,
+      ...(resolvedOauthClient ? { oauthClient: resolvedOauthClient } : {}),
+      ...(resolvedAccountTrack ? { accountTrack: resolvedAccountTrack } : {}),
+    }
   }),
 )
 

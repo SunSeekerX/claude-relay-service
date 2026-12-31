@@ -17,7 +17,7 @@ const { rejectResponsesBackground } = await import('../src/modules/relay/relay_r
 const astra = 'gpt-6.3-astra'
 test('the shared default client is compatible with every bundled model and keeps real client headers', () => {
   const version = CODEX_CLI_VERSION.split('.').map(Number)
-  expect(CODEX_USER_AGENT).toBe('codex_cli_rs/0.177.3')
+  expect(CODEX_USER_AGENT).toBe('codex_cli_rs/0.180.0')
   for (const item of catalog.models) {
     if (!item.minimal_client_version) {
       continue
@@ -40,7 +40,7 @@ test('Codex catalog preserves the seven client choices without inventing wire ef
   expect(models).toHaveLength(4)
   const entry = models.find((m) => m.slug === astra)
   expect(entry).toMatchObject({
-    default_reasoning_level: 'medium',
+    default_reasoning_level: 'low',
     multi_agent_reasoning_effort: 'xhigh',
     input_modalities: ['text', 'image', 'audio'],
     supports_reasoning_effort_updates: true,

@@ -2,6 +2,23 @@ import { getRequestTimings } from '../../common/request_timing.js'
 import { logger } from '../../common/logger.js'
 import { requestDetailService } from './relay_request_detail_service.js'
 
+// 客户端断开后继续读取上游用量，结算完成前保留当前请求的分组预占。
+export const retainClaudeStreamResources = (req) => {
+  if (!req) {
+    return
+  }
+  const release = req._crsRetainRequestResources?.()
+  req._crsDrainForUsage = true
+  return () => {
+    req._crsDrainForUsage = false
+    if (req._crsGroupHoldReleaseDeferred) {
+      req._crsGroupHoldReleaseDeferred = false
+      req.releaseGroupCostHold()
+    }
+    release?.()
+  }
+}
+
 export const createClaudeStreamFinalizer = ({ state, usageCallback, clientRequest, accountId, accountType }) => {
   let finalized = null
   return (transportError = null) => {

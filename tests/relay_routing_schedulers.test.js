@@ -142,6 +142,27 @@ describe.each(schedulers)('%s named target selection', (provider, scheduler, acc
   })
 })
 
+test('Antigravity quota failover stays in the bound group and excludes the old account and other providers', async () => {
+  group.platform = 'antigravity'
+  group.members = ['failed', 'foreign', 'backup']
+  for (const id of group.members) {
+    oauthAccounts.set(id, {
+      id,
+      oauthProvider: id === 'foreign' ? 'gemini-cli' : 'antigravity',
+      priority: id === 'backup' ? 50 : 1
+    })
+  }
+  const available = jest.spyOn(unifiedGeminiScheduler, '_isAccountAvailable').mockResolvedValue(true)
+  const result = await unifiedGeminiScheduler.selectAccountForApiKey(
+    { id: 'key1', geminiAccountId: 'group:group1' },
+    null,
+    'gemini-fixture',
+    { oauthProvider: 'antigravity', excludedAccountIds: new Set(['failed']) }
+  )
+  expect(result.accountId).toBe('backup')
+  expect(available.mock.calls).toEqual([['backup', 'gemini']])
+})
+
 test('Gemini Messages group excludes API and foreign-provider accounts, including an old API sticky binding', async () => {
   apiAccounts.set('api-member', { id: 'api-member', supportedModels: [] })
   oauthAccounts.set('oauth-member', {

@@ -1,12 +1,15 @@
-export const lastResponsesEffortUpdate = (input) =>
-  Array.isArray(input)
-    ? input.findLast(
-        (item) =>
-          item?.type === 'configuration_update' &&
-          typeof item.reasoning?.effort === 'string' &&
-          item.reasoning.effort.trim(),
-      )?.reasoning.effort
-    : undefined
+export const lastResponsesEffortUpdate = (input) => {
+  if (!Array.isArray(input)) {
+    return undefined
+  }
+  const matched = input.findLast(
+    (item) =>
+      item?.type === 'configuration_update' &&
+      typeof item.reasoning?.effort === 'string' &&
+      item.reasoning.effort.trim().length > 0,
+  )
+  return matched ? matched.reasoning.effort.trim() : undefined
+}
 
 export const rejectResponsesBackground = (body) => {
   // DEC_20261212_170501 Responses 后台生成在可持续跟踪和结算之前明确拒绝。
@@ -37,12 +40,9 @@ export const resolveResponsesConfiguration = (source) => {
       return true
     }
     if (item.reasoning !== undefined) {
-      const effort = item.reasoning?.effort
-      if (
-        !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'disabled'].includes(
-          effort,
-        )
-      ) {
+      const rawEffort = item.reasoning?.effort
+      const effort = typeof rawEffort === 'string' ? rawEffort.trim() : ''
+      if (!effort) {
         throw Object.assign(new Error('Unsupported configuration_update reasoning effort'), {
           statusCode: 400,
           code: 'unsupported_parameter',

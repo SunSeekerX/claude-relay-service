@@ -32,7 +32,13 @@ import { isNonProtocolUpstreamBody } from './relay_upstream_protocol_guard.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { readAudioResponse } from './relay_audio_response.js'
 import { isResponsesRateLimitError } from './relay_responses_stream_state.js'
-import { forwardOpenAIStream, readOpenAIJson, recordOpenAIUsage } from './relay_openai_response.js'
+import {
+  forwardOpenAIStream,
+  readOpenAIJson,
+  recordOpenAIUsage,
+  releaseLargeRequestBody,
+} from './relay_openai_response.js'
+import { canRetryOpenAIRequest, getOpenAIHistoryRetryBody } from './relay_openai_account_bound_history.js'
 import {
   buildTokenUsagePayload,
   createRequestDetailMeta,
@@ -47,6 +53,16 @@ const recordAccountUsage = async (req, account, apiKeyId, observation) => {
     const recorded = await recordOpenAIUsage(req, apiKeyId, account.id, 'openai-responses', observation)
     if (!recorded || recorded.settlement?.duplicate) {
       return
+    }
+    if (req.rateLimitInfo) {
+      await updateRateLimitCounters(
+        req.rateLimitInfo,
+        recorded.tokens,
+        observation.model,
+        apiKeyId,
+        'openai-responses',
+        recorded.settlement,
+      )
     }
     await openaiResponsesAccountService.updateAccountUsage(account.id, recorded.totalTokens)
     if (Number(account.dailyQuota) > 0 && recorded.settlement?.realCost > 0) {
@@ -76,7 +92,7 @@ class OpenAIResponsesRelayService {
   }
 
   // 处理请求转发
-  async handleRequest(req, res, account, apiKeyData) {
+  async handleRequest(req, res, account, apiKeyData, options = {}) {
     if (res.destroyed) {
       return
     }
@@ -148,15 +164,20 @@ class OpenAIResponsesRelayService {
         concurrencyAcquired = false
       }
 
+      const isStream = Boolean(req.body?.stream)
+      if (isStream) {
+        // 必须在 res.once('close', releaseGroupCostHoldOnClose) 触发前即置位，防断连时提前释放分组 hold
+        req._crsDrainForUsage = true
+      }
+
       // 监听客户端断开：判据收口在 utils/clientDisconnect
       // 流式：不断开上游（drain 收 response.completed.usage），对齐 sub2api「断连仍记费」
       // 非流式：abort 即可
       detachClientDisconnect = onClientDisconnect(
         res,
         () => {
-          if (req.body?.stream) {
+          if (isStream) {
             req._crsClientGone = true
-            req._crsDrainForUsage = true
             logger.info('OpenAI-Responses client disconnected during stream; draining upstream for usage')
             return
           }
@@ -267,8 +288,14 @@ class OpenAIResponsesRelayService {
         userAgent: headers['User-Agent'] || 'not set',
       })
 
-      // 发送请求
-      const response = await sendResponsesWithToolRecovery({
+      if (req._crsClientGone || res.destroyed || req.aborted) {
+        req._crsDrainForUsage = false
+        detachClientDisconnect()
+        await releaseAccountConcurrency()
+        req.releaseGroupCostHold?.()
+        return
+      }
+      let response = await sendResponsesWithToolRecovery({
         body: outboundBody,
         signal: abortController.signal,
         timeoutMs: requestOptions.timeout,
@@ -283,6 +310,14 @@ class OpenAIResponsesRelayService {
           return result
         },
       })
+
+      if (response.status === 400) {
+        const retryBody = await getOpenAIHistoryRetryBody(req, res, response, requestOptions.data, requestOptions)
+        if (retryBody) {
+          requestOptions.data = retryBody
+          response = await timedUpstreamRequest(req, () => axios(requestOptions))
+        }
+      }
 
       // DEC_20260905_194420 上游响应头挂到 req，供 request detail 落 upstreamRequestId
       if (req && typeof req === 'object') {
@@ -326,17 +361,30 @@ class OpenAIResponsesRelayService {
           )
           .catch(() => {})
 
-        // 返回包装后的限流错误（脱敏 + 协议化，不裸透传上游 body）
+        // 无论是否继续换号，均须清理当前账号并发槽、断连监听与流式 drain 标记
+        req._crsDrainForUsage = false
+        detachClientDisconnect()
+        await releaseAccountConcurrency()
+
         const clientError = buildClientError({
           statusCode: 429,
           protocol: 'openai',
           upstreamBody: errorData,
           retryAfterSeconds: resetsInSeconds,
         })
-        {
-          const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
-          return res.status(clientError.statusCode).json(sanitized.payload)
+        const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
+        if (options.allowFailover && canRetryOpenAIRequest(req, res)) {
+          return {
+            _crsFailover: true,
+            statusCode: clientError.statusCode,
+            body: sanitized.payload,
+          }
         }
+        if (req._crsGroupHoldReleaseDeferred === true) {
+          req._crsGroupHoldReleaseDeferred = false
+          req.releaseGroupCostHold?.()
+        }
+        return res.status(clientError.statusCode).json(sanitized.payload)
       }
 
       // 处理其他错误状态码
@@ -385,6 +433,7 @@ class OpenAIResponsesRelayService {
             ? 'Upstream returned a non-API error body'
             : (extractSafeMessage(errorData) ?? 'upstream error'),
           ...(parseError ? { parseError } : {}),
+          ...(req._crsAccountBoundRetried ? { accountBoundRetried: true } : {}),
         })
 
         if ((nonProtocol || response.status === 401 || response.status >= 500) && account?.id) {
@@ -408,6 +457,7 @@ class OpenAIResponsesRelayService {
         }
 
         // 清理监听器与并发槽
+        req._crsDrainForUsage = false
         detachClientDisconnect()
         await releaseAccountConcurrency()
 
@@ -416,23 +466,41 @@ class OpenAIResponsesRelayService {
           protocol: 'openai',
           upstreamBody: errorData,
         })
-        {
-          const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
-          return res.status(clientError.statusCode).json(sanitized.payload)
+        const sanitized = sanitizeOpenAICapacityShedForClient(clientError.body)
+        if (
+          options.allowFailover === true &&
+          canRetryOpenAIRequest(req, res) &&
+          (nonProtocol || response.status === 401 || response.status >= 500)
+        ) {
+          return {
+            _crsFailover: true,
+            statusCode: clientError.statusCode,
+            body: sanitized.payload,
+          }
         }
+        if (req._crsGroupHoldReleaseDeferred === true) {
+          req._crsGroupHoldReleaseDeferred = false
+          req.releaseGroupCostHold?.()
+        }
+        return res.status(clientError.statusCode).json(sanitized.payload)
       }
 
       // 更新最后使用时间（节流）
       await this._throttledUpdateLastUsedAt(account.id)
 
       // 处理流式响应
-      if (req.body?.stream && response.data && typeof response.data.pipe === 'function') {
+      const responseRequestedModel = req.body?.model
+      if (isStream && response.data && typeof response.data.pipe === 'function') {
+        const isChatProtocol = req.path.endsWith('/chat/completions')
+        if (!isChatProtocol) {
+          releaseLargeRequestBody(req)
+        }
         return await this._handleStreamResponse(
           response,
           res,
           account,
           apiKeyData,
-          req.body?.model,
+          responseRequestedModel,
           detachClientDisconnect,
           req,
           {
@@ -443,11 +511,17 @@ class OpenAIResponsesRelayService {
 
       // 处理非流式响应
       try {
-        return await this._handleNormalResponse(response, res, account, apiKeyData, req.body?.model, req)
+        return await this._handleNormalResponse(response, res, account, apiKeyData, responseRequestedModel, req)
       } finally {
+        req._crsDrainForUsage = false
         await releaseAccountConcurrency()
       }
     } catch (error) {
+      req._crsDrainForUsage = false
+      if (req._crsGroupHoldReleaseDeferred === true) {
+        req._crsGroupHoldReleaseDeferred = false
+        req.releaseGroupCostHold?.()
+      }
       detachClientDisconnect()
       if (concurrencyAcquired && concurrencyRequestId) {
         try {
@@ -493,7 +567,8 @@ class OpenAIResponsesRelayService {
       logger.error('OpenAI-Responses relay error:', summarizeErrorForLog(error))
 
       // 检查是否是网络错误（含 axios 请求超时 ECONNABORTED）
-      if (error.code === 'ECONNREFUSED' || error.code === 'ETIMEDOUT' || error.code === 'ECONNABORTED') {
+      const isNetworkError = ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED'].includes(error.code)
+      if (isNetworkError) {
         if (account?.id) {
           const errorContextNet = upstreamErrorHelper.buildErrorContext({
             url: error.config?.url,
@@ -508,6 +583,14 @@ class OpenAIResponsesRelayService {
           await upstreamErrorHelper
             .markTempUnavailable(account.id, 'openai-responses', 503, null, errorContextNet)
             .catch(() => {})
+        }
+        if (options.allowFailover && canRetryOpenAIRequest(req, res)) {
+          const netErr = buildClientError({ statusCode: 503, protocol: 'openai', upstreamBody: null })
+          return {
+            _crsFailover: true,
+            statusCode: netErr.statusCode,
+            body: sanitizeOpenAICapacityShedForClient(netErr.body).payload,
+          }
         }
       }
 
@@ -623,13 +706,16 @@ class OpenAIResponsesRelayService {
     req,
     concurrencyOptions = null,
   ) {
-    // 设置 SSE 响应头
+    // 设置 SSE 响应头并立即提交，确保阶段二 15s SSE 心跳在长首字思考期间生效
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-cache')
-    res.setHeader('Connection', 'keep-alive')
+    if (!res.getHeader?.('Connection')) {
+      res.setHeader('Connection', 'keep-alive')
+    }
     res.setHeader('X-Accel-Buffering', 'no')
     // 透传上游有用响应头，剥网关指纹
     applyFilteredResponseHeaders(res, response.headers)
+    res.flushHeaders?.()
 
     try {
       const protocol = req.path.endsWith('/chat/completions') ? 'chat' : 'responses'
@@ -908,16 +994,7 @@ class OpenAIResponsesRelayService {
             req.body?.model ||
             'text-embedding-3-small'
           if (promptTokens > 0) {
-            if (req.rateLimitInfo) {
-              await updateRateLimitCounters(
-                req.rateLimitInfo,
-                { input_tokens: promptTokens, output_tokens: 0 },
-                modelName,
-                apiKeyData.id,
-                'openai-responses',
-              )
-            }
-            await apiKeyService.recordUsage(
+            const settlement = await apiKeyService.recordUsage(
               apiKeyData.id,
               buildTokenUsagePayload({
                 inputTokens: promptTokens,
@@ -936,9 +1013,26 @@ class OpenAIResponsesRelayService {
                 statusCode: response.status,
               }),
             )
-            await openaiResponsesAccountService.updateAccountUsage(account.id, promptTokens).catch((error) => {
-              console.error(summarizeErrorForLog(error))
-            })
+            if (!settlement?.duplicate) {
+              if (req.rateLimitInfo) {
+                await updateRateLimitCounters(
+                  req.rateLimitInfo,
+                  { inputTokens: promptTokens, outputTokens: 0 },
+                  modelName,
+                  apiKeyData.id,
+                  'openai-responses',
+                  settlement,
+                )
+              }
+              await openaiResponsesAccountService.updateAccountUsage(account.id, promptTokens).catch((error) => {
+                console.error(summarizeErrorForLog(error))
+              })
+              if (Number(account.dailyQuota) > 0 && settlement?.realCost > 0) {
+                await openaiResponsesAccountService.updateUsageQuota(account.id, settlement.realCost).catch((error) => {
+                  console.error(summarizeErrorForLog(error))
+                })
+              }
+            }
           }
         }
       } catch (error) {
@@ -1171,7 +1265,7 @@ class OpenAIResponsesRelayService {
                   }
                 : null
 
-            await apiKeyService.recordUsage(
+            const settlement = await apiKeyService.recordUsage(
               apiKeyData.id,
               buildTokenUsagePayload({
                 inputTokens,
@@ -1191,6 +1285,26 @@ class OpenAIResponsesRelayService {
                 billingUsage,
               }),
             )
+            if (!settlement?.duplicate) {
+              if (req.rateLimitInfo) {
+                await updateRateLimitCounters(
+                  req.rateLimitInfo,
+                  { inputTokens, outputTokens },
+                  modelName,
+                  apiKeyData.id,
+                  'openai-responses',
+                  settlement,
+                )
+              }
+              await openaiResponsesAccountService
+                .updateAccountUsage(account.id, inputTokens + outputTokens)
+                .catch((error) => console.error(summarizeErrorForLog(error)))
+              if (Number(account.dailyQuota) > 0 && settlement?.realCost > 0) {
+                await openaiResponsesAccountService
+                  .updateUsageQuota(account.id, settlement.realCost)
+                  .catch((error) => console.error(summarizeErrorForLog(error)))
+              }
+            }
           } catch (error) {
             console.error(summarizeErrorForLog(error))
           }
@@ -1213,13 +1327,14 @@ class OpenAIResponsesRelayService {
                 }
               : null
           if (promptTokens > 0 || completionTokens > 0 || billingUsage || isMultipart) {
-            await apiKeyService.recordUsage(
+            const audioModel = req.body?.model || 'whisper-1'
+            const settlement = await apiKeyService.recordUsage(
               apiKeyData.id,
               buildTokenUsagePayload({
                 ...normalized,
                 rawUsage: usage || null,
               }),
-              req.body?.model || 'whisper-1',
+              audioModel,
               account.id,
               'openai-responses',
               null,
@@ -1232,6 +1347,26 @@ class OpenAIResponsesRelayService {
                 billingUsage,
               }),
             )
+            if (!settlement?.duplicate) {
+              if (req.rateLimitInfo) {
+                await updateRateLimitCounters(
+                  req.rateLimitInfo,
+                  normalized,
+                  audioModel,
+                  apiKeyData.id,
+                  'openai-responses',
+                  settlement,
+                )
+              }
+              await openaiResponsesAccountService
+                .updateAccountUsage(account.id, promptTokens + completionTokens)
+                .catch((error) => console.error(summarizeErrorForLog(error)))
+              if (Number(account.dailyQuota) > 0 && settlement?.realCost > 0) {
+                await openaiResponsesAccountService
+                  .updateUsageQuota(account.id, settlement.realCost)
+                  .catch((error) => console.error(summarizeErrorForLog(error)))
+              }
+            }
           }
         } catch (error) {
           console.error(summarizeErrorForLog(error))

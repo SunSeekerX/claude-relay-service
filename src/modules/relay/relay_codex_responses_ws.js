@@ -4,8 +4,8 @@
 
 export const CODEX_RESPONSES_WS_BETA = 'responses_websockets=2026-02-06'
 
-// DEC_20261212_210122 测试、目录同步和无版本请求统一使用 0.177.3，保留真实客户端版本。
-export const CODEX_CLI_VERSION = '0.177.3'
+// DEC_20261212_210122 测试、目录同步和无版本请求统一使用 0.180.0，保留真实客户端版本。
+export const CODEX_CLI_VERSION = '0.180.0'
 export const CODEX_ORIGINATOR = 'codex_cli_rs'
 export const CODEX_USER_AGENT = `${CODEX_ORIGINATOR}/${CODEX_CLI_VERSION}`
 
@@ -18,6 +18,10 @@ const CODEX_WS_PASSTHROUGH_HEADERS = [
   'x-codex-parent-thread-id',
   'x-codex-beta-features',
   'x-codex-installation-id',
+  'x-codex-exclude',
+  'x-codex-exclude-stream-fields',
+  'x-responsesapi-include-timing-metrics',
+  'x-codex-guardian',
 ]
 
 // 是否为 Responses WebSocket 路径（不含 realtime/live）
@@ -36,7 +40,12 @@ export const isResponsesWebSocketPath = (pathname) => {
   }
   if (path === '/responses' || path.endsWith('/responses')) {
     // backend-api/codex/responses 或裸 /responses
-    if (path.includes('/backend-api/codex') || path === '/responses' || path === '/openai/responses' || /^\/(?:openai\/claude|gemini|r\/[^/]+)\/responses$/.test(path)) {
+    if (
+      path.includes('/backend-api/codex') ||
+      path === '/responses' ||
+      path === '/openai/responses' ||
+      /^\/(?:openai\/claude|gemini|r\/[^/]+)\/responses$/.test(path)
+    ) {
       return true
     }
   }

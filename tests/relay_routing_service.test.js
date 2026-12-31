@@ -80,8 +80,19 @@ const {
   getRouteModels,
   resolveKeyModelTestTarget,
 } = await import('../src/modules/relay/relay_routing_service.js')
-const { invalidateExclusiveMemberCache } = await import('../src/modules/account/account_group_policy.js')
+const { invalidateExclusiveMemberCache, assertGroupRequestAllowed } = await import('../src/modules/account/account_group_policy.js')
 const { modelCatalogSignature } = await import('../src/modules/account/account_model_catalog_service.js')
+
+test('a second selection in one request does not consume group RPM twice without a USD cap', async () => {
+  const group = { id: 'group-rpm', rpmLimit: 1 }
+  const holdTarget = {}
+  readonlyClient.incr = jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2)
+  readonlyClient.expire = jest.fn()
+  await assertGroupRequestAllowed(group, { holdTarget })
+  await assertGroupRequestAllowed(group, { holdTarget })
+  expect(readonlyClient.incr).toHaveBeenCalledTimes(1)
+  await expect(assertGroupRequestAllowed(group, { holdTarget: {} })).rejects.toMatchObject({ statusCode: 429 })
+})
 
 beforeEach(() => {
   routes.clear()

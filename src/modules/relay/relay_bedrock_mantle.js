@@ -5,7 +5,7 @@ import { fromEnv } from '@aws-sdk/credential-providers'
 import { config } from '../../../config/config.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
-import { createStreamBackpressure } from '../../common/stream_helper.js'
+import { createStreamBackpressure, createSseKeepalive } from '../../common/stream_helper.js'
 import { buildClientError } from '../../common/client_error_builder.js'
 import { normalizeClaudeRequestForModel } from './translator/relay_translator_thinking.js'
 import { IncrementalSSEParser } from './relay_sse_parser.js'
@@ -104,6 +104,8 @@ export const relayBedrockMantle = async (body, account, res = null, req = null, 
     res.status(response.status)
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-cache')
+    res.flushHeaders?.()
+    const keepalive = createSseKeepalive(res)
     const parser = new IncrementalSSEParser()
     backpressure = createStreamBackpressure(source, res)
     const observe = (events) => {
@@ -117,13 +119,18 @@ export const relayBedrockMantle = async (body, account, res = null, req = null, 
     try {
       for await (const chunk of source) {
         observe(parser.feed(chunk))
-        if (!res.destroyed && !res.writableEnded && !res.write(chunk)) {
-          await backpressure.waitForDrain()
+        if (!res.destroyed && !res.writableEnded) {
+          keepalive.touch()
+          if (!res.write(chunk)) {
+            await backpressure.waitForDrain()
+          }
         }
       }
       observe(parser.finish())
     } catch (error) {
       transportError = error
+    } finally {
+      keepalive.stop()
     }
     const result = state.finish(transportError)
     if (req) {
@@ -139,7 +146,7 @@ export const relayBedrockMantle = async (body, account, res = null, req = null, 
     return {
       success: result.statusCode < 400,
       ...result,
-      usage: state.getUsage(),
+      usage: state.getUsage() ?? state.getObservedUsage(),
       protocolTerminal: state.terminalType,
       model: request.model,
       duration: Date.now() - startedAt,

@@ -15,8 +15,8 @@ export const XAI_DEFAULTS = {
   scope: 'openid profile email offline_access grok-cli:access api:access',
   redirectUri: 'http://127.0.0.1:56121/callback',
   sessionTtlMs: 30 * 60 * 1000,
-  // DEC_20261001_114137 对齐官方 grok-build xai-grok-version 1.0.41，OAuth/billing 共用
-  cliClientVersion: '1.0.41',
+  // DEC_20261001_114137 对齐官方 grok-build xai-grok-version 1.0.45，OAuth/billing 共用
+  cliClientVersion: '1.0.45',
 }
 
 const xaiConfig = () => config.xai || {}

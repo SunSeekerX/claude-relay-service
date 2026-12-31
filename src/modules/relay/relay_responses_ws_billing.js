@@ -2,7 +2,8 @@ import crypto from 'node:crypto'
 import { hasStreamContent } from './relay_sse_parser.js'
 import { logger } from '../../common/logger.js'
 import { parseWsClientMessage } from '../../common/gateway_ws_frame_sniffer.js'
-import { validateWsApiKey, acquireWsTurnConcurrency } from '../../common/gateway_ws_api_key_auth.js'
+import * as wsAuth from '../../common/gateway_ws_api_key_auth.js'
+import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { hasGrokChargeDetails } from '../pricing/pricing_grok_tool_pricing.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
@@ -81,11 +82,11 @@ export const createResponsesWsBilling = ({
       successor.release = async () => {}
       pending = pending
         .then(async () => {
-          const auth = await validateWsApiKey(req, url, requiredPermission)
+          const auth = await wsAuth.validateWsApiKey(req, url, requiredPermission)
           if (!auth.ok) {
             throw Object.assign(new Error(auth.message), { statusCode: auth.status })
           }
-          const lease = await acquireWsTurnConcurrency(auth.keyData, { onLeaseExpired })
+          const lease = await wsAuth.acquireWsTurnConcurrency(auth.keyData, { onLeaseExpired })
           if (!lease.ok) {
             throw Object.assign(new Error(lease.message), { statusCode: lease.status })
           }
@@ -200,20 +201,33 @@ export const createResponsesWsBilling = ({
         turn.keyData.groupCostHoldGroupId = null
         turn.keyData.groupCostHoldMeta = null
       }
-      if (!costs.duplicate && accountType === 'openai') {
-        await openaiAccountService
-          .updateAccountUsage(accountId, usage.totalInputTokens + usage.outputTokens)
-          .catch((error) => {
-            logger.error('Failed to update WebSocket account usage', { error, accountId })
-          })
+      if (!costs?.duplicate) {
+        if (turn?.rateLimitInfo) {
+          await updateRateLimitCounters(
+            turn.rateLimitInfo,
+            usage,
+            entry.model,
+            apiKeyData.id,
+            accountType,
+            costs,
+          ).catch((error) => logger.error('Failed to update WebSocket rate limit counters', { error, accountId }))
+        }
+        if (accountType === 'openai') {
+          await openaiAccountService
+            .updateAccountUsage(accountId, usage.totalInputTokens + usage.outputTokens)
+            .catch((error) => {
+              logger.error('Failed to update WebSocket account usage', { error, accountId })
+            })
+        }
       }
       if (turn?.transferred && !closing) {
-        const auth = await validateWsApiKey(req, url, requiredPermission)
+        const auth = await wsAuth.validateWsApiKey(req, url, requiredPermission)
         if (!auth.ok) {
           onLeaseExpired?.()
           throw Object.assign(new Error(auth.message), { statusCode: auth.status, code: auth.code })
         }
         Object.assign(turn.keyData, auth.keyData, {
+          groupRpmGroupId: null,
           groupCostHoldGroupId: null,
           groupCostHoldMeta: null,
         })
@@ -305,7 +319,7 @@ export const createResponsesWsBilling = ({
         code: 'session_blocked_by_cyber_policy',
       })
     }
-    const auth = await validateWsApiKey(req, url, requiredPermission)
+    const auth = await wsAuth.validateWsApiKey(req, url, requiredPermission)
     if (!auth.ok) {
       throw Object.assign(new Error(auth.message), { statusCode: auth.status, code: auth.code })
     }
@@ -374,10 +388,18 @@ export const createResponsesWsBilling = ({
         })
       }
       const warmup = message.generate === false || message.response?.generate === false
+      // 预热请求（generate=false）不计入正式请求次数限流（对齐 http_bridge 与官方 Codex 握手行为）
+      const rateLimit =
+        !warmup && typeof wsAuth.checkWsRateLimit === 'function'
+          ? await wsAuth.checkWsRateLimit(auth.keyData, model)
+          : { ok: true, rateLimitInfo: null }
+      if (!rateLimit.ok) {
+        throw Object.assign(new Error(rateLimit.message), { statusCode: rateLimit.status, code: rateLimit.code })
+      }
       const source = message.response ?? message
       const serviceTier = source.service_tier ?? message.service_tier
       let billingModel
-      const lease = await acquireWsTurnConcurrency(auth.keyData, {
+      const lease = await wsAuth.acquireWsTurnConcurrency(auth.keyData, {
         onLeaseExpired,
         acquireConcurrency: !warmup,
       })
@@ -393,7 +415,7 @@ export const createResponsesWsBilling = ({
             await accountValidator?.(candidate, auth.keyData, { deferGroupAdmission: true })
           }
         }
-        upstreamModel = (await accountValidator?.(model, auth.keyData)) ?? model
+        upstreamModel = (await accountValidator?.(model, auth.keyData, { deferGroupAdmission: warmup })) ?? model
         if (!warmup) {
           billingModel = requireBillingModel(upstreamModel, { serviceTier, aliases: [model] })
         }
@@ -423,6 +445,7 @@ export const createResponsesWsBilling = ({
         warmup,
         billingModel,
         serviceTier,
+        rateLimitInfo: rateLimit.rateLimitInfo,
         keyData: auth.keyData,
       })
       turnsByStream.set(streamId, turns)

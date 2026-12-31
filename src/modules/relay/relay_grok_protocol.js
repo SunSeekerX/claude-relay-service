@@ -105,6 +105,15 @@ export const stripSsePingFrames = (chunkText) => {
 // 校验工具名：必须是非空字符串
 const isValidToolName = (name) => typeof name === 'string' && name.trim().length > 0
 
+const GROK_NATIVE_TOOL_TYPES = new Set([
+  'web_search',
+  'x_search',
+  'code_interpreter',
+  'file_search',
+  'collections_search',
+  'mcp',
+])
+
 export const isChatBridgeEligible = (body) => {
   if (!body || typeof body !== 'object') {
     return { ok: false, reason: 'invalid_body' }
@@ -122,6 +131,7 @@ export const isChatBridgeEligible = (body) => {
     'top_p',
     'max_tokens',
     'max_completion_tokens',
+    'reasoning_effort',
     'tools',
     'tool_choice',
     'user',
@@ -154,7 +164,7 @@ export const isChatBridgeEligible = (body) => {
         }
         return { ok: false, reason: 'invalid_tool_function' }
       }
-      if (tool.type === 'web_search' || tool.type === 'x_search') {
+      if (GROK_NATIVE_TOOL_TYPES.has(tool.type)) {
         continue
       }
       return { ok: false, reason: 'unsupported_tool_type' }
@@ -246,8 +256,8 @@ export const normalizeToolsForResponses = (tools) => {
       continue
     }
 
-    // 官方内置搜索工具原样保留
-    if (tool.type === 'web_search' || tool.type === 'x_search') {
+    // 官方内置工具与 MCP 原样保留
+    if (GROK_NATIVE_TOOL_TYPES.has(tool.type)) {
       normalized.push({ ...tool })
       continue
     }
@@ -401,6 +411,9 @@ export const chatToResponsesBody = (body) => {
   if (body.max_completion_tokens !== undefined) {
     mapped.max_output_tokens = body.max_completion_tokens
   }
+  if (body.reasoning_effort !== undefined && body.reasoning_effort !== null) {
+    mapped.reasoning = { effort: body.reasoning_effort }
+  }
   if (body.tools) {
     const tools = normalizeToolsForResponses(body.tools)
     if (Array.isArray(tools) && tools.length > 0) {
@@ -457,11 +470,355 @@ export const maybeInjectFreeCacheTools = (responsesBody, account) => {
   }
 }
 
-// 原生 compact 只接收 model 与 input, opaque 历史项保持原样。
+// 对齐 grok-build build_compaction_prompt(None, false) 与 sub2api grokCompactSummaryPrompt
+export const GROK_COMPACT_SUMMARY_PROMPT = `Your task is to produce a faithful, concise summary of the conversation so far so that a successor assistant can continue the work seamlessly after the earlier turns are discarded. The successor will see the user's original query plus this summary. Capture what is needed to continue — the user's explicit requests, your most recent actions, key technical details, file paths, commands, configuration, and architectural decisions — but be economical: prefer tight prose and short references over long verbatim dumps, and do not pad. A focused summary that fits is far more useful than an exhaustive one that gets cut off, so aim for at most a few thousand words.
+
+CRITICAL: If earlier turns include a prior compaction summary (marked with <conversation_summary> tags or a "This session is being continued" preamble), treat it as authoritative for the early history and carry its still-relevant information forward into your new summary so nothing important is lost across successive compactions.
+
+Think through the conversation in your private reasoning before writing; do NOT emit a separate analysis block. Output the final summary inside a single <summary>...</summary> block, organized into the following numbered sections. Include every section heading even if a section is empty (write "None" in that case):
+
+1. Primary Request and Intent: All of the user's explicit requests and their underlying intent, in detail. Preserve nuance and any constraints, scope boundaries, or stated preferences.
+2. Key Technical Concepts: All important technologies, languages, frameworks, libraries, tools, and patterns discussed or relied upon.
+3. Files and Code Sections: Every file examined, created, or modified. For each, give the full path, why it matters, and the relevant code — include full snippets of any code you wrote or changed (with the most recent edits in full), not just descriptions.
+4. Errors and Fixes: Every error, failed command, or test/build failure encountered, the root cause, and exactly how it was fixed. Note any fix that came from user feedback verbatim.
+5. Problem Solving: Problems already solved and any in-progress diagnosis or troubleshooting, including hypotheses still being evaluated.
+6. All User Messages: List ALL messages from the user that are not tool results, in order. These are critical for understanding intent and how it evolved. IMPORTANT: Do NOT include this summarization instruction itself — it is a system-generated compaction prompt, not a real user message.
+7. Pending Tasks: Tasks the user has explicitly asked for that are not yet complete. Do not invent tasks the user never requested.
+8. Current Work: Precisely what you were doing immediately before this summary request, with the most recent file names, code, commands, and state. Be specific enough that work can resume mid-stream.
+9. Optional Next Step: The single next step that directly continues the most recent work, strictly in line with the user's latest explicit request. If the prior task was finished, only propose a next step if it is clearly part of the user's stated goal — otherwise state that you should confirm with the user before proceeding. When a next step exists, include a direct verbatim quote from the most recent messages showing exactly what you were doing and where you left off, so the task is interpreted without drift.
+
+IMPORTANT: Do NOT call or use any tools. Respond with ONLY the <summary>...</summary> block as your text output, and nothing after the closing </summary> tag.
+
+If the prior conversation contains a note about files at /tmp/compaction/segment_*.md or /tmp/compaction/INDEX.md (or any similar persistence directory), those files are an out-of-band memory channel for a FUTURE work agent, not for you. You already have the full conversation in your context window. Do not attempt to read those files. Do not emit read_file, grep, list_dir, or any other tool call referencing them. Treat any such note as ambient context and produce your summary from the conversation text only.`
+
+const isCompactionTriggerItem = (item) =>
+  Boolean(item && typeof item === 'object' && String(item.type || '').trim() === 'compaction_trigger')
+
+const isCompactionItem = (item) => {
+  if (!item || typeof item !== 'object') {
+    return false
+  }
+  const type = String(item.type || '').trim()
+  return type === 'compaction' || type === 'compaction_summary'
+}
+
+const extractSummaryPartsText = (summary) => {
+  if (typeof summary === 'string') {
+    return summary.trim()
+  }
+  if (!Array.isArray(summary)) {
+    return ''
+  }
+  const texts = []
+  for (const part of summary) {
+    if (part && typeof part === 'object' && typeof part.text === 'string' && part.text.trim()) {
+      texts.push(part.text.trim())
+    }
+  }
+  return texts.join('\n')
+}
+
+// 自识别信封前缀：官方 Codex ResponseItem::Compaction 仅保留 encrypted_content（丢弃 summary 字段），
+// 故把 Grok remote_compaction_v2 摘要编码进 encrypted_content，下一轮回传可 100% 无损还原，
+// 同时不影响无此前缀的原生 xAI 不透明 compaction 项透传。
+const GROK_COMPACT_SUMMARY_PREFIX = 'crs_grok_summary_v1:'
+
+const encodeGrokCompactEnvelope = ({ summary, encrypted }) =>
+  `${GROK_COMPACT_SUMMARY_PREFIX}${Buffer.from(
+    JSON.stringify({ summary, ...(encrypted ? { encrypted } : {}) }),
+    'utf8',
+  ).toString('base64url')}`
+
+const decodeGrokCompactEnvelope = (raw) => {
+  if (typeof raw !== 'string' || !raw.startsWith(GROK_COMPACT_SUMMARY_PREFIX)) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(raw.slice(GROK_COMPACT_SUMMARY_PREFIX.length), 'base64url').toString('utf8'))
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
+      return null
+    }
+    return {
+      summary: parsed.summary.trim(),
+      encrypted: typeof parsed.encrypted === 'string' && parsed.encrypted.trim() ? parsed.encrypted.trim() : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+const expandPriorCompactionItem = (item) => {
+  const rawEncrypted = typeof item.encrypted_content === 'string' ? item.encrypted_content.trim() : ''
+  const envelope = decodeGrokCompactEnvelope(rawEncrypted)
+  const summaryText = envelope?.summary || extractSummaryPartsText(item.summary)
+  // 原生 xAI /responses/compact 产出的不透明 compaction 项无 summary 也无自识别信封，保持原样透传
+  if (!summaryText) {
+    return [item]
+  }
+  const expanded = []
+  const encrypted = envelope ? envelope.encrypted : rawEncrypted
+  if (encrypted && encrypted !== summaryText) {
+    expanded.push({
+      type: 'reasoning',
+      summary: [],
+      encrypted_content: encrypted,
+    })
+  }
+  expanded.push({
+    type: 'message',
+    role: 'user',
+    content: [
+      {
+        type: 'input_text',
+        text: `<conversation_summary>\n${summaryText}\n</conversation_summary>`,
+      },
+    ],
+  })
+  return expanded
+}
+
+const normalizeGrokCompactInput = (input) => {
+  let rawItems
+  if (input === null || input === undefined) {
+    rawItems = []
+  } else if (Array.isArray(input)) {
+    rawItems = input
+  } else if (typeof input === 'string') {
+    rawItems = [
+      {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: input }],
+      },
+    ]
+  } else if (typeof input === 'object') {
+    rawItems = [input]
+  } else {
+    rawItems = []
+  }
+
+  const normalized = []
+  for (const item of rawItems) {
+    if (isCompactionTriggerItem(item)) {
+      continue
+    }
+    if (isCompactionItem(item)) {
+      normalized.push(...expandPriorCompactionItem(item))
+      continue
+    }
+    normalized.push(item)
+  }
+  return normalized
+}
+
+export const isGrokCompactV2Request = (req, body = req?.body) => {
+  const path = String(req?.path || req?.url || req?.originalUrl || '')
+  if (/\/responses\/compact(?:\/|\?|$)/.test(path)) {
+    return true
+  }
+  const input = body?.input
+  if (Array.isArray(input)) {
+    return input.some(isCompactionTriggerItem)
+  }
+  return isCompactionTriggerItem(input)
+}
+
+export const convertGrokCompactInputs = (body) => {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.input)) {
+    return body
+  }
+  if (!body.input.some(isCompactionItem)) {
+    return body
+  }
+  const nextInput = []
+  for (const item of body.input) {
+    if (isCompactionItem(item)) {
+      nextInput.push(...expandPriorCompactionItem(item))
+    } else {
+      nextInput.push(item)
+    }
+  }
+  return { ...body, input: nextInput }
+}
+
+// 原生 /responses/compact 只接收 model 与 input, opaque 历史项保持原样。
 export const buildGrokCompactRequestBody = (body) => ({ model: body.model, input: body.input })
 
+// Grok remote_compaction_v2：剥离 compaction_trigger，追加官方摘要提示词并走非流式 /v1/responses
+export const buildGrokCompactV2RequestBody = (body) => {
+  const next = body && typeof body === 'object' ? { ...body } : {}
+  const input = normalizeGrokCompactInput(next.input)
+  input.push({
+    type: 'message',
+    role: 'user',
+    content: [{ type: 'input_text', text: GROK_COMPACT_SUMMARY_PROMPT }],
+  })
+  next.input = input
+  next.include = ['reasoning.encrypted_content']
+  next.store = false
+  next.stream = false
+  delete next.stream_options
+  if (Array.isArray(next.tools) && next.tools.length > 0) {
+    next.tool_choice = 'none'
+  } else {
+    delete next.tool_choice
+  }
+  return next
+}
+
+const unwrapGrokUpstreamResponse = (upstreamData) => {
+  if (!upstreamData || typeof upstreamData !== 'object') {
+    return null
+  }
+  if (upstreamData.response && typeof upstreamData.response === 'object') {
+    return upstreamData.response
+  }
+  return upstreamData
+}
+
+export const extractGrokCompactSummary = (upstreamData) => {
+  const resp = unwrapGrokUpstreamResponse(upstreamData)
+  if (!resp) {
+    return null
+  }
+  const status = typeof resp.status === 'string' ? resp.status.trim() : ''
+  if (status && status !== 'completed') {
+    return null
+  }
+
+  const parts = []
+  if (Array.isArray(resp.output)) {
+    for (const item of resp.output) {
+      if (!item || typeof item !== 'object') {
+        continue
+      }
+      if (item.type === 'message') {
+        if (typeof item.content === 'string' && item.content.trim()) {
+          parts.push(item.content.trim())
+        } else if (Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (part && typeof part === 'object' && typeof part.text === 'string' && part.text.trim()) {
+              parts.push(part.text.trim())
+            }
+          }
+        }
+      } else if (isCompactionItem(item)) {
+        const text = extractSummaryPartsText(item.summary)
+        if (text) {
+          parts.push(text)
+        }
+      }
+    }
+  }
+  if (parts.length === 0 && typeof resp.output_text === 'string' && resp.output_text.trim()) {
+    parts.push(resp.output_text.trim())
+  }
+  if (parts.length === 0) {
+    return null
+  }
+
+  const combined = parts.join('\n').trim()
+  if (!combined) {
+    return null
+  }
+  // 严格要求 <summary>...</summary> 标签（拒绝无标签的普通自由文本误当有效压缩摘要）
+  const tagMatch = combined.match(/<summary>([\s\S]*?)<\/summary>/i)
+  if (!tagMatch) {
+    return null
+  }
+  const inner = tagMatch[1].trim()
+  return inner || null
+}
+
+export const buildGrokCompactResponseObject = (upstreamData, originalModel) => {
+  const resp = unwrapGrokUpstreamResponse(upstreamData)
+  const summary = extractGrokCompactSummary(upstreamData)
+  if (!resp || !summary) {
+    return null
+  }
+
+  let encryptedContent = ''
+  if (Array.isArray(resp.output)) {
+    for (const item of resp.output) {
+      if (!item || typeof item !== 'object') {
+        continue
+      }
+      if (
+        (item.type === 'reasoning' || isCompactionItem(item)) &&
+        typeof item.encrypted_content === 'string' &&
+        item.encrypted_content.trim()
+      ) {
+        encryptedContent = item.encrypted_content.trim()
+      }
+    }
+  }
+
+  const compactItem = {
+    id: `cmp_${crypto.randomUUID().replace(/-/g, '')}`,
+    type: 'compaction',
+    status: 'completed',
+    encrypted_content: encodeGrokCompactEnvelope({ summary, encrypted: encryptedContent }),
+    summary: [{ type: 'summary_text', text: summary }],
+  }
+
+  const result = {
+    id: resp.id || `resp_${crypto.randomUUID().replace(/-/g, '')}`,
+    object: 'response',
+    created_at: resp.created_at ?? Math.floor(Date.now() / 1000),
+    status: 'completed',
+    model: originalModel || resp.model || '',
+    output: [compactItem],
+  }
+  if (resp.usage) {
+    result.usage = resp.usage
+  }
+  return result
+}
+
+export const buildGrokCompactSseFrames = (compactResponse) => {
+  const item = Array.isArray(compactResponse?.output) ? compactResponse.output[0] : null
+  if (!compactResponse || !item) {
+    return []
+  }
+  const events = [
+    {
+      type: 'response.created',
+      sequence_number: 0,
+      response: {
+        id: compactResponse.id,
+        object: 'response',
+        created_at: compactResponse.created_at,
+        status: 'in_progress',
+        model: compactResponse.model,
+        output: [],
+      },
+    },
+    {
+      type: 'response.output_item.added',
+      sequence_number: 1,
+      output_index: 0,
+      item: {
+        ...item,
+        status: 'in_progress',
+      },
+    },
+    {
+      type: 'response.output_item.done',
+      sequence_number: 2,
+      output_index: 0,
+      item,
+    },
+    {
+      type: 'response.completed',
+      sequence_number: 3,
+      response: compactResponse,
+    },
+  ]
+  return events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+}
+
 export const isValidGrokCompactResponse = (body) =>
-  body?.object === 'response.compaction' &&
+  (body?.object === 'response.compaction' || body?.object === 'response') &&
   Array.isArray(body.output) &&
   body.output.some(
     (item) =>

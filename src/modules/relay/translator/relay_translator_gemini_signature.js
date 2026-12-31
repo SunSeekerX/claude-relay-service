@@ -1,13 +1,31 @@
 // Gemini thoughtSignature 纪律（对齐官方 gemini-cli）
-// - Gemini 3：每轮 model 内容中第一个 functionCall 必须带 thoughtSignature
-// - strip thought 时把 signature 迁到首个 functionCall
+// - Gemini 3/4：每轮 model 内容中仅首个客户端 functionCall 补齐 thoughtSignature
+// - 隔离服务端工具（toolCall/toolResponse/executableCode/codeExecutionResult）的签名，禁止绑定到客户端 functionCall
 // - 缺失时用官方合成哨兵 skip_thought_signature_validator
 
 export const SYNTHETIC_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'
 
+const SERVER_TOOL_PART_FIELDS = [
+  'toolCall',
+  'tool_call',
+  'toolResponse',
+  'tool_response',
+  'executableCode',
+  'executable_code',
+  'codeExecutionResult',
+  'code_execution_result',
+]
+
+export const isServerToolPart = (part) => {
+  if (!part || typeof part !== 'object') {
+    return false
+  }
+  return SERVER_TOOL_PART_FIELDS.some((field) => part[field] !== undefined && part[field] !== null)
+}
+
 export const isValidThoughtSignature = (signature) => typeof signature === 'string' && signature.trim().length > 0
 
-// 遍历 contents，保证每个 model turn 的首个 functionCall 带 signature
+// 遍历 contents，保证每个 model turn 的首个客户端 functionCall 带 signature
 export const ensureThoughtSignaturesOnContents = (contents, { synthetic = SYNTHETIC_THOUGHT_SIGNATURE } = {}) => {
   if (!Array.isArray(contents)) {
     return contents
@@ -23,6 +41,10 @@ export const ensureThoughtSignaturesOnContents = (contents, { synthetic = SYNTHE
 
     for (const part of content.parts) {
       if (!part || typeof part !== 'object') {
+        continue
+      }
+      if (isServerToolPart(part)) {
+        pendingSignatureFromThought = null
         continue
       }
       if (part.thought === true && isValidThoughtSignature(part.thoughtSignature)) {
@@ -42,7 +64,7 @@ export const ensureThoughtSignaturesOnContents = (contents, { synthetic = SYNTHE
   return contents
 }
 
-// 从 history 剥离 thought 文本 parts 时，把 signature 迁到同 turn 首个 functionCall
+// 从 history 剥离 thought 文本 parts 时，仅把 signature 迁到同 turn 首个客户端 functionCall
 export const stripThoughtPartsPreserveSignatures = (contents, { synthetic = SYNTHETIC_THOUGHT_SIGNATURE } = {}) => {
   if (!Array.isArray(contents)) {
     return contents
@@ -56,24 +78,35 @@ export const stripThoughtPartsPreserveSignatures = (contents, { synthetic = SYNT
       return content
     }
 
+    let firstFunctionCallSeen = false
     let carriedSignature = null
     const nextParts = []
     for (const part of content.parts) {
       if (!part || typeof part !== 'object') {
         continue
       }
+      if (isServerToolPart(part)) {
+        carriedSignature = null
+        if (part.thought !== true) {
+          nextParts.push(part)
+        }
+        continue
+      }
       if (part.thought === true) {
-        if (isValidThoughtSignature(part.thoughtSignature)) {
+        if (!firstFunctionCallSeen && isValidThoughtSignature(part.thoughtSignature)) {
           carriedSignature = part.thoughtSignature
         }
         continue
       }
       if (part.functionCall) {
         const next = { ...part }
-        if (!isValidThoughtSignature(next.thoughtSignature)) {
-          next.thoughtSignature = carriedSignature || synthetic
+        if (!firstFunctionCallSeen) {
+          firstFunctionCallSeen = true
+          if (!isValidThoughtSignature(next.thoughtSignature)) {
+            next.thoughtSignature = carriedSignature || synthetic
+          }
+          carriedSignature = null
         }
-        carriedSignature = null
         nextParts.push(next)
         continue
       }

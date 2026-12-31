@@ -1,4 +1,4 @@
-import { createStreamBackpressure } from '../../common/stream_helper.js'
+import { createStreamBackpressure, createSseKeepalive } from '../../common/stream_helper.js'
 import { logger } from '../../common/logger.js'
 import {
   bilingualizeResponsesSseFrame,
@@ -41,12 +41,35 @@ export const readOpenAIJson = async (req, response, requestedModel, protocol) =>
   return { model, stream: false, usage, estimate, result }
 }
 
+// 上游 2xx 且越过最后重试点后释放多 MB 请求正文，保留下游仍需的轻量标量字段避免空对象访问
+export const releaseLargeRequestBody = (req, { keepForChatEstimate = false } = {}) => {
+  if (!req || typeof req !== 'object' || keepForChatEstimate) {
+    return
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : null
+  if (body) {
+    const snapshot = {
+      ...(body.model !== undefined ? { model: body.model } : {}),
+      ...(body.stream !== undefined ? { stream: body.stream } : {}),
+      ...(body.service_tier !== undefined ? { service_tier: body.service_tier } : {}),
+      ...(body.n !== undefined ? { n: body.n } : {}),
+      ...(body.stream_options !== undefined ? { stream_options: body.stream_options } : {}),
+    }
+    req._crsBodySnapshot = snapshot
+    req.body = snapshot
+  }
+  req.rawBody = null
+}
+
 // 同一份原始事件用于协议终态、用量和首字计时。客户端离开后只读取上游，不再发送。
 export const forwardOpenAIStream = async (req, res, upstream, model, protocol) => {
-  const state = new ResponsesStreamState({ model, protocol, choices: req.body.n })
+  const bodyMeta = req._crsBodySnapshot ?? req.body ?? {}
+  const state = new ResponsesStreamState({ model, protocol, choices: bodyMeta.n })
   const parser = new IncrementalSSEParser()
   const backpressure = createStreamBackpressure(upstream.data, res)
-  const includeUsage = req.body.stream_options?.include_usage === true
+  // 阶段二 SSE 保活：此时已收到上游 2xx 并提交响应头，长思考期间定期发注释帧防反代 524
+  const keepalive = createSseKeepalive(res)
+  const includeUsage = bodyMeta.stream_options?.include_usage === true
   const clientGone = () => req._crsClientGone || res.destroyed || res.writableEnded
   const forward = (frame) => {
     const event = parseSSEEvent(frame)
@@ -67,6 +90,9 @@ export const forwardOpenAIStream = async (req, res, upstream, model, protocol) =
       : protocol === 'chat'
         ? chatClientFrame(frame, event.data, includeUsage)
         : frame
+    if (output !== null) {
+      keepalive.touch()
+    }
     return output === null || writeParsedSSEFrame(req, res, output, event)
   }
 
@@ -103,6 +129,7 @@ export const forwardOpenAIStream = async (req, res, upstream, model, protocol) =
       requestId: req.requestId,
     })
   } finally {
+    keepalive.stop()
     backpressure.dispose()
   }
 

@@ -6,6 +6,7 @@ import { parseBody, z } from '../../common/parse_body.js'
 import { logger } from '../../common/logger.js'
 
 const MIB = 1024 * 1024
+const defaultMaxInflightBodyMiB = Math.round((requestResourcesConfig.maxInflightBodyBytes || 0) / MIB)
 const limitsSchema = z
   .object({
     maxRequests: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
@@ -26,8 +27,8 @@ export class RelayRequestResourcesService {
   constructor() {
     this.budget = createRequestResourceBudget(requestResourcesConfig)
     this.config = {
-      maxRequests: 0,
-      maxInflightBodyMiB: 0,
+      maxRequests: requestResourcesConfig.maxRequests || 0,
+      maxInflightBodyMiB: defaultMaxInflightBodyMiB,
       version: 0,
       updatedAt: null,
       updatedBy: null,
@@ -57,7 +58,13 @@ export class RelayRequestResourcesService {
           updatedAt: raw.updatedAt,
           updatedBy: raw.updatedBy,
         })
-      : { maxRequests: 0, maxInflightBodyMiB: 0, version: 0, updatedAt: null, updatedBy: null }
+      : {
+          maxRequests: requestResourcesConfig.maxRequests || 0,
+          maxInflightBodyMiB: defaultMaxInflightBodyMiB,
+          version: 0,
+          updatedAt: null,
+          updatedBy: null,
+        }
     this._apply(config)
     return this.getSnapshot()
   }

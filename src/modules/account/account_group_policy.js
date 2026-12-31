@@ -16,6 +16,7 @@
 // · 超限后 used >= limit，后续请求拒绝
 // 采用「预扣剩余 + 单在途 + 结算调账」；非按请求估 token
 
+import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
@@ -62,7 +63,7 @@ const axisCostKeys = (groupId, parts) => ({
   monthly: RedisKeys.accountGroup.costMonthly(groupId, parts.month),
 })
 
-// hold payload: d|w|m|day|week|month （预扣额 + 业务周期，跨日释放仍对准旧窗）
+// hold payload: d|w|m|day|week|month|holdId （预扣额 + 业务周期 + 归属 ID）
 const parseHoldPayload = (raw) => {
   if (!raw || typeof raw !== 'string') {
     return null
@@ -78,11 +79,16 @@ const parseHoldPayload = (raw) => {
     day: parts[3],
     week: parts[4],
     month: parts[5],
+    holdId: parts[6] || null,
   }
 }
 
-const clearHoldTarget = (holdTarget, groupId) => {
+const clearHoldTarget = (holdTarget, groupId, holdId = null) => {
   if (!holdTarget || typeof holdTarget !== 'object') {
+    return
+  }
+  const currentHoldId = holdTarget.groupCostHoldMeta?.holdId || null
+  if (holdId && currentHoldId && currentHoldId !== holdId) {
     return
   }
   if (holdTarget.groupCostHoldGroupId === groupId) {
@@ -93,9 +99,34 @@ const clearHoldTarget = (holdTarget, groupId) => {
   }
 }
 
+// 同一业务请求（含同请求换号）只占一次分组 USD hold，且仅在本次调用真实拿到新 holdId 后才允许在失败时释放
+export const createGroupHoldGuard = (groupId, holdTarget) => {
+  let acquiredHoldId = null
+  let released = false
+  return {
+    bindFromResult: (result) => {
+      if (result?.acquired === true && result.holdId) {
+        acquiredHoldId = result.holdId
+      }
+    },
+    release: async () => {
+      if (released || !acquiredHoldId) {
+        return
+      }
+      released = true
+      clearHoldTarget(holdTarget, groupId, acquiredHoldId)
+      try {
+        await releaseGroupCostHolds(groupId, acquiredHoldId)
+      } catch (error) {
+        console.error(error)
+      }
+    },
+  }
+}
+
 export const assertGroupRequestAllowed = async (group, context = {}) => {
   if (!group || !group.id) {
-    return
+    return { acquired: false, holdId: null }
   }
 
   const { requestedModel } = context
@@ -110,8 +141,19 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
   }
 
   if (context.deferAdmission === true) {
-    return
+    return { acquired: false, holdId: null }
   }
+
+  // 同请求换号复用既有分组 hold，避免重复申请报 busy 或覆盖归属
+  const existingHoldMeta = context.holdTarget?.groupCostHoldMeta
+  if (
+    context.holdTarget?.groupCostHoldGroupId === group.id &&
+    existingHoldMeta?.groupId === group.id &&
+    existingHoldMeta?.holdId
+  ) {
+    return { acquired: false, reused: true, holdId: existingHoldMeta.holdId }
+  }
+
   const client = redis.getClientSafe()
   const parts = getBusinessParts()
   const dailyLimit = parseNonNegativeNumber(group.dailyLimitUsd, 0)
@@ -121,8 +163,10 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
 
   const keys = axisCostKeys(group.id, parts)
   const holdKey = RedisKeys.accountGroup.costHold(group.id)
+  let acquiredHoldId = null
 
   if (dailyLimit > 0 || weeklyLimit > 0 || monthlyLimit > 0) {
+    const candidateHoldId = crypto.randomUUID()
     const result = await client.eval(
       RedisLua.groupPolicy.acquire,
       4,
@@ -141,6 +185,7 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
       String(ttl.daily),
       String(ttl.weekly),
       String(ttl.monthly),
+      candidateHoldId,
     )
     const status = Number(Array.isArray(result) ? result[0] : result)
     const detail = Array.isArray(result) ? result[1] : ''
@@ -156,6 +201,8 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
     const holdMeta = payload ? parseHoldPayload(payload) : null
     if (holdMeta) {
       holdMeta.groupId = group.id
+      holdMeta.holdId = holdMeta.holdId || candidateHoldId
+      acquiredHoldId = holdMeta.holdId
     }
 
     if (context && typeof context === 'object') {
@@ -173,17 +220,20 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
   }
 
   const rpmLimit = Math.floor(parseNonNegativeNumber(group.rpmLimit, 0))
-  if (rpmLimit > 0) {
+  // 只配置 RPM 的分组没有美元预占，同一次请求重选账户仍只计一次。
+  if (rpmLimit > 0 && context.holdTarget?.groupRpmGroupId !== group.id) {
     const rpmKey = RedisKeys.accountGroup.rpm(group.id, parts.minuteKey)
     const count = await client.incr(rpmKey)
     if (count === 1) {
       await client.expire(rpmKey, 120)
     }
     if (count > rpmLimit) {
-      // RPM 超限：若刚占了 USD hold 必须退回
-      await releaseGroupCostHolds(group.id)
+      // RPM 超限：若刚占了 USD hold 必须按归属 holdId 退回
+      if (acquiredHoldId) {
+        await releaseGroupCostHolds(group.id, acquiredHoldId)
+      }
       if (context?.holdTarget) {
-        clearHoldTarget(context.holdTarget, group.id)
+        clearHoldTarget(context.holdTarget, group.id, acquiredHoldId)
       }
       if (context) {
         context.groupCostHoldGroupId = null
@@ -191,7 +241,12 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
       }
       throw createPolicyError(429, `Group ${group.name} RPM limit exceeded (${rpmLimit}/min)`)
     }
+    if (context.holdTarget) {
+      context.holdTarget.groupRpmGroupId = group.id
+    }
   }
+
+  return { acquired: Boolean(acquiredHoldId), holdId: acquiredHoldId }
 }
 
 export const getGroupSchedulingSnapshot = async (group) => {
@@ -222,8 +277,8 @@ export const getGroupSchedulingSnapshot = async (group) => {
   return null
 }
 
-// 失败/结束兜底：原子 GETDEL hold + 按 payload 周期退回预扣
-export const releaseGroupCostHolds = async (groupId) => {
+// 失败/结束兜底：仅当归属 holdId 匹配时原子 DEL hold + 按 payload 周期退回预扣
+export const releaseGroupCostHolds = async (groupId, holdId = null) => {
   if (!groupId) {
     return
   }
@@ -240,6 +295,7 @@ export const releaseGroupCostHolds = async (groupId) => {
       String(ttl.weekly),
       String(ttl.monthly),
       RedisKeys.accountGroup.costPrefix,
+      holdId ? String(holdId) : '',
     )
   } catch (error) {
     console.error(error)
@@ -247,8 +303,8 @@ export const releaseGroupCostHolds = async (groupId) => {
   }
 }
 
-// 计费结算：原子 GETDEL hold + cost += (actual - reserved)；无 hold 则 +actual
-export const recordGroupUsageCost = async (groupId, ratedCostUsd) => {
+// 计费结算：仅当归属 holdId 匹配时原子 DEL hold + cost += (actual - reserved)；否则直接 +actual 不干扰他人 hold
+export const recordGroupUsageCost = async (groupId, ratedCostUsd, holdId = null) => {
   if (!groupId) {
     return
   }
@@ -272,6 +328,7 @@ export const recordGroupUsageCost = async (groupId, ratedCostUsd) => {
       parts.week,
       parts.month,
       RedisKeys.accountGroup.costPrefix,
+      holdId ? String(holdId) : '',
     )
   } catch (error) {
     logger.error(`[group-policy] record cost failed groupId=${groupId}:`, error)

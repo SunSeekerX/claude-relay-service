@@ -7,9 +7,21 @@
   overflow-anchor: none;
   background: color-mix(in srgb, var(--text-primary) 3%, var(--surface-color));
 }
-.virtual-table-scroll.virtual-table-watermarked > table {
+:where(.virtual-table-scroll.virtual-table-watermarked > table) {
   width: max-content;
   max-width: none;
+}
+:where(.virtual-table-scroll.virtual-table-watermarked > table[data-virtual-fixed='1']) {
+  table-layout: fixed;
+  min-width: 0;
+}
+:where(.virtual-table-scroll.virtual-table-watermarked > table[data-virtual-fixed='1'] > tbody > tr > td:not([colspan])) {
+  overflow-wrap: anywhere;
+}
+.virtual-table-scroll.virtual-table-watermarked .virtual-table-date-line,
+.virtual-table-scroll.virtual-table-watermarked .virtual-table-date-line * {
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 .virtual-table-watermarked > table > thead {
   position: sticky;

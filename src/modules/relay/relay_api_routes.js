@@ -305,12 +305,6 @@ export const handleMessagesRequest = async (req, res) => {
         return undefined
       }
 
-      // 流式响应 - 只使用官方真实usage数据
-      res.setHeader('Content-Type', 'text/event-stream')
-      res.setHeader('Cache-Control', 'no-cache')
-      res.setHeader('Connection', 'keep-alive')
-      res.setHeader('Access-Control-Allow-Origin', '*')
-      res.setHeader('X-Accel-Buffering', 'no') // 禁用 Nginx 缓冲
       // 检查 headers 是否已发送（可能在排队心跳时已设置）
       if (!res.headersSent) {
         res.setHeader('Content-Type', 'text/event-stream')
@@ -396,16 +390,9 @@ export const handleMessagesRequest = async (req, res) => {
       let accountId
       let accountType
       try {
+        req.apiKey._isClaudeCode = claudeRelayService.isRealClaudeCodeRequest(req.body) === true
         const selection = await trackRequestTiming(req, 'scheduling', () =>
-          unifiedClaudeScheduler.selectAccountForApiKey(
-            {
-              ...req.apiKey,
-              _isClaudeCode: claudeRelayService.isRealClaudeCodeRequest(req.body) === true,
-            },
-            sessionHash,
-            requestedModel,
-            forcedAccount,
-          ),
+          unifiedClaudeScheduler.selectAccountForApiKey(req.apiKey, sessionHash, requestedModel, forcedAccount),
         )
         ;({ accountId, accountType } = selection)
         // 失败明细归属：选号成功即写入，finish 钩子可带上账户
@@ -821,6 +808,53 @@ export const handleMessagesRequest = async (req, res) => {
           }
         } catch (error) {
           logger.error('Bedrock stream request failed:', error)
+          // 上游异常断流前若已通过 message_start 观测到输入/缓存用量，必须补录计费防止平台承担成本
+          if (error?.observedUsage && !usageDataCaptured) {
+            const observed = error.observedUsage
+            const inputTokens = observed.input_tokens || 0
+            const outputTokens = observed.output_tokens || 0
+            const cacheCreateTokens = observed.cache_creation_input_tokens ?? 0
+            const cacheReadTokens = observed.cache_read_input_tokens ?? 0
+            const observedModel = error.model || _requestBodyBedrock?.model
+            if (inputTokens > 0 || outputTokens > 0 || cacheCreateTokens > 0 || cacheReadTokens > 0) {
+              usageDataCaptured = true
+              await apiKeyService
+                .recordUsage(
+                  _apiKeyIdBedrock,
+                  buildTokenUsagePayload({
+                    inputTokens,
+                    outputTokens,
+                    cacheCreateTokens,
+                    cacheReadTokens,
+                    rawUsage: observed,
+                    extras: observed.cache_creation ? { cache_creation: observed.cache_creation } : null,
+                  }),
+                  observedModel,
+                  accountId,
+                  'bedrock',
+                  null,
+                  createRequestDetailMeta(req, {
+                    requestBody: _requestBodyBedrock,
+                    stream: true,
+                    statusCode: error.statusCode ?? 502,
+                    errorCode: 'upstream_stream_interrupted',
+                    errorMessage: error.message,
+                  }),
+                )
+                .then((costs) =>
+                  queueRateLimitUpdate(
+                    _rateLimitInfoBedrock,
+                    { inputTokens, outputTokens, cacheCreateTokens, cacheReadTokens },
+                    observedModel,
+                    'bedrock-stream-interrupted',
+                    _apiKeyIdBedrock,
+                    'bedrock',
+                    costs,
+                  ),
+                )
+                .catch((usageErr) => logger.error('Failed to record Bedrock interrupted stream usage:', usageErr))
+            }
+          }
           return sendBedrockFailure(res, error)
         }
       } else if (accountType === 'ccr') {
@@ -1073,12 +1107,10 @@ export const handleMessagesRequest = async (req, res) => {
       let accountId
       let accountType
       try {
+        req.apiKey._isClaudeCode = claudeRelayService.isRealClaudeCodeRequest(req.body) === true
         const selection = await trackRequestTiming(req, 'scheduling', () =>
           unifiedClaudeScheduler.selectAccountForApiKey(
-            {
-              ...req.apiKey,
-              _isClaudeCode: claudeRelayService.isRealClaudeCodeRequest(req.body) === true,
-            },
+            req.apiKey,
             sessionHash,
             requestedModel,
             forcedAccountNonStream,
@@ -1727,16 +1759,10 @@ export const handleCountTokensRequest = async (req, res) => {
   const maxAttempts = 2
   let attempt = 0
 
+  req.apiKey._isClaudeCode = claudeRelayService.isRealClaudeCodeRequest(req.body) === true
   const processRequest = async () => {
     const { accountId, accountType } = await trackRequestTiming(req, 'scheduling', () =>
-      unifiedClaudeScheduler.selectAccountForApiKey(
-        {
-          ...req.apiKey,
-          _isClaudeCode: claudeRelayService.isRealClaudeCodeRequest(req.body) === true,
-        },
-        sessionHash,
-        requestedModel,
-      ),
+      unifiedClaudeScheduler.selectAccountForApiKey(req.apiKey, sessionHash, requestedModel),
     )
 
     if (accountType === 'ccr') {

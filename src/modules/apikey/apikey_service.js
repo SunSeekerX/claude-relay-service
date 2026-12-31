@@ -483,8 +483,8 @@ class ApiKeyService {
     }
   }
 
-  // 验证API Key
-  async validateApiKey(apiKey) {
+  // 验证API Key（options.skipActivation=true 时仅只读校验，不触发 first_use 首次激活）
+  async validateApiKey(apiKey, options = {}) {
     try {
       if (!apiKey || !apiKey.startsWith(this.prefix)) {
         return { valid: false, error: 'Invalid API key format' }
@@ -515,8 +515,8 @@ class ApiKeyService {
         return { valid: false, error: 'API key is disabled' }
       }
 
-      // 处理激活逻辑（仅在 activation 模式且尚未设置显式过期时间时）
-      if (isPendingApiKeyActivation(keyData)) {
+      // 处理激活逻辑（仅在 activation 模式且尚未设置显式过期时间时；预鉴权 skipActivation 不提前激活）
+      if (!options?.skipActivation && isPendingApiKeyActivation(keyData)) {
         ;({ keyData } = await this.activatePendingApiKey(keyData.id, { expectedHash: hashedKey }))
         if (!keyData?.id || keyData.apiKey !== hashedKey || keyData.isDeleted === 'true') {
           return { valid: false, error: 'API key not found' }
@@ -2408,6 +2408,7 @@ class ApiKeyService {
         finalizedRequestMeta?.groupCostHoldGroupId || null,
         finalizedRequestMeta?.routeBilling,
         keyData,
+        finalizedRequestMeta?.groupCostHoldMeta?.holdId || null,
       )
 
       const logParts = [
@@ -2792,6 +2793,7 @@ class ApiKeyService {
         finalizedRequestMeta?.groupCostHoldGroupId || null,
         finalizedRequestMeta?.routeBilling,
         keyData,
+        finalizedRequestMeta?.groupCostHoldMeta?.holdId || null,
       )
 
       const logParts = [`Model: ${model}`, `Input: ${inputTokens}`, `Output: ${outputTokens}`]
@@ -2906,6 +2908,7 @@ class ApiKeyService {
     selectedGroupId = null,
     routeBilling = null,
     preloadedKeyData = null,
+    groupCostHoldId = null,
   ) {
     // amount=0 也必须走 record（其内部会 DEL hold），否则选号成功但零费用时 hold 泄漏
     if (!keyId) {
@@ -2927,7 +2930,11 @@ class ApiKeyService {
       if (!groupId) {
         return
       }
-      await groupPolicy.recordGroupUsageCost(groupId, costAmount)
+      if (groupCostHoldId) {
+        await groupPolicy.recordGroupUsageCost(groupId, costAmount, groupCostHoldId)
+      } else {
+        await groupPolicy.recordGroupUsageCost(groupId, costAmount)
+      }
     } catch (error) {
       logger.warn(`[group-policy] bind cost record failed keyId=${keyId}: ${error.message}`)
       console.error(error)

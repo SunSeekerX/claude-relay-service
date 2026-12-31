@@ -14,6 +14,10 @@ export const createRequestResourceBudget = ({ maxRequests, maxBodyBytes, maxInfl
   let activeRequests = 0
   let activeBodyBytes = 0
   const middleware = (req, res, next) => {
+    // 异步前置中间件（如 preBodyRelayAuthGuard）期间客户端若已断开，close 不会再触发，绝不预占容量
+    if (res.destroyed || res.writableEnded || res.closed || req.aborted || req.destroyed) {
+      return undefined
+    }
     const hasBody = req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined
     if (!hasBody && !['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
       return next()

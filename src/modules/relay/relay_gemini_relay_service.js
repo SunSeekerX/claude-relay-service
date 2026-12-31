@@ -48,6 +48,7 @@ export const relayGeminiChatResponse = async ({
     account.refreshToken,
     proxyConfig,
     account.oauthProvider,
+    account,
   )
   const generate = stream
     ? antigravity
@@ -64,6 +65,7 @@ export const relayGeminiChatResponse = async ({
       projectId,
       apiKeyData.id,
       ...(stream ? [signal, proxyConfig] : [proxyConfig, signal]),
+      ...(antigravity ? [geminiAccountService.resolveAntigravityAccountTrack(account)] : []),
     ),
   }))
   const settle = async (usage, result) => {

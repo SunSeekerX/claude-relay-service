@@ -351,6 +351,19 @@ class GrokMediaPricingOverlayService {
     await this.getOverlay()
   }
 
+  stop() {
+    if (this.subRedis) {
+      try {
+        this.subRedis.removeAllListeners()
+        this.subRedis.disconnect()
+      } catch {
+        // 忽略停机阶段断连错误
+      }
+      this.subRedis = null
+    }
+    this.subscribed = false
+  }
+
   _mergeModelPricing(builtin, override) {
     const merged = deepClone(builtin)
     for (const field of ALLOWED_FLAT_FIELDS) {

@@ -911,6 +911,7 @@ export const handleSimpleEndpoint = (apiMethod) => async (req, res) => {
       refreshToken,
       proxyConfig,
       account.oauthProvider,
+      account,
     )
 
     // 直接转发请求体，不做特殊处理
@@ -986,6 +987,7 @@ export const handleLoadCodeAssist = async (req, res) => {
       refreshToken,
       proxyConfig,
       account.oauthProvider,
+      account,
     )
 
     // 智能处理项目ID
@@ -1077,6 +1079,7 @@ export const handleOnboardUser = async (req, res) => {
       refreshToken,
       proxyConfig,
       account.oauthProvider,
+      account,
     )
 
     // 智能处理项目ID
@@ -1173,7 +1176,13 @@ export const handleRetrieveUserQuota = async (req, res) => {
     const proxyConfig = parseProxyConfig(account)
 
     // 8. 获取OAuth客户端
-    const client = await geminiAccountService.getOauthClient(accessToken, refreshToken, proxyConfig)
+    const client = await geminiAccountService.getOauthClient(
+      accessToken,
+      refreshToken,
+      proxyConfig,
+      account.oauthProvider,
+      account,
+    )
 
     // 9. 智能处理项目ID（与其他 v1internal 接口保持一致）
     const effectiveProject = projectId || requestProject || null
@@ -1314,8 +1323,18 @@ export const handleCountTokens = async (req, res) => {
         refreshToken,
         proxyConfig,
         account.oauthProvider,
+        account,
       )
-      response = await geminiAccountService.countTokens(client, contents, model, proxyConfig)
+      response =
+        account.oauthProvider === 'antigravity'
+          ? await geminiAccountService.countTokensAntigravity(
+              client,
+              contents,
+              model,
+              proxyConfig,
+              geminiAccountService.resolveAntigravityAccountTrack(account),
+            )
+          : await geminiAccountService.countTokens(client, contents, model, proxyConfig)
     }
 
     res.json(response)
@@ -1561,6 +1580,7 @@ export const handleGenerateContent = async (req, res) => {
       refreshToken,
       proxyConfig,
       account.oauthProvider,
+      account,
     )
 
     // 智能处理项目ID：优先使用配置的 projectId，降级到临时 tempProjectId
@@ -1609,6 +1629,8 @@ export const handleGenerateContent = async (req, res) => {
       decision: account.projectId ? '使用账户配置' : account.tempProjectId ? '使用临时项目ID' : '从loadCodeAssist获取',
     })
 
+    const accountTrack =
+      oauthProvider === 'antigravity' ? geminiAccountService.resolveAntigravityAccountTrack(account) : null
     const response =
       oauthProvider === 'antigravity'
         ? await geminiAccountService.generateContentAntigravity(
@@ -1618,6 +1640,8 @@ export const handleGenerateContent = async (req, res) => {
             effectiveProjectId,
             req.apiKey?.id,
             proxyConfig,
+            null,
+            accountTrack,
           )
         : await geminiAccountService.generateContent(
             client,
@@ -1810,6 +1834,7 @@ export const handleStreamGenerateContent = async (req, res) => {
       refreshToken,
       proxyConfig,
       account.oauthProvider,
+      account,
     )
 
     // 智能处理项目ID：优先使用配置的 projectId，降级到临时 tempProjectId
@@ -1857,6 +1882,8 @@ export const handleStreamGenerateContent = async (req, res) => {
       decision: account.projectId ? '使用账户配置' : account.tempProjectId ? '使用临时项目ID' : '从loadCodeAssist获取',
     })
 
+    const accountTrack =
+      oauthProvider === 'antigravity' ? geminiAccountService.resolveAntigravityAccountTrack(account) : null
     const streamResponse =
       oauthProvider === 'antigravity'
         ? await geminiAccountService.generateContentStreamAntigravity(
@@ -1867,6 +1894,7 @@ export const handleStreamGenerateContent = async (req, res) => {
             req.apiKey?.id,
             abortController.signal,
             proxyConfig,
+            accountTrack,
           )
         : await geminiAccountService.generateContentStream(
             client,
@@ -2215,7 +2243,13 @@ export const handleStandardGenerateContent = async (req, res) => {
       // OAuth 账户
       const { accessToken, refreshToken } = account
       const oauthProvider = account.oauthProvider || 'gemini-cli'
-      const client = await geminiAccountService.getOauthClient(accessToken, refreshToken, proxyConfig, oauthProvider)
+      const client = await geminiAccountService.getOauthClient(
+        accessToken,
+        refreshToken,
+        proxyConfig,
+        oauthProvider,
+        account,
+      )
 
       let effectiveProjectId = account.projectId || account.tempProjectId || null
 
@@ -2264,6 +2298,7 @@ export const handleStandardGenerateContent = async (req, res) => {
       const userPromptId = `${crypto.randomUUID()}########0`
 
       if (oauthProvider === 'antigravity') {
+        const accountTrack = geminiAccountService.resolveAntigravityAccountTrack(account)
         response = await geminiAccountService.generateContentAntigravity(
           client,
           { model, request: actualRequestData },
@@ -2271,6 +2306,8 @@ export const handleStandardGenerateContent = async (req, res) => {
           effectiveProjectId,
           req.apiKey?.id,
           proxyConfig,
+          null,
+          accountTrack,
         )
       } else {
         response = await geminiAccountService.generateContent(
@@ -2484,6 +2521,7 @@ export const handleStandardStreamGenerateContent = async (req, res) => {
         refreshToken,
         proxyConfig,
         account.oauthProvider,
+        account,
       )
 
       let effectiveProjectId = account.projectId || account.tempProjectId || null
@@ -2534,6 +2572,7 @@ export const handleStandardStreamGenerateContent = async (req, res) => {
       const userPromptId = `${crypto.randomUUID()}########0`
 
       if (oauthProvider === 'antigravity') {
+        const accountTrack = geminiAccountService.resolveAntigravityAccountTrack(account)
         streamResponse = await geminiAccountService.generateContentStreamAntigravity(
           client,
           { model, request: actualRequestData },
@@ -2542,6 +2581,7 @@ export const handleStandardStreamGenerateContent = async (req, res) => {
           req.apiKey?.id,
           abortController.signal,
           proxyConfig,
+          accountTrack,
         )
       } else {
         streamResponse = await geminiAccountService.generateContentStream(

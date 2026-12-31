@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
 import { ClaudeStreamState } from './relay_claude_stream_state.js'
 import { mergeClaudeMessageTurns } from './relay_claude_message_turns.js'
-import { createClaudeStreamFinalizer } from './relay_claude_stream_usage.js'
+import { createClaudeStreamFinalizer, retainClaudeStreamResources } from './relay_claude_stream_usage.js'
 import path from 'node:path'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
@@ -28,7 +28,7 @@ import * as requestIdentityService from './relay_request_identity_service.js'
 import { createClaudeTestPayload } from '../../common/test_payload_helper.js'
 import { testPromptConfigService } from './relay_test_prompt_config_service.js'
 import { userMessageQueueService } from '../user/user_message_queue_service.js'
-import { createStreamBackpressure, isStreamWritable } from '../../common/stream_helper.js'
+import { createSseKeepalive, createStreamBackpressure, isStreamWritable } from '../../common/stream_helper.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import * as metadataUserIdHelper from './relay_metadata_user_id_helper.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
@@ -62,6 +62,74 @@ const inflateAsync = promisify(zlib.inflate)
 // ClaudeStreamState 仅关心 message_start / message_delta / message_stop / error 四类事件；
 // 99%+ 的 content_block_delta 帧可跳过 JSON.parse 直接透传
 const needsClaudeStreamObserve = (frame) => frame.includes('message_') || frame.includes('error')
+
+const CLAUDE_TOP_LEVEL_KEY_RANK = {
+  model: 1,
+  messages: 2,
+  system: 3,
+  tools: 4,
+  metadata: 5,
+  max_tokens: 6,
+  thinking: 7,
+  context_management: 8,
+  output_config: 9,
+  diagnostics: 200,
+  stream: 201,
+}
+
+// 对齐原生 Claude Code 顶层 JSON key 线序（在 CCH 签名前重排，不改动非标准 key 相对顺序）
+const orderClaudeTopLevelKeys = (payload) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return payload
+  }
+  const keys = Object.keys(payload)
+  if (keys.length <= 1) {
+    return payload
+  }
+  let alreadyOrdered = true
+  let prevRank = 0
+  for (const key of keys) {
+    const rank = CLAUDE_TOP_LEVEL_KEY_RANK[key] ?? 100
+    if (rank < prevRank) {
+      alreadyOrdered = false
+      break
+    }
+    prevRank = rank
+  }
+  if (alreadyOrdered) {
+    return payload
+  }
+  const sortedKeys = keys.slice().sort((left, right) => {
+    const leftRank = CLAUDE_TOP_LEVEL_KEY_RANK[left] ?? 100
+    const rightRank = CLAUDE_TOP_LEVEL_KEY_RANK[right] ?? 100
+    return leftRank - rightRank
+  })
+  const ordered = {}
+  for (const key of sortedKeys) {
+    ordered[key] = payload[key]
+  }
+  return ordered
+}
+
+const deriveStableUuid = (seed) => {
+  const bytes = crypto.createHash('sha256').update(seed, 'utf8').digest().subarray(0, 16)
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = bytes.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+const deriveAccountDeviceId = (accountId) =>
+  crypto
+    .createHash('sha256')
+    .update(`crs-device:${accountId || 'default'}`, 'utf8')
+    .digest('hex')
+
+const deriveAccountSessionId = (accountId, sessionHash) =>
+  sessionHash ? deriveStableUuid(`crs-session:${accountId || 'default'}:${sessionHash}`) : crypto.randomUUID()
+
+const deriveAccountPromptId = (accountId, sessionHash, fallbackSessionId = '') =>
+  deriveStableUuid(`crs-prompt:${accountId || 'default'}:${sessionHash || fallbackSessionId || 'default'}`)
 
 class ClaudeRelayService {
   constructor() {
@@ -497,18 +565,12 @@ class ClaudeRelayService {
       // 生成会话哈希用于sticky会话
       const sessionHash = sessionHelper.generateSessionHash(requestBody)
 
-      // 选择可用的Claude账户（支持专属绑定和sticky会话）
+      // 选择可用的Claude账户（支持专属绑定和sticky会话；直接传 apiKeyData 继承分组 hold 归属）
       let accountSelection
       try {
+        apiKeyData._isClaudeCode = this.isRealClaudeCodeRequest(requestBody) === true
         accountSelection = await trackRequestTiming(clientRequest, 'scheduling', () =>
-          unifiedClaudeScheduler.selectAccountForApiKey(
-            {
-              ...apiKeyData,
-              _isClaudeCode: this.isRealClaudeCodeRequest(requestBody) === true,
-            },
-            sessionHash,
-            requestBody.model,
-          ),
+          unifiedClaudeScheduler.selectAccountForApiKey(apiKeyData, sessionHash, requestBody.model),
         )
       } catch (error) {
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -655,6 +717,8 @@ class ClaudeRelayService {
       const processedBody = this._processRequestBody(requestBody, account, isRealClaudeCodeRequest, {
         clientBetaHeader: clientHeaders?.['anthropic-beta'] || clientHeaders?.['Anthropic-Beta'] || '',
         clientUserAgent: clientHeaders?.['user-agent'] || clientHeaders?.['User-Agent'] || '',
+        accountId,
+        sessionHash,
       })
       // 内存优化：存储到 bodyStore，避免闭包捕获
       const originalBodyString = JSON.stringify(processedBody)
@@ -744,7 +808,7 @@ class ClaudeRelayService {
         return { response, retryCount }
       }
 
-      let requestOptions = { ...options, clientRequest }
+      let requestOptions = { ...options, clientRequest, sessionHash }
       let { response, retryCount } = await makeRequestWithRetries(requestOptions)
 
       // 被动健康检查：拿到 HTTP 响应即代理传输成功（含 4xx/5xx，不归咎代理）
@@ -1311,14 +1375,16 @@ class ClaudeRelayService {
     }
 
     // 如果不是真实的 Claude Code 请求且缺少 metadata.user_id，注入合法的 user_id
-    // 非 Claude Code 客户端通常不发送 metadata，补全后避免上游检测到缺失
+    // 按 accountId 派生稳定 device_id，按 accountId + sessionHash 派生稳定 session_id（凭据 + 会话隔离）
     if (!isRealClaudeCode) {
       if (!processedBody.metadata || typeof processedBody.metadata !== 'object') {
         processedBody.metadata = {}
       }
       if (!processedBody.metadata.user_id || typeof processedBody.metadata.user_id !== 'string') {
-        const deviceId = crypto.createHash('sha256').update('relay-generated-device').digest('hex')
-        const sessionId = crypto.randomUUID()
+        const effectiveAccountId = options.accountId || account?.id || ''
+        const effectiveSessionHash = options.sessionHash || sessionHelper.generateSessionHash(processedBody) || ''
+        const deviceId = deriveAccountDeviceId(effectiveAccountId)
+        const sessionId = deriveAccountSessionId(effectiveAccountId, effectiveSessionHash)
         processedBody.metadata.user_id = JSON.stringify({
           device_id: deviceId,
           account_uuid: '',
@@ -1581,19 +1647,35 @@ class ClaudeRelayService {
     headers['User-Agent'] = userAgent
     headers['Accept'] = acceptHeader
 
-    // DEC_20261001_114137 官方每请求带会话头；客户端未带时取 metadata.user_id 的 session_id
+    // DEC_20261001_114137 官方每请求带会话头；客户端未带时取 metadata.user_id 的 session_id 或按凭据+会话派生
     const sessionHeaderKey = Object.keys(headers).find((key) => key.toLowerCase() === CLAUDE_CODE_SESSION_ID_HEADER)
     if (!sessionHeaderKey) {
-      const metadataSessionId = metadataUserIdHelper.extractSessionId(requestPayload?.metadata?.user_id)
+      const metadataSessionId =
+        metadataUserIdHelper.extractSessionId(requestPayload?.metadata?.user_id) ||
+        (sessionHash ? deriveAccountSessionId(accountId, sessionHash) : '')
       if (metadataSessionId) {
         headers['X-Claude-Code-Session-Id'] = metadataSessionId
       }
+    }
+
+    // 客户端未传 X-Claude-Code-Prompt-Id 时按 accountId + sessionHash 派生稳定值
+    const promptHeaderKey = Object.keys(headers).find((key) => key.toLowerCase() === 'x-claude-code-prompt-id')
+    if (!promptHeaderKey) {
+      const effectiveSessionId =
+        (sessionHeaderKey ? headers[sessionHeaderKey] : headers['X-Claude-Code-Session-Id']) ||
+        metadataUserIdHelper.extractSessionId(requestPayload?.metadata?.user_id) ||
+        ''
+      headers['X-Claude-Code-Prompt-Id'] = deriveAccountPromptId(accountId, sessionHash, effectiveSessionId)
     }
 
     // billing cc_version 与 outbound UA 同源（含 fp 重算）
     if (requestPayload && typeof requestPayload === 'object') {
       syncBillingHeaderVersion(requestPayload, userAgent)
       ensureBillingCchPlaceholder(requestPayload)
+      // 伪装请求在 CCH 签名前按原生 Claude Code 顶层 key 线序重排
+      if (!isRealClaudeCode) {
+        requestPayload = orderClaudeTopLevelKeys(requestPayload)
+      }
     }
 
     // 序列化请求体后签 cch，直接输出 UTF-8 Buffer 兼得 content-length（避免双重 UTF-8 编码）
@@ -1668,6 +1750,7 @@ class ClaudeRelayService {
     // 使用公共方法准备请求头和 payload
     const prepared = await this._prepareRequestHeadersAndPayload(body, clientHeaders, accountId, accessToken, {
       account,
+      sessionHash: requestOptions.sessionHash,
       requestOptions,
       isStream: false,
     })
@@ -1818,7 +1901,7 @@ class ClaudeRelayService {
     let selectedAccountId = null
     let proxyResolution = null
     let requestBodyStoreId = null
-    const releaseRequestResources = responseStream.req?._crsRetainRequestResources?.()
+    const releaseRequestResources = retainClaudeStreamResources(responseStream.req)
 
     try {
       // 调试日志：查看API Key数据（流式请求）
@@ -1835,18 +1918,12 @@ class ClaudeRelayService {
       // 生成会话哈希用于sticky会话
       const sessionHash = sessionHelper.generateSessionHash(requestBody)
 
-      // 选择可用的Claude账户（支持专属绑定和sticky会话）
+      // 选择可用的Claude账户（支持专属绑定和sticky会话；直接传 apiKeyData 继承分组 hold 归属）
       let accountSelection
       try {
+        apiKeyData._isClaudeCode = this.isRealClaudeCodeRequest(requestBody) === true
         accountSelection = await trackRequestTiming(responseStream.req, 'scheduling', () =>
-          unifiedClaudeScheduler.selectAccountForApiKey(
-            {
-              ...apiKeyData,
-              _isClaudeCode: this.isRealClaudeCodeRequest(requestBody) === true,
-            },
-            sessionHash,
-            requestBody.model,
-          ),
+          unifiedClaudeScheduler.selectAccountForApiKey(apiKeyData, sessionHash, requestBody.model),
         )
       } catch (error) {
         if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -2002,11 +2079,12 @@ class ClaudeRelayService {
       const processedBody = this._processRequestBody(requestBody, account, isRealClaudeCodeRequest, {
         clientBetaHeader: clientHeaders?.['anthropic-beta'] || clientHeaders?.['Anthropic-Beta'] || '',
         clientUserAgent: clientHeaders?.['user-agent'] || clientHeaders?.['User-Agent'] || '',
+        accountId,
+        sessionHash,
       })
       // 内存优化：存储到 bodyStore，不放入 requestOptions 避免闭包捕获
-      const originalBodyString = JSON.stringify(processedBody)
       const bodyStoreId = ++this._bodyStoreIdCounter
-      this.bodyStore.set(bodyStoreId, originalBodyString)
+      this.bodyStore.set(bodyStoreId, JSON.stringify(processedBody))
       requestBodyStoreId = bodyStoreId
 
       // 获取代理配置（解构改造后返回的 { agent, proxyId, contextKey }）
@@ -2112,7 +2190,7 @@ class ClaudeRelayService {
     const isOpusModelRequest = requestModelFamily === 'opus'
 
     // 使用公共方法准备请求头和 payload
-    const prepared = await this._prepareRequestHeadersAndPayload(body, clientHeaders, accountId, accessToken, {
+    let prepared = await this._prepareRequestHeadersAndPayload(body, clientHeaders, accountId, accessToken, {
       account,
       accountType,
       sessionHash,
@@ -2133,6 +2211,7 @@ class ClaudeRelayService {
       // DEC_20260905_163907
       let streamSettled = false
       let backpressure = null
+      let keepalive = null
       let finishStreamResponse = null
       const onClientClose = () => {
         if (!responseStream.writableEnded) {
@@ -2144,6 +2223,7 @@ class ClaudeRelayService {
           return
         }
         streamSettled = true
+        keepalive?.stop()
         backpressure?.dispose()
         responseStream.removeListener('close', onClientClose)
         if (isStreamWritable(responseStream)) {
@@ -2159,6 +2239,7 @@ class ClaudeRelayService {
           return
         }
         streamSettled = true
+        keepalive?.stop()
         backpressure?.dispose()
         responseStream.removeListener('close', onClientClose)
         if (isStreamWritable(responseStream)) {
@@ -2728,8 +2809,22 @@ class ClaudeRelayService {
           return
         }
 
-        // 收到成功响应头（HTTP 200），立即调用回调释放队列锁
-        // 此时请求已被 Claude API 接受并计入 RPM 配额，无需等待响应完成
+        // 收到成功响应头（HTTP 200），已越过最后一次重试节点、不再重发 bodyBuffer
+        // 1. 立即释放本次请求的局部 bodyBuffer / requestPayload 与 bodyStore 备份引用（不改动 req.body）
+        const streamModel = body?.model ?? 'unknown'
+        const isAgentViewAux = this._isAgentViewAuxiliaryRequest(body, clientHeaders)
+        if (prepared) {
+          prepared.bodyBuffer = null
+          prepared.requestPayload = null
+          prepared = null
+        }
+        bodyPayload = null
+        if (requestOptions.bodyStoreId) {
+          this.bodyStore.delete(requestOptions.bodyStoreId)
+        }
+        body = null
+
+        // 2. 立即调用回调释放队列锁（请求已被 Claude API 接受并计入 RPM 配额）
         if (onResponseStart && typeof onResponseStart === 'function') {
           try {
             await onResponseStart()
@@ -2738,8 +2833,25 @@ class ClaudeRelayService {
           }
         }
 
+        // 3. 阶段二 SSE 保活：仅在收到上游 200 且提交 writeHead(200) 之后启动 15s 心跳
+        if (
+          !responseStream.headersSent &&
+          isStreamWritable(responseStream) &&
+          typeof responseStream.writeHead === 'function'
+        ) {
+          const existingConnection = responseStream.getHeader ? responseStream.getHeader('Connection') : null
+          responseStream.writeHead(200, {
+            'Content-Type': responseStream.getHeader?.('Content-Type') || 'text/event-stream',
+            'Cache-Control': responseStream.getHeader?.('Cache-Control') || 'no-cache',
+            Connection: existingConnection || 'keep-alive',
+          })
+        }
+        if (isStreamWritable(responseStream) && responseStream.headersSent) {
+          keepalive = createSseKeepalive(responseStream, 15000)
+        }
+
         const parser = new IncrementalSSEParser()
-        const state = new ClaudeStreamState({ model: body?.model ?? 'unknown' })
+        const state = new ClaudeStreamState({ model: streamModel })
         const finalizeUsage = createClaudeStreamFinalizer({
           state,
           usageCallback,
@@ -2872,8 +2984,8 @@ class ClaudeRelayService {
                       url: this.claudeApiUrl,
                       method: 'POST',
                       requestHeaders: clientHeaders,
-                      requestBody: body,
-                      model: body?.model,
+                      requestBody: { model: streamModel },
+                      model: streamModel,
                       sessionId: sessionHash,
                       responseStatus: 429,
                       responseHeaders: res.headers,
@@ -2885,7 +2997,7 @@ class ClaudeRelayService {
                 logger.warn(
                   ` [Stream] Account ${accountId} hit ${requestModelFamily} limit, resets at ${new Date(parsedResetTimestamp * 1000).toISOString()}`,
                 )
-              } else if (this._isAgentViewAuxiliaryRequest(body, clientHeaders)) {
+              } else if (isAgentViewAux) {
                 logger.warn(
                   ` [Stream] Agent View auxiliary request hit rate limit at stream end for account ${accountId}; skipping account-level rate-limit marking`,
                 )
@@ -2900,8 +3012,8 @@ class ClaudeRelayService {
                   url: this.claudeApiUrl,
                   method: 'POST',
                   requestHeaders: clientHeaders,
-                  requestBody: body,
-                  model: body?.model,
+                  requestBody: { model: streamModel },
+                  model: streamModel,
                   sessionId: sessionHash,
                   responseStatus: historyStatusNoReset,
                   responseHeaders: res.headers,
@@ -2935,8 +3047,8 @@ class ClaudeRelayService {
                   url: this.claudeApiUrl,
                   method: 'POST',
                   requestHeaders: clientHeaders,
-                  requestBody: body,
-                  model: body?.model,
+                  requestBody: { model: streamModel },
+                  model: streamModel,
                   sessionId: sessionHash,
                   responseStatus: 429,
                   responseHeaders: res.headers,
@@ -2961,8 +3073,8 @@ class ClaudeRelayService {
                   url: this.claudeApiUrl,
                   method: 'POST',
                   requestHeaders: clientHeaders,
-                  requestBody: body,
-                  model: body?.model,
+                  requestBody: { model: streamModel },
+                  model: streamModel,
                   sessionId: sessionHash,
                   responseStatus: historyStatusNonAuth,
                   responseHeaders: res.headers,
@@ -3024,6 +3136,8 @@ class ClaudeRelayService {
               })
             }
             settleStreamErr(error)
+          } finally {
+            keepalive?.stop()
           }
         }
 
@@ -3031,6 +3145,7 @@ class ClaudeRelayService {
           if (finishing || streamSettled) {
             return
           }
+          keepalive?.touch()
           try {
             // 客户端断开时跳过写回，仍读取官方累计用量。
             if (!forwardFrames(parser.feedFrames(chunk))) {

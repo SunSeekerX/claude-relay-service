@@ -360,7 +360,9 @@ class DroidRelayService {
       }
     } catch (error) {
       // 被动健康检查：上报连接级故障（classifyBusinessTraffic 区分传输错误 vs 上游响应，不误熔断）
-      proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, error)
+      if (proxyResolution) {
+        proxyResolver.report(proxyResolution.proxyId, proxyResolution.contextKey, error)
+      }
       // 客户端主动断开连接是正常情况，使用 INFO 级别
       if (error.message === 'Client disconnected') {
         logger.info(`Droid relay ended: Client disconnected`)
@@ -694,7 +696,9 @@ class DroidRelayService {
         // 设置流式响应头
         clientResponse.setHeader('Content-Type', 'text/event-stream')
         clientResponse.setHeader('Cache-Control', 'no-cache')
-        clientResponse.setHeader('Connection', 'keep-alive')
+        if (!clientResponse.getHeader?.('Connection')) {
+          clientResponse.setHeader('Connection', 'keep-alive')
+        }
 
         backpressure = createStreamBackpressure(res, clientResponse)
         res.on('data', (chunk) => {

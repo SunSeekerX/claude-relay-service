@@ -33,13 +33,13 @@
 
 ## 浏览器自动化与文件权限偏好 (2026-10-27)
 
-- 截图和 UI 验证复用统一托管入口, 不临时裸启 Chrome/Edge 后只靠 child.kill() 收尾。沿用 Windows Node/pnpm 和现有依赖, 不为截图另装运行时或浏览器。
+- Windows 命令/编译测试、截图与 UI 验证统一复用托管入口 `D:/code/ssx/llysc/server_data/dev_tools/browser/run.mjs --cwd D:/code/ssx/claude-relay-service`（支持 Node/PS1 及 `pnpm`/`tsc`/`go` 等任意 Windows 程序、`--timeout-ms`、`--env K=V`、`--artifact-dir`，`--` 后传目标与参数，交付前跑 `--verify-clean` 退出自检；使用说明见同目录 `README.md`），不临时裸启 Chrome/Edge 后只靠 `child.kill()` 收尾；从 WSL 非交互调用且无需 stdin 时前置 `< /dev/null`。沿用 Windows Node/pnpm 和现有依赖，不另装运行时或浏览器。
+- MySQL/ClickHouse/Redis 只读查库优先复用 `D:/code/ssx/llysc/server_data/dev_tools/ops_query.mjs --cwd D:/code/ssx/claude-relay-service`。
 - Windows 侧用 Job Object 托管本任务进程树并设置总超时, 覆盖正常结束、异常、超时及宿主被强杀。脚本仍在 finally 中有界关闭 CDP/Browser.close, 不只依赖 WSL timeout 或退出回调。
 - 每次使用独立 profile 和随机调试端口, 记录任务、PID、日志位置; 结束后核验本任务进程已退出。真实浏览器和其他任务实例不在回收范围, 不以全机 chrome.exe 清零作为验收条件。
 - 自动回收仅限本任务明确拥有的进程树; 历史或归属不明进程先只读列出证据, 获得对应授权后再处理。禁止按进程名批量强杀或仅凭年龄结束其他任务, 默认不注册全局定时清理。
 - 文件权限只处理本次实际修改的精确路径。禁止对仓库根、Windows 挂载盘、node_modules 或依赖缓存执行 chmod -R/chown -R; 目录变量须非空且核验真实路径, 切目录失败立即停止, 不退回当前目录继续操作。
-- profile、截图及日志放目标项目已忽略的 .agent_tmp/日期_任务名/, 附用途和验证结果; 未获清理授权不删除历史产物。此偏好只约束开发验证, 不改变产品浏览器、登录或常驻实例的生命周期。
-- 本机统一入口为 D:/code/ssx/llysc/server_data/dev_tools/browser/run.mjs, 用 Windows Node 执行, --cwd 指定目标项目, -- 后传脚本和参数; 使用说明见同目录 README.md。其他机器按实际仓库位置定位。
+- `.agent_tmp/` 实行三层与防重复治理：`_runs/` 存机器托管滚动流水（自动保留最近 30 条成功 + 50 条失败）、`_cache/` 存离线构建缓存、`YYYYMMDD_任务名/` 仅存人工可读证据（SQL、结果数据、截图与简短 `README.md`）；**有标准底座严禁在 `.agent_tmp/` 手搓 `run_job.ps1`、`exec_win.mjs`、数据库连库脚本或 Vite 隔离构建脚本**；同任务调参直接改原文件禁裂变 `v2/part2/scan2` 副本；收尾当场清理任务目录内临时 `browser-profile-*`、独立 `ui_bundle/dist` 与 `*.exe/*.test` 编译产物。此偏好只约束开发验证，不改变产品浏览器、登录或常驻实例的生命周期。
 
 ## Node.js 与 pnpm 偏好 (2026-10-27)
 
@@ -61,7 +61,7 @@
 - JS/TS 使用完整命名、const、小写下划线文件名、单行必要注释；函数定义统一使用 `const name = (...) => {}`，异步函数使用 `const name = async (...) => {}`，简单返回写成单行；禁止冗余的具名 function 表达式。仅当需要动态 this、arguments、构造器或生成器语义时保留 function。禁止内部 || 默认值和 as any 绕过。环境变量只在配置模块读取。
 - 前端文字不小于 14px；可选值应可点选。Git 仅允许只读查询。
 - 已授权任务所需的依赖安装、更新、移除，以及编译、构建、lint、类型检查和本地测试，可从 WSL 调用 Windows 工具直接执行，无需逐项确认；用户当次“只读、不要测试”等明确限制优先。沿用 package.json 固定的 Windows pnpm 与现有锁文件，恢复依赖优先 `pnpm install --frozen-lockfile`，不顺手升级无关依赖或替换包管理器。
-- 从 WSL 经 `cmd.exe /d /c`、PowerShell 或 Windows 可执行文件发起，在对应 Windows 项目目录运行；首次使用或环境变化时核对实际程序、子进程与工作目录，Node 的 `process.platform` 应为 `win32`。禁止在 WSL 内另装 Linux 项目依赖/工具链，或用 Linux 工具重建、覆盖 Windows node_modules；工具不可调用时报告阻塞，不回退 Linux 安装或擅自重配全局环境。
+- 从 WSL 非交互调用 Windows 程序时优先用非 PTY 通道（无需 stdin 时前置 `< /dev/null`），统一通过 Windows Node 执行 `D:/code/ssx/llysc/server_data/dev_tools/browser/run.mjs --cwd D:/code/ssx/claude-relay-service` 托管运行并跑 `--verify-clean` 退出核验；首次使用或环境变化时核对实际程序、子进程与工作目录，Node 的 `process.platform` 应为 `win32`。禁止在 WSL 内另装 Linux 项目依赖/工具链，或用 Linux 工具重建、覆盖 Windows node_modules；工具不可调用时报告阻塞，不回退 Linux 安装或擅自重配全局环境。
 - 执行前查看脚本实际行为；本地依赖与检查授权不包含数据库清理/迁移、真实支付或上游操作、生产写入、服务重启和发布部署。获授权的隔离镜像构建可安装声明依赖，不回写宿主依赖目录。
 
 ## 对外管理 API
@@ -100,7 +100,7 @@
 ## 本仓前端 UI
 
 - 管理后台复用 web/admin-spa 现有 Vue、UnoCSS、主题、时间及复制组件，以下要求按本仓实现落地。
-- 表格完整展示优先；内容能放下时按内容收宽，限宽会制造横滚或遮挡列时使用可用空间，不为留白强行收窄。视窗确实放不下时才使用表格内部横滚，不隐藏滚动条掩盖列。
+- 表格与树形组件完整展示优先（单元格及各级展开节点文字无无故 `...` 截断，单列自动测宽设像素上限防超长文本失控）；表格外框按各列真实内容总宽紧凑收敛，严禁无故用 `fit` / `width: 100%` 将窄中表格强拉满屏；仅真实内容总宽超出视口时才使用表格内部横滚，不隐藏滚动条掩盖列。
 - 日期时间列完整单行显示，按实际字体、字号、密度及复制模式适配宽度，预留单元格 padding、排序标识和复制按钮空间；不固定 210px、不截断、不依赖 tooltip。覆盖普通、嵌套与虚拟表格，虚拟行高同时容纳时间、状态和复制按钮。
 - 列表、历史、日志和选择弹窗保持稳定外框，桌面使用完整 flex/min-height 布局链及明确表格高度，占满扣除工具栏、提示及分页后的剩余区域；分页、关闭和提交常驻，加载、空态、错误和切页签不改变外框。短表单自然紧凑，手机沿用现有正文滚动约束。
 - 审计记录展示操作人、变更对象的可读名称/账号、关联信息、具体字段和修改前后值；历史快照与原始值优先，当前资料仅辅助定位，缺少名称时保留明确的历史编号。名称补全按当前分页结果批量读取，沿用本项目现有存储和保留策略。

@@ -163,8 +163,26 @@ export const MODEL_FALLBACK_PRICING = {
     cache_read_input_token_cost: 2e-7,
     provider_specific_entry: { fast: 2.0 },
   },
+  // Claude 5.6 对齐官方定价（与 5.5 保持同档输入/输出/5m/1h 缓存与上下文定价）
+  'claude-opus-5-6': {
+    ...CLAUDE_SHARED_META,
+    input_cost_per_token: 4e-6,
+    output_cost_per_token: 2e-5,
+    cache_creation_input_token_cost: 5e-6,
+    cache_creation_input_token_cost_above_1hr: 8e-6,
+    cache_read_input_token_cost: 2e-7,
+    provider_specific_entry: { fast: 2.0 },
+  },
   // sub2api resources（platform.claude.com sonnet-5-5 overview）
   'claude-sonnet-5-5': {
+    ...CLAUDE_SHARED_META,
+    input_cost_per_token: 2e-6,
+    output_cost_per_token: 1e-5,
+    cache_creation_input_token_cost: 2.5e-6,
+    cache_creation_input_token_cost_above_1hr: 4e-6,
+    cache_read_input_token_cost: 2e-7,
+  },
+  'claude-sonnet-5-6': {
     ...CLAUDE_SHARED_META,
     input_cost_per_token: 2e-6,
     output_cost_per_token: 1e-5,

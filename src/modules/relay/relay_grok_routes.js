@@ -32,7 +32,29 @@ router.post(['/v1/stt', '/stt'], authenticateApiKey, async (req, res) => {
 
 const hasGrokPermission = (apiKeyData) => apiKeyService.hasPermission(apiKeyData?.permissions, 'grok')
 
-const resolveSessionHash = (req) => {
+const firstNonEmptyHeader = (headers, names) => {
+  if (!headers || typeof headers !== 'object') {
+    return null
+  }
+  for (const name of names) {
+    const raw = headers[name]
+    const value = Array.isArray(raw) ? raw[0] : raw
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim()
+    }
+  }
+  return null
+}
+
+export const resolveSessionHash = (req) => {
+  const grokSessionId = firstNonEmptyHeader(req.headers, [
+    'x-grok-conv-id',
+    'x-grok-conv-group-id',
+    'x-grok-session-id',
+  ])
+  if (grokSessionId) {
+    return crypto.createHash('sha256').update(grokSessionId).digest('hex')
+  }
   if (typeof sessionHelper.generateSessionHash === 'function' && req.body) {
     try {
       const fromHelper = sessionHelper.generateSessionHash(req.body)
@@ -44,8 +66,7 @@ const resolveSessionHash = (req) => {
     }
   }
   const sessionId =
-    req.headers['session_id'] ||
-    req.headers['x-session-id'] ||
+    firstNonEmptyHeader(req.headers, ['session_id', 'x-session-id']) ||
     req.body?.session_id ||
     req.body?.conversation_id ||
     null

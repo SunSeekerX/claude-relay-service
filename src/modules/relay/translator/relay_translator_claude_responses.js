@@ -1,7 +1,9 @@
+import crypto from 'node:crypto'
 import { parseLosslessJson } from '../../../common/lossless_json.js'
 // Claude Messages ↔ OpenAI Responses 双向转换（对齐 CLIProxyAPI/sub2api 核心字段）
 import * as thinkingMap from './relay_translator_thinking.js'
 import { mergeClaudeMessageTurns } from '../relay_claude_message_turns.js'
+import { extractSessionId } from '../relay_metadata_user_id_helper.js'
 import { resolveResponsesConfiguration } from '../relay_responses_configuration.js'
 import { responsesTextToClaudeOutputConfig } from './relay_translator_response_format.js'
 import { TranslatorFormat, TranslatorQuality } from './relay_translator_formats.js'
@@ -20,6 +22,48 @@ export {
 } from './relay_translator_responses_stream.js'
 
 const generateId = (prefix) => `${prefix}_${Math.random().toString(36).slice(2, 12)}`
+
+const normalizeCacheControl = (cacheControl) => {
+  if (!cacheControl || typeof cacheControl !== 'object') {
+    return null
+  }
+  const normalized = { type: cacheControl.type || 'ephemeral' }
+  if (typeof cacheControl.ttl === 'string' && cacheControl.ttl) {
+    normalized.ttl = cacheControl.ttl
+  }
+  if (typeof cacheControl.scope === 'string' && cacheControl.scope) {
+    normalized.scope = cacheControl.scope
+  }
+  return normalized
+}
+
+const attachCacheControl = (target, cacheControl) => {
+  const normalized = normalizeCacheControl(cacheControl)
+  if (normalized && target && typeof target === 'object') {
+    target.cache_control = normalized
+  }
+  return target
+}
+
+const derivePromptCacheKey = (body, instructions) => {
+  if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim()) {
+    return body.prompt_cache_key.trim()
+  }
+  const rawUserId = typeof body.metadata?.user_id === 'string' ? body.metadata.user_id.trim() : ''
+  const sessionId = extractSessionId(rawUserId)
+  if (sessionId) {
+    return `cc_sess_${sessionId}`
+  }
+  if (rawUserId) {
+    const userHash = crypto.createHash('sha256').update(rawUserId, 'utf8').digest('hex').slice(0, 32)
+    return `cc_user_${userHash}`
+  }
+  if (typeof instructions === 'string' && instructions.trim()) {
+    const sysHash = crypto.createHash('sha256').update(instructions, 'utf8').digest('hex').slice(0, 32)
+    return `cc_sys_${sysHash}`
+  }
+  return ''
+}
 
 const safeJsonParse = (text, fallback = {}) => {
   if (typeof text !== 'string') {
@@ -61,33 +105,47 @@ const claudeContentToResponsesInputParts = (content) => {
       continue
     }
     if (block.type === 'text') {
-      parts.push({ type: 'input_text', text: block.text || '' })
+      parts.push(attachCacheControl({ type: 'input_text', text: block.text || '' }, block.cache_control))
     } else if (block.type === 'image' && block.source) {
       if (block.source.type === 'base64') {
         const mediaType = block.source.media_type || 'image/png'
-        parts.push({
-          type: 'input_image',
-          image_url: `data:${mediaType};base64,${block.source.data || ''}`,
-        })
+        parts.push(
+          attachCacheControl(
+            {
+              type: 'input_image',
+              image_url: `data:${mediaType};base64,${block.source.data || ''}`,
+            },
+            block.cache_control,
+          ),
+        )
       } else if (block.source.type === 'url' && block.source.url) {
-        parts.push({ type: 'input_image', image_url: block.source.url })
+        parts.push(attachCacheControl({ type: 'input_image', image_url: block.source.url }, block.cache_control))
       } else {
         throw unsupportedReplay('This image source cannot be shared across providers')
       }
     } else if (block.type === 'document' && block.source) {
       const { source } = block
       if (source.type === 'text') {
-        parts.push({ type: 'input_text', text: source.data ?? '' })
+        parts.push(attachCacheControl({ type: 'input_text', text: source.data ?? '' }, block.cache_control))
       } else if (source.type === 'content') {
-        parts.push(...claudeContentToResponsesInputParts(source.content))
+        const nestedParts = claudeContentToResponsesInputParts(source.content)
+        if (block.cache_control && nestedParts.length > 0 && !nestedParts.at(-1).cache_control) {
+          attachCacheControl(nestedParts.at(-1), block.cache_control)
+        }
+        parts.push(...nestedParts)
       } else if (source.type === 'base64') {
-        parts.push({
-          type: 'input_file',
-          filename: block.title ?? 'document.pdf',
-          file_data: `data:${source.media_type ?? 'application/pdf'};base64,${source.data ?? ''}`,
-        })
+        parts.push(
+          attachCacheControl(
+            {
+              type: 'input_file',
+              filename: block.title ?? 'document.pdf',
+              file_data: `data:${source.media_type ?? 'application/pdf'};base64,${source.data ?? ''}`,
+            },
+            block.cache_control,
+          ),
+        )
       } else if (source.type === 'url') {
-        parts.push({ type: 'input_file', file_url: source.url })
+        parts.push(attachCacheControl({ type: 'input_file', file_url: source.url }, block.cache_control))
       } else {
         throw Object.assign(new Error('This document source cannot be shared across providers'), {
           statusCode: 400,
@@ -106,10 +164,10 @@ const claudeContentToResponsesInputParts = (content) => {
 const responsesContentToClaude = (content) =>
   content.map((part) => {
     if (['input_text', 'output_text', 'text'].includes(part?.type)) {
-      return { type: 'text', text: part.text ?? '' }
+      return attachCacheControl({ type: 'text', text: part.text ?? '' }, part.cache_control)
     }
     if (part?.type === 'refusal') {
-      return { type: 'text', text: part.refusal ?? '' }
+      return attachCacheControl({ type: 'text', text: part.refusal ?? '' }, part.cache_control)
     }
     if (part?.type === 'input_image') {
       const url = part.image_url?.url ?? part.image_url
@@ -117,26 +175,38 @@ const responsesContentToClaude = (content) =>
         throw unsupportedReplay('Provider-scoped image IDs cannot be shared across providers')
       }
       const data = url.match(/^data:([^;]+);base64,([\s\S]+)$/)
-      return {
-        type: 'image',
-        source: data ? { type: 'base64', media_type: data[1], data: data[2] } : { type: 'url', url },
-      }
+      return attachCacheControl(
+        {
+          type: 'image',
+          source: data ? { type: 'base64', media_type: data[1], data: data[2] } : { type: 'url', url },
+        },
+        part.cache_control,
+      )
     }
     if (part?.type === 'input_file') {
       if (part.file_url) {
-        return { type: 'document', source: { type: 'url', url: part.file_url } }
+        return attachCacheControl({ type: 'document', source: { type: 'url', url: part.file_url } }, part.cache_control)
       }
       if (part.file_data) {
         const data = part.file_data.match(/^data:([^;]+);base64,([\s\S]+)$/)
         const mime = data?.[1] ?? 'application/pdf'
         if (mime === 'application/pdf') {
-          return { type: 'document', source: { type: 'base64', media_type: mime, data: data?.[2] ?? part.file_data } }
+          return attachCacheControl(
+            {
+              type: 'document',
+              source: { type: 'base64', media_type: mime, data: data?.[2] ?? part.file_data },
+            },
+            part.cache_control,
+          )
         }
         if (mime.startsWith('text/')) {
-          return {
-            type: 'document',
-            source: { type: 'text', media_type: 'text/plain', data: Buffer.from(data[2], 'base64').toString('utf8') },
-          }
+          return attachCacheControl(
+            {
+              type: 'document',
+              source: { type: 'text', media_type: 'text/plain', data: Buffer.from(data[2], 'base64').toString('utf8') },
+            },
+            part.cache_control,
+          )
         }
       }
       throw unsupportedReplay('This provider-scoped or unsupported file cannot be shared across providers')
@@ -163,16 +233,21 @@ export const convertClaudeRequestToResponses = (claudeRequest, options = {}) => 
             throw unsupportedReplay('Responses cannot represent a running Claude tool. Send its final result instead.')
           }
           const parts = Array.isArray(result.content) ? claudeContentToResponsesInputParts(result.content) : null
-          input.push({
-            type: 'function_call_output',
-            call_id: result.tool_use_id,
-            output:
-              result.is_error === true
-                ? parts
-                  ? [{ type: 'input_text', text: '[tool_result is_error=true]' }, ...parts]
-                  : `[tool_result is_error=true]\n${String(result.content ?? '')}`
-                : (parts ?? String(result.content ?? '')),
-          })
+          input.push(
+            attachCacheControl(
+              {
+                type: 'function_call_output',
+                call_id: result.tool_use_id,
+                output:
+                  result.is_error === true
+                    ? parts
+                      ? [{ type: 'input_text', text: '[tool_result is_error=true]' }, ...parts]
+                      : `[tool_result is_error=true]\n${String(result.content ?? '')}`
+                    : (parts ?? String(result.content ?? '')),
+              },
+              result.cache_control,
+            ),
+          )
         }
         if (other.length > 0) {
           input.push({
@@ -200,24 +275,29 @@ export const convertClaudeRequestToResponses = (claudeRequest, options = {}) => 
               input.push({
                 type: 'message',
                 role: 'assistant',
-                content: [{ type: 'output_text', text: block.thinking }],
+                content: [attachCacheControl({ type: 'output_text', text: block.thinking }, block.cache_control)],
               })
             }
           } else if (block?.type === 'text') {
             const previous = input.at(-1)
-            const part = { type: 'output_text', text: block.text ?? '' }
+            const part = attachCacheControl({ type: 'output_text', text: block.text ?? '' }, block.cache_control)
             if (previous?.type === 'message' && previous.role === 'assistant') {
               previous.content.push(part)
             } else {
               input.push({ type: 'message', role: 'assistant', content: [part] })
             }
           } else if (block?.type === 'tool_use') {
-            input.push({
-              type: 'function_call',
-              call_id: block.id || generateId('call'),
-              name: block.name,
-              arguments: JSON.stringify(block.input ?? {}),
-            })
+            input.push(
+              attachCacheControl(
+                {
+                  type: 'function_call',
+                  call_id: block.id || generateId('call'),
+                  name: block.name,
+                  arguments: JSON.stringify(block.input ?? {}),
+                },
+                block.cache_control,
+              ),
+            )
           }
         }
       } else if (typeof content === 'string') {
@@ -249,13 +329,16 @@ export const convertClaudeRequestToResponses = (claudeRequest, options = {}) => 
         if (tool.type && !['custom', 'function'].includes(tool.type)) {
           throw unsupportedReplay(`Claude server tool ${tool.type} cannot execute on a Responses backend`)
         }
-        return {
-          type: 'function',
-          name: tool.name,
-          description: tool.description || '',
-          parameters: tool.input_schema || tool.parameters || { type: 'object', properties: {} },
-          strict: tool.strict === true,
-        }
+        return attachCacheControl(
+          {
+            type: 'function',
+            name: tool.name,
+            description: tool.description || '',
+            parameters: tool.input_schema || tool.parameters || { type: 'object', properties: {} },
+            strict: tool.strict === true,
+          },
+          tool.cache_control,
+        )
       })
   }
 
@@ -286,6 +369,11 @@ export const convertClaudeRequestToResponses = (claudeRequest, options = {}) => 
     result.max_output_tokens = body.max_tokens
   }
 
+  const promptCacheKey = derivePromptCacheKey(body, instructions)
+  if (promptCacheKey) {
+    result.prompt_cache_key = promptCacheKey
+  }
+
   return result
 }
 
@@ -295,7 +383,11 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
   )
   const toolMap = buildResponsesToolMap(body)
   const messages = []
-  let system = body.instructions || ''
+  const systemBlocks = []
+  let hasSystemCacheControl = false
+  if (typeof body.instructions === 'string' && body.instructions) {
+    systemBlocks.push({ type: 'text', text: body.instructions })
+  }
 
   const pushAssistantBlocks = (blocks) => {
     if (blocks.length === 0) {
@@ -332,18 +424,30 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
     if (item.type === 'message' || item.role) {
       const role = item.role || 'user'
       if (role === 'system' || role === 'developer') {
-        const texts = []
         const { content } = item
         if (typeof content === 'string') {
-          texts.push(content)
+          if (content) {
+            const block = attachCacheControl({ type: 'text', text: content }, item.cache_control)
+            if (block.cache_control) {
+              hasSystemCacheControl = true
+            }
+            systemBlocks.push(block)
+          }
         } else if (Array.isArray(content)) {
           for (const part of content) {
             if (part?.type === 'input_text' || part?.type === 'text') {
-              texts.push(part.text || '')
+              const block = attachCacheControl({ type: 'text', text: part.text || '' }, part.cache_control)
+              if (block.cache_control) {
+                hasSystemCacheControl = true
+              }
+              systemBlocks.push(block)
             }
           }
+          if (item.cache_control && systemBlocks.length > 0 && !systemBlocks.at(-1).cache_control) {
+            attachCacheControl(systemBlocks.at(-1), item.cache_control)
+            hasSystemCacheControl = true
+          }
         }
-        system = [system, ...texts].filter(Boolean).join('\n\n')
         continue
       }
       if (role === 'assistant') {
@@ -351,12 +455,15 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
         const blocks = []
         const { content } = item
         if (typeof content === 'string') {
-          blocks.push({ type: 'text', text: content })
+          blocks.push(attachCacheControl({ type: 'text', text: content }, item.cache_control))
         } else if (Array.isArray(content)) {
           for (const part of content) {
             if (part?.type === 'output_text' || part?.type === 'text') {
-              blocks.push({ type: 'text', text: part.text || '' })
+              blocks.push(attachCacheControl({ type: 'text', text: part.text || '' }, part.cache_control))
             }
+          }
+          if (item.cache_control && blocks.length > 0 && !blocks.at(-1).cache_control) {
+            attachCacheControl(blocks.at(-1), item.cache_control)
           }
         }
         pendingAssistant.push(...blocks)
@@ -367,14 +474,14 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
       const parts = []
       const { content } = item
       if (typeof content === 'string') {
-        parts.push({ type: 'text', text: content })
+        parts.push(attachCacheControl({ type: 'text', text: content }, item.cache_control))
       } else if (Array.isArray(content)) {
         for (const part of content) {
           if (!part) {
             continue
           }
           if (part.type === 'input_text' || part.type === 'text') {
-            parts.push({ type: 'text', text: part.text || '' })
+            parts.push(attachCacheControl({ type: 'text', text: part.text || '' }, part.cache_control))
           } else if (part.type === 'input_image') {
             parts.push(...responsesContentToClaude([part]))
           } else if (part.type === 'input_file') {
@@ -382,6 +489,9 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
           } else {
             throw unsupportedReplay(`Content ${part.type} cannot be shared across providers`)
           }
+        }
+        if (item.cache_control && parts.length > 0 && !parts.at(-1).cache_control) {
+          attachCacheControl(parts.at(-1), item.cache_control)
         }
       }
       messages.push({ role: 'user', content: parts.length ? parts : [{ type: 'text', text: '' }] })
@@ -401,12 +511,17 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
         throw unsupportedReplay('Encrypted tool arguments require their original provider')
       }
       const name = item.type === 'tool_search_call' ? 'tool_search' : item.name
-      pendingAssistant.push({
-        type: 'tool_use',
-        id: item.call_id || item.id || generateId('toolu'),
-        name: toolMap.name(name, item.namespace),
-        input: item.type === 'custom_tool_call' ? { input: item.input ?? '' } : safeJsonParse(item.arguments, {}),
-      })
+      pendingAssistant.push(
+        attachCacheControl(
+          {
+            type: 'tool_use',
+            id: item.call_id || item.id || generateId('toolu'),
+            name: toolMap.name(name, item.namespace),
+            input: item.type === 'custom_tool_call' ? { input: item.input ?? '' } : safeJsonParse(item.arguments, {}),
+          },
+          item.cache_control,
+        ),
+      )
       continue
     }
 
@@ -418,17 +533,20 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
       messages.push({
         role: 'user',
         content: [
-          {
-            type: 'tool_result',
-            tool_use_id: item.call_id,
-            content: Array.isArray(item.output)
-              ? responsesContentToClaude(item.output)
-              : item.type === 'tool_search_output'
-                ? JSON.stringify(item.tools ?? [])
-                : typeof item.output === 'string'
-                  ? item.output
-                  : JSON.stringify(item.output ?? ''),
-          },
+          attachCacheControl(
+            {
+              type: 'tool_result',
+              tool_use_id: item.call_id,
+              content: Array.isArray(item.output)
+                ? responsesContentToClaude(item.output)
+                : item.type === 'tool_search_output'
+                  ? JSON.stringify(item.tools ?? [])
+                  : typeof item.output === 'string'
+                    ? item.output
+                    : JSON.stringify(item.output ?? ''),
+            },
+            item.cache_control,
+          ),
         ],
       })
     }
@@ -442,12 +560,37 @@ export const convertResponsesRequestToClaude = (responsesRequest, options = {}) 
     stream: body.stream === true,
   }
 
-  if (system) {
-    claude.system = system
+  if (systemBlocks.length > 0) {
+    if (hasSystemCacheControl) {
+      claude.system = systemBlocks
+    } else {
+      const joinedSystem = systemBlocks
+        .map((block) => block.text)
+        .filter(Boolean)
+        .join('\n\n')
+      if (joinedSystem) {
+        claude.system = joinedSystem
+      }
+    }
   }
 
   if (Array.isArray(body.tools) || toolMap.tools.length > 0) {
-    claude.tools = toolMap.tools
+    if (Array.isArray(body.tools) && body.tools.length > 0) {
+      const cacheByName = new Map()
+      for (const rawTool of body.tools) {
+        const name = rawTool?.name || rawTool?.function?.name
+        const cacheControl = normalizeCacheControl(rawTool?.cache_control || rawTool?.function?.cache_control)
+        if (name && cacheControl) {
+          cacheByName.set(name, cacheControl)
+        }
+      }
+      claude.tools = toolMap.tools.map((tool) => {
+        const cacheControl = tool?.name ? cacheByName.get(tool.name) : null
+        return cacheControl && !tool.cache_control ? { ...tool, cache_control: cacheControl } : tool
+      })
+    } else {
+      claude.tools = toolMap.tools
+    }
   }
 
   const { toolChoice } = toolMap

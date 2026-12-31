@@ -29,6 +29,29 @@ export const ClaudeBeta = {
   perTurnTiming: 'timing-2026-09-09',
   midConversationToolChanges: 'mid-conversation-tool-changes-2026-07-01',
   inlineTools: 'inline-tools-2026-09-15',
+  // Claude Code 2.1.358 官方新增 Beta 常量
+  TOOL_SEARCH_TOOL: 'tool-search-tool-2025-10-19',
+  THINKING_DISPLAY_UPDATES: 'thinking-display-updates-2026-08-18',
+  THINKING_BINDING_CONTROLS: 'thinking-binding-controls-2026-08-01',
+  THINKING_RESUMPTION: 'thinking-resumption-2026-07-17',
+  MID_CONVERSATION_SYSTEM_CLEAR: 'mid-conversation-system-clear-at-2026-08-21',
+  OUTPUT_300K: 'output-300k-2026-03-24',
+  ADVISOR_TOOL: 'advisor-tool-2026-03-01',
+  TOOL_PROVENANCE: 'tool-provenance-2026-10-26',
+  REQUEST_TAGS: 'request-tags-2026-08-21',
+  MESSAGE_THREADS: 'message-threads-2026-12-01',
+  WEB_SEARCH_RESULTS_ONLY: 'web-search-results-only-2026-11-15',
+}
+
+const PRE_OUTPUT_300K_MODEL_RE =
+  /claude-(opus|sonnet)-4-[0-5](?!\d)|claude-(opus|sonnet)-4(?![-.]?\d)|claude-(opus|sonnet)-4-20250514/i
+
+const supportsOutput300k = (modelId) => {
+  const model = String(modelId || '').toLowerCase()
+  if (!model || !model.includes('claude-') || model.includes('claude-3-') || model.includes('haiku')) {
+    return false
+  }
+  return !PRE_OUTPUT_300K_MODEL_RE.test(model)
 }
 
 // 2.1.280 Ug 有序表中早于 opus-4-8 的模型不发 mid-conversation-system（kw 规则）
@@ -153,6 +176,15 @@ export const inferFeatureBetasFromBody = (body = {}) => {
     extras.push(ClaudeBeta.contextManagement)
   }
 
+  const thinkingDisplay = typeof body.thinking?.display === 'string' ? body.thinking.display.toLowerCase() : ''
+  if (thinkingDisplay === 'summarized' || thinkingDisplay === 'omitted') {
+    extras.push(ClaudeBeta.THINKING_DISPLAY_UPDATES)
+  }
+
+  if (Number(body.max_tokens) > 128000 && supportsOutput300k(model)) {
+    extras.push(ClaudeBeta.OUTPUT_300K)
+  }
+
   if (Array.isArray(body.tools)) {
     const hasDeferred = body.tools.some((tool) => tool && (tool.defer_loading || tool.eager_input_streaming))
     if (hasDeferred) {
@@ -161,6 +193,21 @@ export const inferFeatureBetasFromBody = (body = {}) => {
     const hasStrict = body.tools.some((tool) => tool && tool.strict)
     if (hasStrict) {
       extras.push(ClaudeBeta.structuredOutputs)
+    }
+    const hasToolSearch = body.tools.some(
+      (tool) =>
+        tool &&
+        ((typeof tool.type === 'string' && tool.type.startsWith('tool_search_tool_')) ||
+          (typeof tool.name === 'string' && tool.name.startsWith('tool_search_tool_'))),
+    )
+    if (hasToolSearch) {
+      extras.push(ClaudeBeta.TOOL_SEARCH_TOOL)
+    }
+    const hasAdvisorTool = body.tools.some(
+      (tool) => tool && typeof tool.type === 'string' && tool.type.startsWith('advisor_'),
+    )
+    if (hasAdvisorTool) {
+      extras.push(ClaudeBeta.ADVISOR_TOOL)
     }
   }
 

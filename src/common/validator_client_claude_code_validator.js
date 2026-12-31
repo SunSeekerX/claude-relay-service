@@ -8,6 +8,17 @@ import { env } from '../../config/env.js'
 const parsedMinMatches = parseInt(env.CLAUDE_CODE_MIN_SYSTEM_PROMPT_MATCHES)
 const MIN_SYSTEM_PROMPT_MATCHES = Number.isInteger(parsedMinMatches) && parsedMinMatches >= 0 ? parsedMinMatches : 0
 
+// Claude Code 2.1.351+ 后台会话状态分类器请求特征（X-App: cli-bg，无计费归因块与身份 prose）
+const CLAUDE_CODE_BACKGROUND_STATE_PROMPT_PREFIX =
+  'A user kicked off a Claude Code agent to do a coding task and walked away.'
+const CLAUDE_CODE_BACKGROUND_STATE_PROMPT_MIN_LEN = 8000
+const CLAUDE_CODE_BACKGROUND_STATE_MARKERS = [
+  'THE FOUR STATES',
+  'THE HARD BOUNDARIES',
+  'OTHER DISAMBIGUATION:',
+  '"output.result"',
+]
+
 /**
  * Claude Code CLI 验证器
  * 验证请求是否来自 Claude Code CLI
@@ -42,6 +53,31 @@ export class ClaudeCodeValidator {
   }
 
   /**
+   * 识别新版 Claude Code 后台会话状态分类器请求（避免误判为非 CLI 并改写请求）
+   * @param {Array} systemEntries
+   * @returns {boolean}
+   */
+  static isClaudeCodeBackgroundStatePrompt(systemEntries) {
+    if (!Array.isArray(systemEntries)) {
+      return false
+    }
+    for (const entry of systemEntries) {
+      if (!entry || entry.type !== 'text' || typeof entry.text !== 'string') {
+        continue
+      }
+      const { text } = entry
+      if (
+        text.length >= CLAUDE_CODE_BACKGROUND_STATE_PROMPT_MIN_LEN &&
+        text.startsWith(CLAUDE_CODE_BACKGROUND_STATE_PROMPT_PREFIX) &&
+        CLAUDE_CODE_BACKGROUND_STATE_MARKERS.every((marker) => text.includes(marker))
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /**
    * 检查请求中 system 条目的系统提示词匹配情况
    * @param {Object} body - 请求体
    * @param {number} [customThreshold] - 自定义相似度阈值
@@ -61,6 +97,10 @@ export class ClaudeCodeValidator {
     const systemEntries = Array.isArray(body.system) ? body.system : null
     if (!systemEntries) {
       return false
+    }
+
+    if (this.isClaudeCodeBackgroundStatePrompt(systemEntries)) {
+      return true
     }
 
     const threshold =

@@ -535,6 +535,36 @@ describe('clientErrorBuilder 纯函数', () => {
       expect(parsedMulti.message).not.toContain('https://api.openai.com')
     })
 
+    it('gateway_concurrency_limit 与 gateway_queue_full 双语化归为并发/排队限流而非请求参数错误', () => {
+      for (const [code, rawMsg, expectedZh] of [
+        [
+          'gateway_concurrency_limit',
+          'Concurrency limit exceeded for account, please retry later.',
+          '并发请求数已达上限，请稍后重试',
+        ],
+        ['gateway_queue_full', 'Too many pending requests, please retry later.', '上游排队请求过多，请稍后重试'],
+        [
+          'custom_concurrency_limit',
+          'Too many concurrent requests.',
+          '请求频率受限，请稍后重试 / Rate limit exceeded, please retry later:',
+        ],
+      ]) {
+        const res = bilingualizeResponsesErrorEvent({
+          type: 'response.failed',
+          sequence_number: 3,
+          response: {
+            id: 'resp_conc',
+            status: 'failed',
+            error: { code, message: rawMsg },
+          },
+        })
+        expect(res.changed).toBe(true)
+        expect(res.event.response.error.message).toContain(expectedZh)
+        expect(res.event.response.error.message).not.toContain('请求参数错误')
+        expect(res.event.response.error.message).not.toContain('Invalid request')
+      }
+    })
+
     it('writeUpstreamHttpUpgradeError 将上游 WS 握手拒绝 401 归一化为 502 双语 JSON，不泄露上游原始文本与密钥', () => {
       const written = []
       let destroyed = false

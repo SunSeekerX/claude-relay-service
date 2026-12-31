@@ -78,3 +78,65 @@ export const createStreamBackpressure = (source, destination) => {
 
   return { waitForDrain, dispose: () => release?.() }
 }
+
+// 阶段二 SSE 保活心跳：仅在已收到上游 2xx 且提交 HTTP 200 响应头后启动，绝不干扰首字前换号或错误状态码返回。
+// 每次收到真实输出调用 touch() 重置计时；流结束或连接断开自动停止。
+export const createSseKeepalive = (res, intervalMs = 15000) => {
+  if (!res || !Number.isFinite(intervalMs) || intervalMs <= 0) {
+    return { touch: () => {}, stop: () => {} }
+  }
+  let stopped = false
+  let timer = null
+
+  const stop = () => {
+    if (stopped) {
+      return
+    }
+    stopped = true
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+    res.removeListener?.('close', stop)
+    res.removeListener?.('finish', stop)
+    res.removeListener?.('error', stop)
+  }
+
+  const schedule = () => {
+    if (stopped) {
+      return
+    }
+    if (timer) {
+      clearTimeout(timer)
+    }
+    timer = setTimeout(() => {
+      timer = null
+      if (stopped || !isStreamWritable(res) || !res.headersSent) {
+        stop()
+        return
+      }
+      try {
+        res.write(': keep-alive\n\n')
+      } catch {
+        stop()
+        return
+      }
+      schedule()
+    }, intervalMs)
+    timer.unref?.()
+  }
+
+  res.once?.('close', stop)
+  res.once?.('finish', stop)
+  res.once?.('error', stop)
+  schedule()
+
+  return {
+    touch: () => {
+      if (!stopped) {
+        schedule()
+      }
+    },
+    stop,
+  }
+}

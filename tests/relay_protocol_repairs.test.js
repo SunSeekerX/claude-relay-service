@@ -378,7 +378,8 @@ describe('Responses configuration updates', () => {
 
   test.each([
     { type: 'configuration_update' },
-    { type: 'configuration_update', reasoning: { effort: 'invalid' } },
+    { type: 'configuration_update', reasoning: { effort: '' } },
+    { type: 'configuration_update', reasoning: { effort: 123 } },
     { type: 'configuration_update', text: { format: { type: 'invalid' } } },
   ])('rejects unsupported configuration updates explicitly: %j', (update) => {
     expect(() => resolveResponsesConfiguration({ input: [input[0], update] })).toThrow(
@@ -499,7 +500,13 @@ test('Azure denies a Claude-only key before account selection', () => {
   const source = fs.readFileSync(new URL('../src/modules/relay/relay_azure_openai_routes.js', import.meta.url), 'utf8')
   const authorize = new vm.Script(
     `${source.slice(source.indexOf('const authorizeAzureOpenAI'), source.indexOf('// 支持的模型'))}\nauthorizeAzureOpenAI`,
-  ).runInNewContext({ apiKeyService: { hasPermission: (permissions, service) => permissions.includes(service) } })
+  ).runInNewContext({
+    apiKeyService: { hasPermission: (permissions, service) => permissions.includes(service) },
+    buildGatewayClientError: ({ statusCode, code, message }) => ({
+      statusCode,
+      body: { error: { type: 'permission_error', code, message } },
+    }),
+  })
   let called = false
   const res = {
     status(code) {

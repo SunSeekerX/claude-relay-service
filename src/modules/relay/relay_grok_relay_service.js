@@ -1,6 +1,7 @@
 import { trackRequestTiming, timedUpstreamRequest, getRequestTimings } from '../../common/request_timing.js'
 import axios from 'axios'
 import crypto from 'node:crypto'
+import { pipeline } from 'node:stream/promises'
 import { logger } from '../../common/logger.js'
 import { config } from '../../../config/config.js'
 import { redis } from '../../infra/redis.js'
@@ -14,7 +15,9 @@ import {
   buildTokenUsagePayload,
   normalizeOpenAITokenUsage,
   createRequestDetailMeta,
+  resolveOpenAIServiceTier,
 } from './relay_request_detail_helper.js'
+import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { CodexToOpenAIConverter } from './relay_codex_to_openai.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import {
@@ -259,10 +262,13 @@ class GrokRelayService {
 
   async relayResponses(req, res, apiKeyData, sessionHash = null) {
     rejectResponsesBackground(req.body)
-    // compact 使用 xAI 原生接口, 不生成替代摘要。
+    // 原生 /responses/compact 走 xAI 原生接口；/responses 内嵌 compaction_trigger 走 remote_compaction_v2 摘要桥接
     const path = String(req.path || req.url || '')
     if (path.includes('/compact')) {
       return this._relay(req, res, apiKeyData, sessionHash, 'responses_compact')
+    }
+    if (grokProtocol.isGrokCompactV2Request(req, req.body)) {
+      return this._relay(req, res, apiKeyData, sessionHash, 'responses_compact_v2')
     }
     return this._relay(req, res, apiKeyData, sessionHash, 'responses')
   }
@@ -385,14 +391,25 @@ class GrokRelayService {
         throw new Error('Grok account has no usable credential')
       }
 
+      const compactV2ClientStream = endpointKind === 'responses_compact_v2' && req.body?.stream !== false
+      const isStream =
+        Boolean(req.body?.stream) &&
+        !String(endpointKind).startsWith('images') &&
+        !String(endpointKind).startsWith('videos') &&
+        endpointKind !== 'responses_compact' &&
+        endpointKind !== 'responses_compact_v2'
+
+      if (isStream) {
+        req._crsDrainForUsage = true
+      }
+
       abortController = new AbortController()
       detachClientDisconnect = onClientDisconnect(
         res,
         () => {
           // 流式：不断上游，drain 收 usage；非流式：abort
-          if (req.body?.stream) {
+          if (isStream) {
             req._crsClientGone = true
-            req._crsDrainForUsage = true
             logger.info('Grok client disconnected during stream; draining upstream for usage')
             return
           }
@@ -402,12 +419,6 @@ class GrokRelayService {
         },
         'Grok request',
       )
-
-      const isStream =
-        Boolean(req.body?.stream) &&
-        !String(endpointKind).startsWith('images') &&
-        !String(endpointKind).startsWith('videos') &&
-        endpointKind !== 'responses_compact'
 
       // 媒体生成：OAuth Free fail-closed
       if (mediaGeneration) {
@@ -452,6 +463,10 @@ class GrokRelayService {
         reverseBridgeToChat = false
         if (endpointKind === 'responses_compact') {
           body = grokProtocol.buildGrokCompactRequestBody(body)
+        } else if (endpointKind === 'responses_compact_v2') {
+          body = grokProtocol.buildGrokCompactV2RequestBody(body)
+        } else if (endpointKind === 'responses') {
+          body = grokProtocol.convertGrokCompactInputs(body)
         }
         if (endpointKind === 'chat') {
           const bridge = grokProtocol.isChatBridgeEligible(body)
@@ -851,7 +866,16 @@ class GrokRelayService {
         if (response.headers?.['content-length']) {
           res.setHeader('Content-Length', response.headers['content-length'])
         }
-        response.data.pipe(res)
+        try {
+          await pipeline(response.data, res)
+        } catch (pipeError) {
+          response.data?.destroy?.()
+          if (pipeError?.code === 'ERR_STREAM_PREMATURE_CLOSE' || res.destroyed || abortController.signal.aborted) {
+            logger.info('[GrokRelay] video_content stream closed early')
+            return
+          }
+          throw pipeError
+        }
         return
       }
       if (endpointKind === 'video_status' && apiKeyData?.id) {
@@ -897,6 +921,8 @@ class GrokRelayService {
           originalChatModel,
           originalClaudeModel: req._grokMessagesOriginalModel,
           isCompact: endpointKind === 'responses_compact',
+          isCompactV2: endpointKind === 'responses_compact_v2',
+          compactV2ClientStream,
           effectiveEndpointKind,
           endpointKind,
           toolAdapter,
@@ -934,6 +960,7 @@ class GrokRelayService {
       case 'chat':
         return xaiHelper.buildChatCompletionsUrl(baseUrl)
       case 'responses':
+      case 'responses_compact_v2':
         return xaiHelper.buildResponsesUrl(baseUrl)
       case 'responses_compact':
         return xaiHelper.buildResponsesCompactUrl(baseUrl)
@@ -1156,7 +1183,19 @@ class GrokRelayService {
       data = options.toolAdapter.restoreResponse(data)
     }
     let conversionFailed = false
-    if (options.isCompact && !data?.error && !grokProtocol.isValidGrokCompactResponse(data)) {
+    if (options.isCompactV2 && !data?.error) {
+      const compactObj = grokProtocol.buildGrokCompactResponseObject(data, requestedModel)
+      if (!compactObj) {
+        conversionFailed = true
+        logger.error('[GrokRelay] invalid remote_compaction_v2 summary response', {
+          requestId: req.requestId,
+          accountId: account.id,
+        })
+        data = buildClientError({ statusCode: 502, protocol: 'openai' }).body
+      } else {
+        data = compactObj
+      }
+    } else if (options.isCompact && !data?.error && !grokProtocol.isValidGrokCompactResponse(data)) {
       conversionFailed = true
       logger.error('[GrokRelay] invalid native compact response', {
         requestId: req.requestId,
@@ -1244,32 +1283,43 @@ class GrokRelayService {
         ? { at: Number(task.promoAt), promos: new Map([[task.model, JSON.parse(task.modelPromo)]]) }
         : req[PROMO_SNAPSHOT]
       req._crsUsageDetailHandled = true
+      const resolvedTier = resolveOpenAIServiceTier(data?.service_tier, req._serviceTier)
+      const normalMeta = createRequestDetailMeta(req, {
+        ...failure,
+        ...estimate,
+        statusCode,
+        stream: false,
+        [PROMO_SNAPSHOT]: snapshot,
+        throwOnBillingFailure: Boolean(req._crsVideoSettlement),
+        billingDedupTtl: req._crsVideoSettlement ? TTL.grokVideoTask : null,
+        billingDedupId: req._crsVideoSettlement
+          ? crypto
+              .createHash('sha256')
+              .update([apiKeyData.id, account.id, req._crsVideoSettlement.requestId].join(':'))
+              .digest('hex')
+          : null,
+      })
+      const normalUsageArgs = resolvedTier
+        ? [apiKeyData.id, usagePayload, billModel, account.id, 'grok', resolvedTier, normalMeta]
+        : [apiKeyData.id, usagePayload, billModel, account.id, 'grok', normalMeta]
       await apiKeyService
-        .recordUsage(
-          apiKeyData.id,
-          usagePayload,
-          billModel,
-          account.id,
-          'grok',
-          createRequestDetailMeta(req, {
-            ...failure,
-            ...estimate,
-            statusCode,
-            stream: false,
-            [PROMO_SNAPSHOT]: snapshot,
-            throwOnBillingFailure: Boolean(req._crsVideoSettlement),
-            billingDedupTtl: req._crsVideoSettlement ? TTL.grokVideoTask : null,
-            billingDedupId: req._crsVideoSettlement
-              ? crypto
-                  .createHash('sha256')
-                  .update([apiKeyData.id, account.id, req._crsVideoSettlement.requestId].join(':'))
-                  .digest('hex')
-              : null,
-          }),
-        )
+        .recordUsage(...normalUsageArgs)
         .then(async (costs) => {
           if (req._crsVideoSettlement) {
             await this._finishVideoSettlement(req._crsVideoSettlement, true, costs?.realCost ?? 0)
+          }
+          if (costs && !costs.duplicate && req.rateLimitInfo) {
+            const normalizedForRl = estimate ?? normalizeOpenAITokenUsage(usage || {})
+            await updateRateLimitCounters(
+              req.rateLimitInfo,
+              normalizedForRl,
+              billModel,
+              apiKeyData.id,
+              'grok',
+              costs,
+            ).catch((error) =>
+              logger.error('Failed to update Grok rate limit counters', { error, accountId: account.id }),
+            )
           }
         })
         .catch(async (e) => {
@@ -1287,6 +1337,22 @@ class GrokRelayService {
         })
     }
 
+    if (options.isCompactV2 && options.compactV2ClientStream && statusCode < 400 && !conversionFailed) {
+      const frames = grokProtocol.buildGrokCompactSseFrames(data)
+      if (frames.length > 0) {
+        res.status(200)
+        res.setHeader('Content-Type', 'text/event-stream')
+        res.setHeader('Cache-Control', 'no-cache')
+        if (!res.getHeader?.('Connection')) {
+          res.setHeader('Connection', 'keep-alive')
+        }
+        res.setHeader('X-Accel-Buffering', 'no')
+        for (const frame of frames) {
+          res.write(frame)
+        }
+        return res.end()
+      }
+    }
     if (response.headers['content-type']) {
       res.setHeader('Content-Type', 'application/json')
     }
@@ -1299,7 +1365,9 @@ class GrokRelayService {
     const reverseBridge = Boolean(options.reverseBridgeToChat)
     res.setHeader('Content-Type', 'text/event-stream')
     res.setHeader('Cache-Control', 'no-cache')
-    res.setHeader('Connection', 'keep-alive')
+    if (!res.getHeader?.('Connection')) {
+      res.setHeader('Connection', 'keep-alive')
+    }
     res.setHeader('X-Accel-Buffering', 'no')
     applyFilteredResponseHeaders(res, response.headers)
 
@@ -1501,16 +1569,28 @@ class GrokRelayService {
         req._crsRecordRelayResult?.({ ...result, hasUsage: true, final: true })
         const usagePayload = buildGrokUsage(usageData, options.effectiveEndpointKind, mediaBilling, estimate)
         const billModel = this._resolveBillingModel(upstreamState.model, requestedModel, options.endpointKind)
-        await apiKeyService
-          .recordUsage(
-            apiKeyData.id,
-            usagePayload,
+        const resolvedTier = resolveOpenAIServiceTier(upstreamState.serviceTier, req._serviceTier)
+        const streamMeta = createRequestDetailMeta(req, { ...result, ...estimate, stream: true })
+        const streamUsageArgs = resolvedTier
+          ? [apiKeyData.id, usagePayload, billModel, account.id, 'grok', resolvedTier, streamMeta]
+          : [apiKeyData.id, usagePayload, billModel, account.id, 'grok', streamMeta]
+        const costs = await apiKeyService.recordUsage(...streamUsageArgs).catch((e) => {
+          console.error(e)
+          return null
+        })
+        if (costs && !costs.duplicate && req.rateLimitInfo) {
+          const normalizedForRl = estimate ?? normalizeOpenAITokenUsage(usageData || {})
+          await updateRateLimitCounters(
+            req.rateLimitInfo,
+            normalizedForRl,
             billModel,
-            account.id,
+            apiKeyData.id,
             'grok',
-            createRequestDetailMeta(req, { ...result, ...estimate, stream: true }),
+            costs,
+          ).catch((error) =>
+            logger.error('Failed to update Grok stream rate limit counters', { error, accountId: account.id }),
           )
-          .catch((e) => console.error(e))
+        }
       } else if (!usageData && !mediaBilling && !estimate) {
         await requestDetailService.captureUnmeteredRequest(req, {
           apiKeyId: apiKeyData?.id,

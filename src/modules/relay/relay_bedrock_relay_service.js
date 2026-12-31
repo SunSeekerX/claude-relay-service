@@ -3,6 +3,7 @@ import { assertOutboundModelAccess } from './relay_model_access.js'
 import path from 'node:path'
 import { BEDROCK_MODELS } from '../../../config/models.js'
 import { relayBedrockMantle } from './relay_bedrock_mantle.js'
+import { ClaudeStreamState } from './relay_claude_stream_state.js'
 import { createRequire } from 'node:module'
 import { fromEnv } from '@aws-sdk/credential-providers'
 import {
@@ -14,6 +15,7 @@ import {
 import { logger } from '../../common/logger.js'
 import { buildClientError, buildAnthropicClientErrorBody } from '../../common/client_error_builder.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
+import { createSseKeepalive } from '../../common/stream_helper.js'
 import { config } from '../../../config/config.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
@@ -166,7 +168,7 @@ class BedrockRelayService {
     this.clients.set(clientKey, client)
 
     logger.debug(`Created Bedrock client for region: ${targetRegion}, account: ${bedrockAccount?.name || 'default'}`)
-    return client
+    return { client, proxyId, contextKey: resolvedContextKey }
   }
 
   // 处理非流式请求
@@ -322,6 +324,8 @@ class BedrockRelayService {
     let queueLockAcquired = false
     let queueRequestId = null
     let abortController = null
+    let streamState = null
+    let modelId = null
     // 被动健康检查上报句柄（在 try 内 _getBedrockClient 后赋值，catch 也可见）
     let proxyReport = null
 
@@ -385,7 +389,7 @@ class BedrockRelayService {
         })
       }
 
-      const modelId = this._selectModel(requestBody, bedrockAccount)
+      modelId = this._selectModel(requestBody, bedrockAccount)
       const region = this._selectRegion(modelId, bedrockAccount)
       const { client, proxyId, contextKey } = this._getBedrockClient(region, bedrockAccount)
       proxyReport = { proxyId, contextKey }
@@ -454,61 +458,70 @@ class BedrockRelayService {
         'Access-Control-Allow-Headers': 'Content-Type, Authorization',
       })
 
-      let totalUsage = null
+      streamState = new ClaudeStreamState({ model: modelId })
+      let abortedByClient = false
+      const keepalive = createSseKeepalive(res)
 
-      // 处理流式响应
-      // Bedrock InvokeModelWithResponseStream 返回的 JSON 事件结构与 Claude API 完全一致，
-      // 直接透传即可，无需重新构造。避免丢失字段或与新版本 API 不兼容。
-      for await (const chunk of response.body) {
-        // 客户端已断开，停止处理
-        if (abortController.signal.aborted) {
-          logger.debug(`Bedrock 流处理中止 - 客户端已断开`)
-          break
-        }
+      try {
+        // 处理流式响应
+        // Bedrock InvokeModelWithResponseStream 返回的 JSON 事件结构与 Claude API 完全一致，
+        // 直接透传即可，无需重新构造。避免丢失字段或与新版本 API 不兼容。
+        for await (const chunk of response.body) {
+          // 客户端已断开，停止处理
+          if (abortController.signal.aborted) {
+            abortedByClient = true
+            logger.debug(`Bedrock 流处理中止 - 客户端已断开`)
+            break
+          }
 
-        if (chunk.chunk) {
-          const chunkData = JSON.parse(new TextDecoder().decode(chunk.chunk.bytes))
+          if (chunk.chunk) {
+            const chunkData = JSON.parse(new TextDecoder().decode(chunk.chunk.bytes))
 
-          // 透传 Bedrock 事件到客户端（格式与 Claude SSE 一致）
-          // 修正 message_start 中的模型名：Bedrock 格式 → 标准 Claude 格式
-          // 客户端依赖标准模型名判定上下文窗口，否则可能过早触发 "Context limit reached"
-          if (chunkData.type) {
-            if (chunkData.type === 'message_start' && chunkData.message?.model) {
-              chunkData.message.model = this._mapFromBedrockModel(chunkData.message.model)
+            // 透传 Bedrock 事件到客户端（格式与 Claude SSE 一致）
+            // 修正 message_start 中的模型名：Bedrock 格式 → 标准 Claude 格式
+            // 客户端依赖标准模型名判定上下文窗口，否则可能过早触发 "Context limit reached"
+            if (chunkData.type) {
+              if (chunkData.type === 'message_start' && chunkData.message?.model) {
+                chunkData.message.model = this._mapFromBedrockModel(chunkData.message.model)
+              }
+              streamState.observe(chunkData)
+              if (!res.destroyed && !res.writableEnded) {
+                keepalive.touch()
+                res.write(`event: ${chunkData.type}\n`)
+                res.write(`data: ${JSON.stringify(chunkData)}\n\n`)
+              }
             }
-            res.write(`event: ${chunkData.type}\n`)
-            res.write(`data: ${JSON.stringify(chunkData)}\n\n`)
-          }
-
-          // 提取使用统计 (usage is reported in message_delta per Claude API spec)
-          if (chunkData.type === 'message_delta' && chunkData.usage) {
-            totalUsage = chunkData.usage
           }
         }
+      } finally {
+        keepalive.stop()
       }
 
       const duration = Date.now() - startTime
+      const totalUsage = abortedByClient
+        ? streamState.getObservedUsage()
+        : (streamState.getUsage() ?? streamState.getObservedUsage())
       logger.info(`Bedrock流式请求完成 - 模型: ${modelId}, 耗时: ${duration}ms`)
 
-      // 发送结束事件
-      res.write('event: done\n')
-      res.write('data: [DONE]\n\n')
-      res.end()
+      if (!abortedByClient && !res.destroyed && !res.writableEnded) {
+        res.end()
+      }
 
       return {
-        success: true,
+        success: !abortedByClient,
+        aborted: abortedByClient,
         usage: totalUsage,
         model: modelId,
         duration,
       }
     } catch (error) {
-      // 客户端主动断开，不算错误
+      // 客户端主动断开，不算错误；如已观测到输入/缓存用量仍带回供结算
       if (abortController?.signal?.aborted) {
         logger.info(`Bedrock 流请求因客户端断开而中止 - 账户: ${accountId}`)
         if (!res.writableEnded) {
           res.end()
         }
-        return { success: false, aborted: true }
+        return { success: false, aborted: true, usage: streamState?.getObservedUsage?.() || null, model: modelId }
       }
 
       logger.error('Bedrock流式请求失败:', error)
@@ -516,7 +529,13 @@ class BedrockRelayService {
       // 被动健康检查：上报连接级故障（classifyBusinessTraffic 区分传输错误 vs 上游响应，不误熔断）
       proxyResolver.report(proxyReport?.proxyId, proxyReport?.contextKey, error)
 
-      throw this._handleBedrockError(error, accountId, bedrockAccount, requestBody)
+      const handledError = this._handleBedrockError(error, accountId, bedrockAccount, requestBody)
+      const observedUsage = streamState?.getObservedUsage?.() || null
+      if (observedUsage) {
+        handledError.observedUsage = observedUsage
+        handledError.model = modelId
+      }
+      throw handledError
     } finally {
       // 释放用户消息队列锁（兜底，正常情况下已在请求发送后提前释放）
       if (queueLockAcquired && queueRequestId && accountId) {

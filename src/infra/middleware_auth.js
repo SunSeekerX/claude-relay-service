@@ -95,6 +95,9 @@ const ensureRateLimitLuaCommand = (client) => {
   if (!client || typeof client.defineCommand !== 'function') {
     return false
   }
+  if (typeof client.crsRateLimitCheckAndIncr === 'function') {
+    return true
+  }
   if (!rateLimitCmdClients.has(client)) {
     client.defineCommand('crsRateLimitCheckAndIncr', {
       numberOfKeys: 4,
@@ -1189,15 +1192,9 @@ export const authenticateApiKey = async (req, res, next) => {
       }
 
       // 监听最可靠的事件（避免重复监听）
-      // res.on('close') 是最可靠的，会在连接关闭时触发
+      // res.on('close') 是最可靠的，会在连接关闭时触发；不监听 req.once('close')（Node 16+ 读完 body 即触发）
       res.once('close', () => {
         logger.debug(`Response closed for key: ${validation.keyData.id} (${validation.keyData.name})`)
-        decrementConcurrency()
-      })
-
-      // req.on('close') 作为备用，处理请求端断开
-      req.once('close', () => {
-        logger.debug(`Request closed for key: ${validation.keyData.id} (${validation.keyData.name})`)
         decrementConcurrency()
       })
 
@@ -1414,6 +1411,7 @@ export const authenticateApiKey = async (req, res, next) => {
 
       // 存储限流信息到请求对象
       req.rateLimitInfo = {
+        windowStartKey,
         windowStart,
         windowDuration,
         requestCountKey,
@@ -1608,23 +1606,23 @@ export const authenticateApiKey = async (req, res, next) => {
       req._relayOpsSelection = relayRoute.binding.startsWith('group:') ? '命名入口分组' : '命名入口指定账户'
     }
 
-    // 分组额度 hold 请求结束兜底：选号成功但未计费/中途失败时 DEL hold，防单在途卡死
+    // 分组额度 hold 请求结束兜底：选号成功但未计费/中途失败时按归属 holdId DEL hold，防单在途卡死
     const releaseGroupCostHoldOnClose = () => {
       if (req._crsDrainForUsage === true) {
         req._crsGroupHoldReleaseDeferred = true
         return
       }
       const holdGroupId = req.apiKey?.groupCostHoldGroupId
+      const holdId = req.apiKey?.groupCostHoldMeta?.holdId || null
       if (!holdGroupId) {
         return
       }
       req.apiKey.groupCostHoldGroupId = null
       req.apiKey.groupCostHoldMeta = null
-      groupPolicy.releaseGroupCostHolds(holdGroupId).catch((error) => console.error(error))
+      groupPolicy.releaseGroupCostHolds(holdGroupId, holdId).catch((error) => console.error(error))
     }
     req.releaseGroupCostHold = releaseGroupCostHoldOnClose
     res.once('close', releaseGroupCostHoldOnClose)
-    req.once('close', releaseGroupCostHoldOnClose)
     res.once('finish', releaseGroupCostHoldOnClose)
 
     const authDuration = Date.now() - startTime
@@ -2471,4 +2469,149 @@ export const requestSizeLimit = (req, res, next) => {
   }
 
   return next()
+}
+
+const PRE_BODY_RELAY_PATH_RE =
+  /^\/(?:api\/v1|v1|v1beta|claude|openai|azure|gemini|droid|grok|responses|r\/[^/]+)(?:\/|$)/i
+
+// 正文解析与在途内存预占前的轻量快拒门控：
+// 1. 仅拒绝已明确无效/禁用/过期/额度耗尽的带体写请求，避免数百 MB 无效大包进入 V8 堆后再 401/402
+// 2. 严禁缓存或复用鉴权快照，放行后正式 authenticateApiKey 仍实时复验 Redis（防上传期间禁用/换 Key/超额）
+export const preBodyRelayAuthGuard = async (req, res, next) => {
+  try {
+    if (!['POST', 'PUT', 'PATCH'].includes(req.method)) {
+      return next()
+    }
+    const hasBody = Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'] !== undefined
+    if (!hasBody) {
+      return next()
+    }
+    const requestPath = stripQuery(req.originalUrl || req.url || '')
+    if (
+      isManagementJsonPath(req) ||
+      requestPath.startsWith('/payment/') ||
+      requestPath.startsWith('/admin-next') ||
+      !PRE_BODY_RELAY_PATH_RE.test(requestPath)
+    ) {
+      return next()
+    }
+    const apiKey = extractApiKey(req)
+    const isDisconnected = () =>
+      Boolean(res.destroyed || res.writableEnded || res.closed || req.aborted || req.destroyed)
+    const fastReject = (statusCode, payload) => {
+      if (isDisconnected()) {
+        return undefined
+      }
+      res.setHeader('Connection', 'close')
+      return res.status(statusCode).json(payload)
+    }
+    if (!apiKey) {
+      const authError = formatApiKeyAuthError('Missing API key')
+      return fastReject(
+        authError.statusCode,
+        buildGatewayClientError({
+          req,
+          statusCode: authError.statusCode,
+          code: authError.code,
+          message: authError.message,
+        }).body,
+      )
+    }
+    if (apiKey.length < 10 || apiKey.length > 512) {
+      const authError = formatApiKeyAuthError('Invalid API key format')
+      return fastReject(
+        authError.statusCode,
+        buildGatewayClientError({
+          req,
+          statusCode: authError.statusCode,
+          code: authError.code,
+          message: authError.message,
+        }).body,
+      )
+    }
+    // 仅只读校验，禁止提前激活首次使用型（first_use）Key
+    const validation = await apiKeyService.validateApiKey(apiKey, { skipActivation: true })
+    if (isDisconnected()) {
+      return undefined
+    }
+    if (!validation.valid) {
+      const selfRenewalEnabled =
+        validation.error === 'API key has expired' ? await apiKeySelfRenewalSettingsService.isEnabledSafe() : false
+      if (isDisconnected()) {
+        return undefined
+      }
+      const authError = formatApiKeyAuthError(validation.error, { selfRenewalEnabled })
+      return fastReject(
+        authError.statusCode,
+        buildGatewayClientError({
+          req,
+          statusCode: authError.statusCode,
+          code: authError.code,
+          message: authError.message,
+        }).body,
+      )
+    }
+    const { keyData } = validation
+    const isPrepaid = keyData.billingMode === 'prepaid'
+    if (isPrepaid) {
+      const prepaidBalance = await balanceLedger.get(keyData.id)
+      if (isDisconnected()) {
+        return undefined
+      }
+      if (prepaidBalance <= 0) {
+        return fastReject(
+          402,
+          buildGatewayClientError({
+            req,
+            statusCode: 402,
+            type: 'insufficient_quota',
+            code: 'prepaid_balance_exhausted',
+            message: '预付费余额已用尽，请先充值 / Prepaid balance exhausted. Please recharge.',
+            extra: { balance: prepaidBalance },
+          }).body,
+        )
+      }
+    } else {
+      const dailyCostLimit = keyData.dailyCostLimit || 0
+      const dailyCost = keyData.dailyCost || 0
+      if (dailyCostLimit > 0 && dailyCost >= dailyCostLimit) {
+        return fastReject(
+          402,
+          buildGatewayClientError({
+            req,
+            statusCode: 402,
+            type: 'insufficient_quota',
+            code: 'daily_cost_limit_exceeded',
+            message: `已达到每日费用限制 ($${dailyCostLimit}) / Daily cost limit ($${dailyCostLimit}) exceeded.`,
+            extra: { currentCost: dailyCost, costLimit: dailyCostLimit },
+          }).body,
+        )
+      }
+      const totalCostLimit = keyData.totalCostLimit || 0
+      const totalCost = keyData.totalCost || 0
+      if (totalCostLimit > 0 && totalCost >= totalCostLimit) {
+        return fastReject(
+          402,
+          buildGatewayClientError({
+            req,
+            statusCode: 402,
+            type: 'insufficient_quota',
+            code: 'total_cost_limit_exceeded',
+            message: `已达到总费用限制 ($${totalCostLimit}) / Total cost limit ($${totalCostLimit}) exceeded.`,
+            extra: { currentCost: totalCost, costLimit: totalCostLimit },
+          }).body,
+        )
+      }
+    }
+    if (isDisconnected()) {
+      return undefined
+    }
+    return next()
+  } catch (error) {
+    logger.warn('preBodyRelayAuthGuard failed, falling back to formal auth:', error)
+    if (res.destroyed || res.writableEnded || res.closed || req.aborted || req.destroyed) {
+      return undefined
+    }
+    return next()
+  }
 }

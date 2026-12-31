@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { logger } from './logger.js'
+import { LRUCache } from './lru_cache.js'
 /**
  * Signature Cache - 签名缓存模块
  *
@@ -15,11 +16,12 @@ import { logger } from './logger.js'
 // 配置常量
 export const SIGNATURE_CACHE_TTL_MS = 60 * 60 * 1000 // 1 小时（同 CLIProxyAPI）
 export const MAX_ENTRIES_PER_SESSION = 100 // 每会话最大缓存条目
+export const MAX_SESSIONS = 2000 // 外层会话上限，防长运行内存泄漏
 export const MIN_SIGNATURE_LENGTH = 50 // 最小有效签名长度
 const TEXT_HASH_LENGTH = 16 // 文本哈希长度（SHA256 前 16 位）
 
-// 主缓存：sessionId -> Map<textHash, { signature, timestamp }>
-const signatureCache = new Map()
+// 主缓存：sessionId -> Map<textHash, { signature, timestamp }>（LRU 限制会话上限）
+const signatureCache = new LRUCache(MAX_SESSIONS)
 
 /**
  * 生成文本内容的稳定哈希值
@@ -40,10 +42,12 @@ export const hashText = (text) => {
  * @returns {Map} 会话的签名缓存 Map
  */
 const getOrCreateSessionCache = (sessionId) => {
-  if (!signatureCache.has(sessionId)) {
-    signatureCache.set(sessionId, new Map())
+  let sessionCache = signatureCache.get(sessionId)
+  if (!sessionCache) {
+    sessionCache = new Map()
+    signatureCache.set(sessionId, sessionCache, SIGNATURE_CACHE_TTL_MS)
   }
-  return signatureCache.get(sessionId)
+  return sessionCache
 }
 
 /**
@@ -123,6 +127,9 @@ export const getCachedSignature = (sessionId, thinkingText) => {
   // 检查是否过期
   if (Date.now() - entry.timestamp > SIGNATURE_CACHE_TTL_MS) {
     sessionCache.delete(textHash)
+    if (sessionCache.size === 0) {
+      signatureCache.cache.delete(sessionId)
+    }
     logger.debug(`[SignatureCache] Entry expired for hash ${textHash}`)
     return null
   }
@@ -137,7 +144,7 @@ export const getCachedSignature = (sessionId, thinkingText) => {
  */
 export const clearSignatureCache = (sessionId = null) => {
   if (sessionId) {
-    signatureCache.delete(sessionId)
+    signatureCache.cache.delete(sessionId)
     logger.debug(`[SignatureCache] Cleared cache for session ${sessionId.slice(0, 8)}...`)
   } else {
     signatureCache.clear()
@@ -151,11 +158,11 @@ export const clearSignatureCache = (sessionId = null) => {
  */
 export const getCacheStats = () => {
   let totalEntries = 0
-  for (const sessionCache of signatureCache.values()) {
-    totalEntries += sessionCache.size
+  for (const item of signatureCache.cache.values()) {
+    totalEntries += item?.value?.size || 0
   }
   return {
-    sessionCount: signatureCache.size,
+    sessionCount: signatureCache.cache.size,
     totalEntries,
   }
 }

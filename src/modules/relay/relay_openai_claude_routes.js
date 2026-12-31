@@ -72,13 +72,14 @@ openaiClaudeRoutes.get('/v1/models', authenticateApiKey, async (req, res) => {
 
     // 检查权限
     if (!checkPermissions(apiKeyData, 'claude')) {
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access Claude',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
+      const err = buildGatewayClientError({
+        req,
+        protocol: 'openai',
+        statusCode: 403,
+        code: 'permission_denied',
+        message: '当前 API Key 无权访问 Claude 服务 / This API key does not have permission to access Claude.',
       })
+      return res.status(err.statusCode).json(err.body)
     }
 
     let models = await getLegacyProviderModels(apiKeyData, 'claude', 'openai-chat')
@@ -113,25 +114,27 @@ openaiClaudeRoutes.get('/v1/models/:model', authenticateApiKey, async (req, res)
 
     // 检查权限
     if (!checkPermissions(apiKeyData, 'claude')) {
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access Claude',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
+      const err = buildGatewayClientError({
+        req,
+        protocol: 'openai',
+        statusCode: 403,
+        code: 'permission_denied',
+        message: '当前 API Key 无权访问 Claude 服务 / This API key does not have permission to access Claude.',
       })
+      return res.status(err.statusCode).json(err.body)
     }
 
     // 模型限制（黑名单）：命中则直接拒绝
     if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
       if (apiKeyData.restrictedModels.includes(modelId)) {
-        return res.status(404).json({
-          error: {
-            message: `Model '${modelId}'not found`,
-            type: 'invalid_request_error',
-            code: 'model_not_found',
-          },
+        const err = buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: 404,
+          code: 'model_not_found',
+          message: `未找到模型 '${modelId}' / Model '${modelId}' not found.`,
         })
+        return res.status(err.statusCode).json(err.body)
       }
     }
 
@@ -186,13 +189,14 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
   try {
     // 检查权限
     if (!checkPermissions(apiKeyData, 'claude')) {
-      return res.status(403).json({
-        error: {
-          message: 'This API key does not have permission to access Claude',
-          type: 'permission_denied',
-          code: 'permission_denied',
-        },
+      const err = buildGatewayClientError({
+        req,
+        protocol: 'openai',
+        statusCode: 403,
+        code: 'permission_denied',
+        message: '当前 API Key 无权访问 Claude 服务 / This API key does not have permission to access Claude.',
       })
+      return res.status(err.statusCode).json(err.body)
     }
 
     // 记录原始请求
@@ -210,13 +214,14 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
     if (apiKeyData.enableModelRestriction && apiKeyData.restrictedModels?.length > 0) {
       const effectiveModel = getEffectiveModel(claudeRequest.model || '')
       if (apiKeyData.restrictedModels.includes(effectiveModel)) {
-        return res.status(403).json({
-          error: {
-            message: `Model ${req.body.model} is not allowed for this API key`,
-            type: 'invalid_request_error',
-            code: 'model_not_allowed',
-          },
+        const err = buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: 403,
+          code: 'model_not_allowed',
+          message: `此 API Key 无权使用模型 ${req.body.model} / Model ${req.body.model} is not allowed for this API key.`,
         })
+        return res.status(err.statusCode).json(err.body)
       }
     }
 
@@ -226,16 +231,10 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
     // 选择可用的Claude账户
     let accountSelection
     try {
+      // OpenAI 兼容入口不是 Claude Code 客户端；直接传 apiKeyData 以保留分组 hold 归属
+      apiKeyData._isClaudeCode = false
       accountSelection = await trackRequestTiming(req, 'scheduling', () =>
-        unifiedClaudeScheduler.selectAccountForApiKey(
-          {
-            ...apiKeyData,
-            // OpenAI 兼容入口不是 Claude Code 客户端
-            _isClaudeCode: false,
-          },
-          sessionHash,
-          claudeRequest.model,
-        ),
+        unifiedClaudeScheduler.selectAccountForApiKey(apiKeyData, sessionHash, claudeRequest.model),
       )
     } catch (error) {
       if (error.code === 'CLAUDE_DEDICATED_RATE_LIMITED') {
@@ -304,7 +303,9 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
       // 设置 SSE 响应头
       res.setHeader('Content-Type', 'text/event-stream')
       res.setHeader('Cache-Control', 'no-cache')
-      res.setHeader('Connection', 'keep-alive')
+      if (!res.getHeader?.('Connection')) {
+        res.setHeader('Connection', 'keep-alive')
+      }
       res.setHeader('X-Accel-Buffering', 'no')
 
       // 创建流转换器
@@ -388,24 +389,26 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
         claudeData = JSON.parse(claudeResponse.body)
       } catch (error) {
         logger.error('Failed to parse Claude response:', error)
-        return res.status(502).json({
-          error: {
-            message: 'Invalid response from Claude API',
-            type: 'api_error',
-            code: 'invalid_response',
-          },
+        const err = buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: 502,
+          code: 'invalid_response',
+          message: '上游 Claude 响应格式无效 / Invalid response from Claude API.',
         })
+        return res.status(err.statusCode).json(err.body)
       }
 
       // 处理错误响应
       if (claudeResponse.statusCode >= 400) {
-        return res.status(claudeResponse.statusCode).json({
-          error: {
-            message: claudeData.error?.message || 'Claude API error',
-            type: claudeData.error?.type || 'api_error',
-            code: claudeData.error?.code || 'unknown_error',
-          },
+        const err = buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: claudeResponse.statusCode,
+          code: claudeData.error?.code || 'unknown_error',
+          message: claudeData.error?.message || '上游 Claude API 返回错误 / Claude API error.',
         })
+        return res.status(err.statusCode).json(err.body)
       }
 
       req._crsUpstreamResponseId = claudeData.id
@@ -454,13 +457,14 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
         res.status(499).end()
       } else {
         const status = error.status || 500
-        res.status(status).json({
-          error: {
-            message: getSafeMessage(error),
-            type: 'server_error',
-            code: 'internal_error',
-          },
+        const err = buildGatewayClientError({
+          req,
+          protocol: 'openai',
+          statusCode: status,
+          code: 'internal_error',
+          message: getSafeMessage(error),
         })
+        res.status(err.statusCode).json(err.body)
       }
     }
   }

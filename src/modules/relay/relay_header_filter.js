@@ -87,7 +87,7 @@ export const codexCriticalRequestHeaders = [
   'accept',
 ]
 
-// Claude Code 2.1.280 每请求会话头与子代理身份头（DEC_20261001_114137 透传并缺失时补会话头）
+// Claude Code 2.1.358 每请求会话头、压缩/记忆/遥测头与子代理身份头（DEC_20261001_114137 透传并缺失时补会话头）
 export const CLAUDE_CODE_SESSION_ID_HEADER = 'x-claude-code-session-id'
 export const claudeCodeSessionHeaders = [
   CLAUDE_CODE_SESSION_ID_HEADER,
@@ -97,6 +97,27 @@ export const claudeCodeSessionHeaders = [
   'x-claude-code-agent-type',
   'x-claude-remote-container-id',
   'x-claude-remote-session-id',
+  'x-claude-code-prompt-id',
+  'x-claude-code-auxiliary-type',
+  'x-claude-code-compaction',
+  'x-cc-compaction-request',
+  'x-claude-code-context-compacted',
+  'x-claude-code-route-final-answer',
+  'x-claude-code-upload-ahead',
+  'x-claude-code-upload-lane',
+  'x-claude-code-prev-tool-durations',
+  'x-claude-code-memory-binding',
+  'x-claude-code-memory-asked-from',
+  'x-claude-code-own-history',
+  'x-claude-remote-session-origin',
+  'anthropic-client-platform',
+  'anthropic-client-version',
+  'anthropic-client-os',
+  'anthropic-client-feature',
+  'anthropic-client-capabilities',
+  'anthropic-client-request-reason',
+  'anthropic-client-timezone',
+  'anthropic-retry-group-id',
   'x-client-app',
   'x-anthropic-additional-protection',
 ]
@@ -119,12 +140,13 @@ export const grokCriticalRequestHeaders = [
   'x-authenticateresponse',
 ]
 
-// 仅透传会话/重试类头；客户端身份、运行模式、设备、部署、模型覆盖一律不接受客户端值
+// 仅透传会话/重试/子代理标识头；客户端身份、运行模式、设备、部署、模型覆盖一律不接受客户端值
 const grokPassthroughRequestHeaders = new Set([
   'x-grok-conv-id',
   'x-grok-conv-group-id',
   'x-grok-req-id',
   'x-grok-session-id',
+  'x-grok-agent-id',
   'x-grok-turn-idx',
   'x-grok-transient-retry',
 ])

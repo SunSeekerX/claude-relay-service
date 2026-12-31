@@ -305,7 +305,11 @@ class UnifiedOpenAIScheduler {
           )
         }
         const target = await getRouteAccount(route.provider, route.binding)
-        if (!target || !(await this._isAccountAvailable(target.accountId, target.accountType, requestedModel))) {
+        if (
+          !target ||
+          options.excludedAccountIds?.has(target.accountId) ||
+          !(await this._isAccountAvailable(target.accountId, target.accountType, requestedModel))
+        ) {
           const error = new Error('入口绑定账号当前不可用')
           error.statusCode = 503
           throw error
@@ -339,6 +343,7 @@ class UnifiedOpenAIScheduler {
         const autoOff = isAutoProtectionDisabled(boundAccount)
         const isActiveBoundAccount =
           boundAccount &&
+          !options.excludedAccountIds?.has(boundAccount.id) &&
           (boundAccount.isActive === true || boundAccount.isActive === 'true') &&
           (autoOff || (boundAccount.status !== 'error' && boundAccount.status !== 'unauthorized'))
 
@@ -481,9 +486,10 @@ class UnifiedOpenAIScheduler {
       }
 
       // 如果有会话哈希，检查是否有已映射的账户
+      const excluded = options.excludedAccountIds
       if (sessionHash) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
-        if (mappedAccount) {
+        if (mappedAccount && !excluded?.has(mappedAccount.accountId)) {
           // 验证映射的账户是否仍然可用
           const isAvailable = await this._isAccountAvailable(
             mappedAccount.accountId,
@@ -510,7 +516,10 @@ class UnifiedOpenAIScheduler {
       }
 
       // 获取所有可用账户
-      const availableAccounts = await this._getAllAvailableAccounts(apiKeyData, requestedModel)
+      const allAvailable = await this._getAllAvailableAccounts(apiKeyData, requestedModel)
+      const availableAccounts = excluded?.size
+        ? allAvailable.filter((item) => !excluded.has(item.accountId))
+        : allAvailable
 
       if (availableAccounts.length === 0) {
         // 提供更详细的错误信息
@@ -1116,34 +1125,23 @@ class UnifiedOpenAIScheduler {
 
       logger.debug(`Selecting account from OpenAI group: ${group.name}`)
 
-      let groupCostHoldReleased = false
-      releaseGroupCostHoldOnce = async () => {
-        if (groupCostHoldReleased) {
-          return
-        }
-        groupCostHoldReleased = true
-        if (holdTarget && holdTarget.groupCostHoldGroupId === groupId) {
-          holdTarget.groupCostHoldGroupId = null
-        }
-        if (holdTarget && holdTarget.groupCostHoldMeta && holdTarget.groupCostHoldMeta.groupId === groupId) {
-          holdTarget.groupCostHoldMeta = null
-        }
-        try {
-          await groupPolicy.releaseGroupCostHolds(groupId)
-        } catch (error) {
-          console.error(error)
-        }
-      }
-      await groupPolicy.assertGroupRequestAllowed(group, {
+      const holdGuard =
+        typeof groupPolicy.createGroupHoldGuard === 'function'
+          ? groupPolicy.createGroupHoldGuard(groupId, holdTarget)
+          : { bindFromResult: () => {}, release: async () => {} }
+      releaseGroupCostHoldOnce = holdGuard.release
+      const admission = await groupPolicy.assertGroupRequestAllowed(group, {
         requestedModel,
         holdTarget,
         deferAdmission: options.deferGroupAdmission === true,
       })
+      holdGuard.bindFromResult(admission)
 
       // 如果有会话哈希，检查是否有已映射的账户
+      const excluded = options.excludedAccountIds
       if (sessionHash) {
         const mappedAccount = await this._getSessionMapping(sessionHash)
-        if (mappedAccount) {
+        if (mappedAccount && !excluded?.has(mappedAccount.accountId)) {
           // 验证映射的账户是否仍然可用并且在分组中
           const isInGroup = await this._isAccountInGroup(mappedAccount.accountId, groupId)
           if (isInGroup) {
@@ -1182,6 +1180,9 @@ class UnifiedOpenAIScheduler {
       // 获取可用的分组成员账户（支持 OpenAI 和 OpenAI-Responses 两种类型）
       const availableAccounts = []
       for (const memberId of memberIds) {
+        if (excluded?.has(memberId)) {
+          continue
+        }
         // 首先尝试从 OpenAI 账户服务获取
         let account = await openaiAccountService.getAccount(memberId)
         let accountType = 'openai'

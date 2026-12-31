@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, jest } from '@jest/globals'
 import { PassThrough, Readable } from 'node:stream'
+import { EventEmitter } from 'node:events'
 import { setTimeout as wait } from 'node:timers/promises'
 import { parseRetryAfterMilliseconds } from '../src/common/retry_after.js'
 import { parseAntigravityRetryDelayMs, readAntigravityErrorBody } from '../src/modules/relay/relay_antigravity_retry.js'
@@ -63,7 +64,47 @@ describe('retry hint contracts', () => {
   })
 })
 
+const select = jest.fn()
+const markTempUnavailable = jest.fn()
+const generate = jest.fn()
+jest.unstable_mockModule('../src/modules/account/account_gemini_service.js', () => ({
+  getAccount: async (id) => ({ id, projectId: id, accessToken: id }),
+  markAccountUsed: jest.fn(),
+  getOauthClient: async (token) => token,
+  resolveAntigravityAccountTrack: () => 'business',
+  generateContentAntigravity: generate,
+  generateContentStreamAntigravity: generate,
+}))
+jest.unstable_mockModule('../src/modules/relay/relay_unified_gemini_scheduler.js', () => ({
+  unifiedGeminiScheduler: { selectAccountForApiKey: select },
+}))
+jest.unstable_mockModule('../src/modules/relay/relay_upstream_error_helper.js', () => ({ markTempUnavailable }))
+jest.unstable_mockModule('../src/modules/relay/relay_session_helper.js', () => ({
+  sessionHelper: { generateSessionHash: () => null },
+}))
+jest.unstable_mockModule('../src/modules/apikey/apikey_service.js', () => ({ apiKeyService: {} }))
+jest.unstable_mockModule('../src/modules/relay/relay_rate_limit_helper.js', () => ({ updateRateLimitCounters: jest.fn() }))
+
+const { handleAnthropicMessagesToGemini } = await import('../src/modules/relay/relay_anthropic_gemini_bridge_service.js')
+
 describe('Antigravity generation retries', () => {
+  it.each([false, true])('switches accounts on a structured quota error without message matching, stream=%s', async (stream) => {
+    select.mockReset()
+      .mockResolvedValueOnce({ accountType: 'gemini', accountId: 'a' })
+      .mockResolvedValueOnce({ accountType: 'gemini', accountId: 'b' })
+    markTempUnavailable.mockClear()
+    generate.mockReset().mockImplementation(async () => request({ ...payload, stream }))
+    const req = { apiKey: { id: 'key' }, body: { stream, messages: [{ role: 'user', content: 'test' }] } }
+    const res = Object.assign(new EventEmitter(), { status: jest.fn().mockReturnThis(), json: jest.fn() })
+    const detail = { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetDelay: '15s' } }
+    axios.mockRejectedValue(limited({ error: { details: [detail] } }))
+    await handleAnthropicMessagesToGemini(req, res, { vendor: 'antigravity', baseModel: 'gemini-2.5-flash' })
+    expect(markTempUnavailable).toHaveBeenCalledWith('a', 'gemini', 429, 15)
+    expect(select.mock.calls[1][3].excludedAccountIds).toEqual(new Set(['a']))
+    expect(generate.mock.calls.map(([token, , , project]) => [token, project])).toEqual([['a', 'a'], ['b', 'b']])
+    expect(res.status).toHaveBeenCalledWith(429)
+  })
+
   it('honors structured stream errors before retrying without changing the payload', async () => {
     const stream = Readable.from([JSON.stringify(body('0.025s'))])
     let firstCallAt

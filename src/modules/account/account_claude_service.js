@@ -50,10 +50,19 @@ class ClaudeAccountService {
     // 解密结果缓存，提高解密性能
     this._decryptCache = new LRUCache(4096)
 
+    // 刷新后 expiresAt 未延长时的内存退避冷却（accountId -> nextRefreshAfterMs），避免高频刷接口
+    this._refreshCooldownUntil = new Map()
+
     // 定期清理缓存（每10分钟）
     setInterval(
       () => {
         this._decryptCache.cleanup()
+        const now = Date.now()
+        for (const [accountId, until] of this._refreshCooldownUntil.entries()) {
+          if (until <= now) {
+            this._refreshCooldownUntil.delete(accountId)
+          }
+        }
         logger.info('Claude decrypt cache cleanup completed', this._decryptCache.getStats())
       },
       10 * 60 * 1000,
@@ -246,8 +255,30 @@ class ClaudeAccountService {
     }
   }
 
+  // 刷新后 expiresAt 未延长时按剩余有效期比例退避（对齐 CLIProxyAPI credential_refresh_policy.go）
+  _computeIneffectiveRefreshCooldownMs(remainingMs, leadMs = 60000) {
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+      return 0
+    }
+    const minStepMs = Math.min(leadMs, 30000)
+    const halfRemainingMs = Math.floor(remainingMs / 2)
+    return Math.min(remainingMs, Math.max(halfRemainingMs, minStepMs))
+  }
+
+  _isRefreshInCooldown(accountId, expiresAtMs, now = Date.now()) {
+    const cooldownUntil = this._refreshCooldownUntil.get(accountId) || 0
+    if (!cooldownUntil) {
+      return false
+    }
+    if (now >= cooldownUntil || (Number.isFinite(expiresAtMs) && expiresAtMs > 0 && now >= expiresAtMs)) {
+      this._refreshCooldownUntil.delete(accountId)
+      return false
+    }
+    return true
+  }
+
   // 刷新Claude账户token
-  async refreshAccountToken(accountId) {
+  async refreshAccountToken(accountId, options = {}) {
     let lockAcquired = false
 
     try {
@@ -257,10 +288,39 @@ class ClaudeAccountService {
         throw new Error('Account not found')
       }
 
+      const prevExpiresAt = parseInt(accountData.expiresAt, 10) || 0
       const refreshToken = this._decryptSensitiveData(accountData.refreshToken)
 
       if (!refreshToken) {
+        if (options.proactive === true) {
+          logger.debug(`Skip proactive token refresh for account ${accountId}: no refresh token`)
+          tokenRefreshLogger.logRefreshSkipped(accountId, accountData.name, 'claude', 'missing_refresh_token')
+          const currentToken = this._decryptSensitiveData(accountData.accessToken)
+          return {
+            success: false,
+            skipped: true,
+            reason: 'missing_refresh_token',
+            accessToken: currentToken || '',
+            expiresAt: accountData.expiresAt,
+          }
+        }
         throw new Error('No refresh token available - manual token update required')
+      }
+
+      // 冷却期内且当前 token 尚未真正过期，跳过重复刷新防止高频触发风控
+      if (options.force !== true && this._isRefreshInCooldown(accountId, prevExpiresAt)) {
+        const currentToken = this._decryptSensitiveData(accountData.accessToken)
+        if (currentToken) {
+          logger.debug(`Skip token refresh for account ${accountId}: in ineffective-refresh cooldown`)
+          tokenRefreshLogger.logRefreshSkipped(accountId, accountData.name, 'claude', 'refresh_cooldown')
+          return {
+            success: true,
+            skipped: true,
+            reason: 'refresh_cooldown',
+            accessToken: currentToken,
+            expiresAt: accountData.expiresAt,
+          }
+        }
       }
 
       // 尝试获取分布式锁
@@ -353,14 +413,33 @@ class ClaudeAccountService {
         }
 
         // 更新账户数据
+        const refreshNow = Date.now()
+        const newExpiresAt = refreshNow + expires_in * 1000
         accountData.accessToken = this._encryptSensitiveData(access_token)
         accountData.refreshToken = this._encryptSensitiveData(refresh_token)
-        accountData.expiresAt = (Date.now() + expires_in * 1000).toString()
-        accountData.lastRefreshAt = new Date().toISOString()
+        accountData.expiresAt = newExpiresAt.toString()
+        accountData.lastRefreshAt = new Date(refreshNow).toISOString()
         accountData.status = 'active'
         accountData.errorMessage = ''
 
         await redis.setClaudeAccount(accountId, accountData)
+
+        // 若刷新后 expiresAt 未延长或仍落在提前刷新窗口内（如临近会话上限），按剩余有效期比例退避
+        const remainingMs = newExpiresAt - refreshNow
+        const leadMs = 60000
+        if ((prevExpiresAt > 0 && newExpiresAt <= prevExpiresAt) || remainingMs <= leadMs) {
+          const cooldownMs = this._computeIneffectiveRefreshCooldownMs(remainingMs, leadMs)
+          if (cooldownMs > 0) {
+            this._refreshCooldownUntil.set(accountId, refreshNow + cooldownMs)
+            logger.warn(
+              `Token refresh did not extend expiresAt for account ${accountId} ` +
+                `(prev=${prevExpiresAt}, next=${newExpiresAt}, remainingMs=${remainingMs}), ` +
+                `backing off proactive refresh for ${cooldownMs}ms`,
+            )
+          }
+        } else {
+          this._refreshCooldownUntil.delete(accountId)
+        }
 
         // 刷新成功后，如果有 user:profile 权限，尝试获取账号 profile 信息
         // 检查账户的 scopes 是否包含 user:profile（标准 OAuth 有，Setup Token 没有）
@@ -481,7 +560,7 @@ class ClaudeAccountService {
       }
 
       // 检查token是否过期
-      const expiresAt = parseInt(accountData.expiresAt)
+      const expiresAt = parseInt(accountData.expiresAt, 10)
       const now = Date.now()
       const isExpired = !expiresAt || now >= expiresAt - 60000 // 60秒提前刷新
 
@@ -489,10 +568,33 @@ class ClaudeAccountService {
       tokenRefreshLogger.logTokenUsage(accountId, accountData.name, 'claude', accountData.expiresAt, isExpired)
 
       if (isExpired) {
+        const currentRefreshToken = this._decryptSensitiveData(accountData.refreshToken)
+        if (!currentRefreshToken) {
+          // 无 refreshToken 时直接跳过主动刷新，避免发出无效刷新请求
+          tokenRefreshLogger.logRefreshSkipped(accountId, accountData.name, 'claude', 'missing_refresh_token')
+          const currentToken = this._decryptSensitiveData(accountData.accessToken)
+          if (currentToken) {
+            logger.debug(`Skipping proactive refresh for account ${accountId}: no refresh token available`)
+            return currentToken
+          }
+          throw new Error('No access token available')
+        }
+
+        if (this._isRefreshInCooldown(accountId, expiresAt, now)) {
+          const currentToken = this._decryptSensitiveData(accountData.accessToken)
+          if (currentToken) {
+            tokenRefreshLogger.logRefreshSkipped(accountId, accountData.name, 'claude', 'refresh_cooldown')
+            logger.debug(`Skipping proactive refresh for account ${accountId}: refresh cooldown active`)
+            return currentToken
+          }
+        }
+
         logger.info(`Token expired/expiring for account ${accountId}, attempting refresh...`)
         try {
-          const refreshResult = await this.refreshAccountToken(accountId)
-          return refreshResult.accessToken
+          const refreshResult = await this.refreshAccountToken(accountId, { proactive: true })
+          if (refreshResult.accessToken) {
+            return refreshResult.accessToken
+          }
         } catch (refreshError) {
           logger.warn(`Token refresh failed for account ${accountId}: ${refreshError.message}`)
           // 如果刷新失败，仍然尝试使用当前token（可能是手动添加的长期有效token）
@@ -847,6 +949,9 @@ class ClaudeAccountService {
       }
 
       // 如果新增了 refresh token（之前没有，现在有了），更新过期时间为10分钟
+      if (updates.refreshToken || updates.claudeAiOauth) {
+        this._refreshCooldownUntil.delete(accountId)
+      }
       if (updates.refreshToken && !oldRefreshToken && updates.refreshToken.trim()) {
         const newExpiresAt = Date.now() + 10 * 60 * 1000 // 10分钟
         updatedData.expiresAt = newExpiresAt.toString()

@@ -112,6 +112,18 @@ export class ClaudeStreamState {
     }
   }
 
+  // 客户端中途断连等未收到 message_delta 场景，仍可按 message_start 已观测的输入/缓存用量结算
+  getObservedUsage() {
+    if (!isTokenCount(this.usage.input_tokens)) {
+      return null
+    }
+    return {
+      ...this.usage,
+      ...(this.usage.cache_creation ? { cache_creation: { ...this.usage.cache_creation } } : {}),
+      ...(this.usage.output_tokens_details ? { output_tokens_details: { ...this.usage.output_tokens_details } } : {}),
+    }
+  }
+
   finish(transportError = null) {
     if (!this.terminalType || transportError?.code === 'STREAM_FATAL') {
       this.terminalType = 'error'

@@ -266,6 +266,36 @@ beforeEach(() => {
   videoDb.eval.mockReset().mockResolvedValue(1)
 })
 
+describe('OpenAI Responses account-bound history recovery', () => {
+  it.each([true, false])('only retries while connected, disconnected=%s', async (disconnected) => {
+    const res = makeResponse()
+    const req = makeRequest(res, {
+      model: 'gpt-test',
+      stream: true,
+      input: [{ type: 'reasoning', encrypted_content: 'opaque' }, { role: 'user', content: 'hi' }],
+    })
+    openaiResponsesAccountService.getAccount.mockResolvedValue({
+      ...account,
+      baseApi: 'https://example.invalid/v1',
+      apiKey: 'fixture',
+    })
+    axios.mockImplementationOnce(async () => {
+      if (disconnected) {
+        res.destroyed = true
+        res.emit('close')
+      }
+      return { status: 400, headers: {}, data: { error: { code: 'invalid_encrypted_content' } } }
+    })
+    axios.mockResolvedValueOnce({ status: 429, headers: {}, data: { error: { message: 'rate limited' } } })
+    const result = await openaiResponsesRelayService.handleRequest(req, res, account, req.apiKey, { allowFailover: true })
+    expect(axios).toHaveBeenCalledTimes(disconnected ? 1 : 2)
+    if (!disconnected) {
+      expect(result).toMatchObject({ _crsFailover: true, statusCode: 429 })
+      expect(unifiedOpenAIScheduler.markAccountRateLimited).toHaveBeenCalled()
+    }
+  })
+})
+
 describe('native Chat usage and provider-specific settlement', () => {
   const chat = (stream = true) => {
     const res = makeResponse()

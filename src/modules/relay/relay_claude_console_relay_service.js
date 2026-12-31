@@ -4,7 +4,7 @@ import axios from 'axios'
 import { StringDecoder } from 'node:string_decoder'
 import { IncrementalSSEParser, parseSSEEvent } from './relay_sse_parser.js'
 import { ClaudeStreamState } from './relay_claude_stream_state.js'
-import { createClaudeStreamFinalizer } from './relay_claude_stream_usage.js'
+import { createClaudeStreamFinalizer, retainClaudeStreamResources } from './relay_claude_stream_usage.js'
 import { claudeConsoleAccountService } from '../account/account_claude_console_service.js'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
@@ -559,7 +559,7 @@ class ClaudeConsoleRelayService {
     let queueLockAcquired = false
     let queueRequestId = null
     let proxyResolution = null
-    const releaseRequestResources = responseStream.req?._crsRetainRequestResources?.()
+    const releaseRequestResources = retainClaudeStreamResources(responseStream.req)
 
     try {
       // 用户消息队列处理：如果是用户消息请求，需要获取队列锁
@@ -655,9 +655,16 @@ class ClaudeConsoleRelayService {
           `Acquired concurrency slot for stream account ${account.name} (${accountId}), current: ${newConcurrency}/${account.maxConcurrentTasks}, request: ${requestId}`,
         )
 
-        // 启动租约刷新定时器（每5分钟刷新一次，防止长连接租约过期）
+        // 启动租约刷新定时器（每5分钟刷新一次，最多 2 小时防死循环泄漏）
+        let leaseRefreshCount = 0
         leaseRefreshInterval = setInterval(
           async () => {
+            leaseRefreshCount += 1
+            if (leaseRefreshCount > 24) {
+              clearInterval(leaseRefreshInterval)
+              leaseRefreshInterval = null
+              return
+            }
             try {
               await redis.refreshConsoleAccountConcurrencyLease(accountId, requestId, 600)
               logger.debug(
@@ -671,7 +678,8 @@ class ClaudeConsoleRelayService {
             }
           },
           5 * 60 * 1000,
-        ) // 5分钟刷新一次
+        )
+        leaseRefreshInterval.unref?.()
       }
 
       logger.debug(`Account API URL: ${account.apiUrl}`)
@@ -937,15 +945,17 @@ class ClaudeConsoleRelayService {
               `Claude Console API returned error status: ${response.status} | Account: ${account?.name || accountId}`,
             )
 
-            // 收集错误数据用于检测
+            // 收集错误数据用于检测（带 256KB 上限与 error/close 兜底，防上游异常断流致 Promise 永悬泄漏并发租约）
             let errorDataForCheck = ''
+            const MAX_ERROR_BODY_CHARS = 256 * 1024
             const errorDecoder = new StringDecoder('utf8')
+            let errorSettled = false
 
-            response.data.on('data', (chunk) => {
-              errorDataForCheck += errorDecoder.write(chunk)
-            })
-
-            response.data.on('end', async () => {
+            const finishErrorStream = async () => {
+              if (errorSettled) {
+                return
+              }
+              errorSettled = true
               errorDataForCheck += errorDecoder.end()
               const autoProtectionDisabled = account.disableAutoProtection === true
               // 日志只打脱敏文案，禁止上游原文
@@ -1077,7 +1087,24 @@ class ClaudeConsoleRelayService {
                 }
                 responseStream.end()
               }
+              cleanup()
               resolve() // 不抛出异常，正常完成流处理
+            }
+
+            response.data.on('data', (chunk) => {
+              if (errorDataForCheck.length < MAX_ERROR_BODY_CHARS) {
+                errorDataForCheck += errorDecoder.write(chunk).slice(0, MAX_ERROR_BODY_CHARS - errorDataForCheck.length)
+              }
+            })
+            response.data.on('end', () => {
+              void finishErrorStream()
+            })
+            response.data.on('close', () => {
+              void finishErrorStream()
+            })
+            response.data.on('error', (err) => {
+              logger.warn(`Claude Console error stream failed for account ${accountId}: ${err.message}`)
+              void finishErrorStream()
             })
 
             return

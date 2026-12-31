@@ -71,12 +71,12 @@ afterEach(() => {
   jest.useRealTimers()
 })
 
-test('a fresh instance has no concurrent or aggregate body limit', async () => {
+test('a fresh instance uses the default 256MiB aggregate body budget and no concurrent request limit', async () => {
   const service = createService()
   await service.start()
-  expect(service.getSnapshot().config).toMatchObject({ maxRequests: 0, maxInflightBodyMiB: 0 })
+  expect(service.getSnapshot().config).toMatchObject({ maxRequests: 0, maxInflightBodyMiB: 256 })
   expect(requestResourcesConfig.maxRequests).toBe(0)
-  expect(requestResourcesConfig.maxInflightBodyBytes).toBe(0)
+  expect(requestResourcesConfig.maxInflightBodyBytes).toBe(256 * 1024 * 1024)
   for (let index = 0; index < 70; index++) {
     expect(admit(service).next).toHaveBeenCalledWith()
   }

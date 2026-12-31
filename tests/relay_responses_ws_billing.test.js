@@ -299,6 +299,7 @@ describe('Responses WebSocket admission and settlement', () => {
   it('warmup consumes no generation slot and no bill', async () => {
     const billing = makeBilling()
     await admit(billing, { generate: false })
+    expect(validateAccount).toHaveBeenCalledWith('gpt-test', expect.any(Object), { deferGroupAdmission: true })
     expect(acquireWsTurnConcurrency.mock.calls[0][1].acquireConcurrency).toBe(false)
     emit(billing, 'response.created', 'warm')
     emit(billing, 'response.completed', 'warm', null, {

@@ -39,6 +39,7 @@ export const handleNativeResponsesWebSocket = async (
   const auth = await authenticateApiKeyForUpgrade(req, url, {
     requiredPermission: permission,
     acquireConcurrency: false,
+    skipRateLimit: true,
   })
   if (!auth.ok) {
     writeHttpUpgradeError(socket, {
@@ -130,10 +131,61 @@ export const handleNativeResponsesWebSocket = async (
     billing.setAccount(account.id)
     req._crsUpstreamHeaders = connection.headers
     req._crsUpstreamRequestIdHeader = account.upstreamRequestIdHeader ?? account.extra?.upstreamRequestIdHeader ?? null
+    const seqByStream = new Map()
+    const filterPrivateAndRenumber = (rawText) => {
+      let parsed
+      try {
+        parsed = JSON.parse(rawText)
+      } catch {
+        return rawText
+      }
+      const isArray = Array.isArray(parsed)
+      const list = isArray ? parsed : [parsed]
+      let changed = false
+      const kept = []
+      for (const item of list) {
+        if (typeof item?.type === 'string' && item.type.startsWith('codex.')) {
+          const streamKey = item.stream_id ?? null
+          const state = seqByStream.get(streamKey) ?? { nextSeq: 0, dropped: 0 }
+          state.dropped += 1
+          seqByStream.set(streamKey, state)
+          changed = true
+          continue
+        }
+        const streamKey = item?.stream_id ?? null
+        let state = seqByStream.get(streamKey)
+        if (!state || item?.type === 'response.created') {
+          state = { nextSeq: 0, dropped: 0 }
+          seqByStream.set(streamKey, state)
+        }
+        if (state.dropped > 0 && Number.isInteger(item?.sequence_number)) {
+          item.sequence_number = state.nextSeq
+          changed = true
+        }
+        if (Number.isInteger(item?.sequence_number)) {
+          state.nextSeq = item.sequence_number + 1
+        }
+        kept.push(item)
+      }
+      if (!changed) {
+        return rawText
+      }
+      if (kept.length === 0) {
+        return null
+      }
+      return JSON.stringify(isArray ? kept : kept[0])
+    }
     const sniffer = createWsFrameSniffer({
       onTextMessage: (text) => {
         billing.ingestUpstreamText(text)
-        const clientText = rewriteUpstreamWebSocketText(text, req.requestId ?? connection.headers['x-request-id'])
+        const filteredText = filterPrivateAndRenumber(text)
+        if (filteredText === null) {
+          return
+        }
+        const clientText = rewriteUpstreamWebSocketText(
+          filteredText,
+          req.requestId ?? connection.headers['x-request-id'],
+        )
         if (!endpoint.sendText(clientText)) {
           upstream.pause()
         }

@@ -10,6 +10,7 @@ import {
   buildHttpResponsesBodyFromWsMessage,
   completeHttpBridgeWarmup,
   createHttpBridgeLanes,
+  saveBridgeLaneHistory,
 } from './relay_codex_responses_ws_bridge.js'
 import { assertModelAccess } from './relay_model_access.js'
 import { getResponsesBridgeProvider } from './relay_responses_contract.js'
@@ -17,12 +18,19 @@ import { getResponsesBridgeProvider } from './relay_responses_contract.js'
 export const buildNamedWsRequest = (message, state) => {
   const source =
     message.response && typeof message.response === 'object' ? { ...message, ...message.response } : message
-  const external = state.allowExternalPreviousResponse && source.previous_response_id && source.previous_response_id !== state.lastResponseId
+  const external =
+    state.allowExternalPreviousResponse &&
+    source.previous_response_id &&
+    source.previous_response_id !== state.lastResponseId
   const body = external
     ? buildHttpResponsesBodyFromWsMessage({ ...source, previous_response_id: undefined }, { ...state, inputItems: [] })
     : buildHttpResponsesBodyFromWsMessage(message, state)
-  if (external) {body.previous_response_id = source.previous_response_id}
-  if (state.allowExternalPreviousResponse) {body.store = source.store ?? true}
+  if (external) {
+    body.previous_response_id = source.previous_response_id
+  }
+  if (state.allowExternalPreviousResponse) {
+    body.store = source.store ?? true
+  }
   body.model = source.model ?? state.model
   for (const field of ['temperature', 'top_p', 'max_output_tokens', 'metadata', 'truncation', 'user']) {
     if (Object.hasOwn(source, field)) {
@@ -38,7 +46,9 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
     throw Object.assign(new Error(auth.message), { statusCode: auth.status, code: auth.code })
   }
   const route = auth.keyData._relayRoute
-  const bridgeProvider = ['claude', 'gemini'].includes(route?.provider) ? route.provider : getResponsesBridgeProvider(url.pathname)
+  const bridgeProvider = ['claude', 'gemini'].includes(route?.provider)
+    ? route.provider
+    : getResponsesBridgeProvider(url.pathname)
   if (!route && !getResponsesBridgeProvider(url.pathname)) {
     throw Object.assign(new Error('该连接的调用入口已变更，请重新连接'), { statusCode: 409 })
   }
@@ -74,6 +84,10 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
   for (const name of [
     'user-agent',
     'x-app',
+    'originator',
+    'version',
+    'x-client-request-id',
+    'x-openai-subagent',
     'session-id',
     'session_id',
     'x-session-id',
@@ -111,8 +125,31 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
     throw safeError
   }
   if (response.status >= 400) {
-    response.data.destroy()
-    throw Object.assign(new Error('调用入口请求失败'), { statusCode: response.status })
+    let rawError = ''
+    try {
+      for await (const chunk of response.data) {
+        if (rawError.length < 32768) {
+          rawError += chunk.toString('utf8')
+        }
+      }
+    } catch {
+      // 忽略读错，继续走兜底错误
+    }
+    response.data?.destroy?.()
+    let parsedError
+    try {
+      parsedError = rawError ? JSON.parse(rawError) : null
+    } catch {
+      parsedError = null
+    }
+    const errObj = parsedError?.error && typeof parsedError.error === 'object' ? parsedError.error : parsedError
+    const errMessage = typeof errObj?.message === 'string' && errObj.message ? errObj.message : '调用入口请求失败'
+    const errCode = typeof errObj?.code === 'string' && errObj.code ? errObj.code : undefined
+    throw Object.assign(new Error(errMessage), {
+      statusCode: response.status,
+      ...(errCode ? { code: errCode } : {}),
+      upstreamBody: parsedError ?? (rawError || null),
+    })
   }
   const parser = new IncrementalSSEParser()
   const upstream = turn?.upstream ?? new ResponsesStreamState({ model: body.model })
@@ -152,10 +189,7 @@ export const relayNamedWsTurn = async ({ req, url, body, state, sendText, signal
     if (persist) {
       await gateway.persistProviderResponse(scope, body, result)
     }
-    state.lastResponseId = result.id
-    state.inputItems = [...body.input, ...result.output]
-    state.lastRequestBody = { ...body }
-    state.model = body.model
+    saveBridgeLaneHistory(state, result.id, body, result.output)
     sendText(JSON.stringify(completed))
   }
 }
@@ -166,7 +200,9 @@ export const handleNamedResponsesWebSocket = async (req, socket, head, { release
   const lanes = createHttpBridgeLanes({
     signal: connectionAbort.signal,
     initialModel: url.searchParams.get('model') ?? req.headers['x-model'] ?? null,
-    allowExternalPreviousResponse: ['claude', 'gemini'].includes(keyData?._relayRoute?.provider) || Boolean(getResponsesBridgeProvider(url.pathname)),
+    allowExternalPreviousResponse:
+      ['claude', 'gemini'].includes(keyData?._relayRoute?.provider) ||
+      Boolean(getResponsesBridgeProvider(url.pathname)),
     buildBody: buildNamedWsRequest,
     sendText: (text) => endpoint.sendText(text),
     run: (body, state, sendText, turn) =>

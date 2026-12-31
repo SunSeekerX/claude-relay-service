@@ -1410,29 +1410,17 @@ class UnifiedClaudeScheduler {
       // 分组硬门：白名单 / ClaudeCodeOnly / RPM / 日周月额度
       // hold 成功时挂到 holdTarget（apiKeyData/req.apiKey），失败 once-release，成功留给计费/中间件
       const holdTarget = options.holdTarget || null
-      let groupCostHoldReleased = false
-      releaseGroupCostHoldOnce = async () => {
-        if (groupCostHoldReleased) {
-          return
-        }
-        groupCostHoldReleased = true
-        if (holdTarget && holdTarget.groupCostHoldGroupId === groupId) {
-          holdTarget.groupCostHoldGroupId = null
-        }
-        if (holdTarget && holdTarget.groupCostHoldMeta && holdTarget.groupCostHoldMeta.groupId === groupId) {
-          holdTarget.groupCostHoldMeta = null
-        }
-        try {
-          await groupPolicy.releaseGroupCostHolds(groupId)
-        } catch (error) {
-          console.error(error)
-        }
-      }
-      await groupPolicy.assertGroupRequestAllowed(group, {
+      const holdGuard =
+        typeof groupPolicy.createGroupHoldGuard === 'function'
+          ? groupPolicy.createGroupHoldGuard(groupId, holdTarget)
+          : { bindFromResult: () => {}, release: async () => {} }
+      releaseGroupCostHoldOnce = holdGuard.release
+      const admission = await groupPolicy.assertGroupRequestAllowed(group, {
         requestedModel,
         isClaudeCode,
         holdTarget,
       })
+      holdGuard.bindFromResult(admission)
 
       // 如果有会话哈希，检查是否有已映射的账户
       if (sessionHash) {

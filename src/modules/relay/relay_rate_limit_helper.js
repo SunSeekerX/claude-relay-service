@@ -1,4 +1,5 @@
 import { redis } from '../../infra/redis.js'
+import { RedisLua } from '../../infra/redis_lua.js'
 import { pricingService } from '../pricing/pricing_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
@@ -34,20 +35,26 @@ export const updateRateLimitCounters = async (
 
   const totalTokens = inputTokens + outputTokens + cacheCreateTokens + cacheReadTokens
 
-  if (totalTokens > 0 && rateLimitInfo.tokenCountKey) {
-    await client.incrby(rateLimitInfo.tokenCountKey, Math.round(totalTokens))
-  }
-
   let totalCost = 0
   let ratedCost
 
-  if (preCalculatedCost && typeof preCalculatedCost.ratedCost === 'number' && preCalculatedCost.ratedCost > 0) {
-    // 使用调用方已计算好的费用（避免重复计算，且能正确处理 1h 缓存、Fast Mode 等特殊计费）
+  if (
+    preCalculatedCost &&
+    typeof preCalculatedCost.ratedCost === 'number' &&
+    Number.isFinite(preCalculatedCost.ratedCost) &&
+    preCalculatedCost.ratedCost >= 0
+  ) {
+    // 明确尊重已结算金额（含 0 倍率免费分组 ratedCost===0，不得回退 realCost 误消耗窗口费用额度）
     // eslint-disable-next-line prefer-destructuring
     ratedCost = preCalculatedCost.ratedCost
     totalCost = preCalculatedCost.realCost || 0
-  } else if (preCalculatedCost && typeof preCalculatedCost.realCost === 'number' && preCalculatedCost.realCost > 0) {
-    // 有 realCost 但 ratedCost 为 0 或缺失，使用 realCost
+  } else if (
+    preCalculatedCost &&
+    typeof preCalculatedCost.realCost === 'number' &&
+    Number.isFinite(preCalculatedCost.realCost) &&
+    preCalculatedCost.realCost >= 0
+  ) {
+    // 调用方未传 ratedCost 时使用 realCost
     totalCost = preCalculatedCost.realCost
     ratedCost = preCalculatedCost.realCost
   } else {
@@ -97,8 +104,37 @@ export const updateRateLimitCounters = async (
     }
   }
 
-  if (ratedCost > 0 && rateLimitInfo.costCountKey) {
-    await client.incrbyfloat(rateLimitInfo.costCountKey, ratedCost)
+  const roundedTokens = totalTokens > 0 ? Math.round(totalTokens) : 0
+  const hasIncrement =
+    (roundedTokens > 0 && rateLimitInfo.tokenCountKey) || (ratedCost > 0 && rateLimitInfo.costCountKey)
+  if (hasIncrement) {
+    const canUseGuardedLua =
+      Boolean(
+        rateLimitInfo.windowStartKey && rateLimitInfo.windowStart !== undefined && rateLimitInfo.windowStart !== null,
+      ) &&
+      (typeof client.crsRateLimitIncrCounters === 'function' || typeof client.eval === 'function')
+    if (canUseGuardedLua) {
+      const args = [
+        rateLimitInfo.windowStartKey,
+        rateLimitInfo.tokenCountKey || '',
+        rateLimitInfo.costCountKey || '',
+        String(rateLimitInfo.windowStart),
+        String(roundedTokens),
+        String(ratedCost > 0 ? ratedCost : 0),
+      ]
+      if (typeof client.crsRateLimitIncrCounters === 'function') {
+        await client.crsRateLimitIncrCounters(...args)
+      } else {
+        await client.eval(RedisLua.rateLimit.incrementCounters, 3, ...args)
+      }
+    } else {
+      if (roundedTokens > 0 && rateLimitInfo.tokenCountKey) {
+        await client.incrby(rateLimitInfo.tokenCountKey, roundedTokens)
+      }
+      if (ratedCost > 0 && rateLimitInfo.costCountKey) {
+        await client.incrbyfloat(rateLimitInfo.costCountKey, ratedCost)
+      }
+    }
   }
 
   return { totalTokens, totalCost, ratedCost }

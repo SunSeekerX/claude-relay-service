@@ -2,6 +2,7 @@ import Redis from 'ioredis'
 import { config } from '../../config/config.js'
 import { logger } from '../common/logger.js'
 import { RedisKeys, TTL } from './redis_key.js'
+import { RedisLua } from './redis_lua.js'
 import * as _lockQueueStore from './redis_lock_queue_store.js'
 import * as _concurrencyQueueStore from './redis_concurrency_queue_store.js'
 import * as _accountTestStore from './redis_account_test_store.js'
@@ -42,6 +43,39 @@ const notifyRedisSystemError = (err) => {
     })
 }
 
+const CUSTOM_REDIS_COMMANDS = [
+  ['crsCostReserve', 6, RedisLua.cost.reserve],
+  ['crsCostRelease', 2, RedisLua.cost.release],
+  ['crsCostIncrementTotal', 4, RedisLua.cost.incrementTotal],
+  ['crsCostIncrementStats', 6, RedisLua.cost.incrementStatistics],
+  ['crsConcurrencyIncr', 1, RedisLua.concurrency.incr],
+  ['crsConcurrencyRefresh', 1, RedisLua.concurrency.refreshLease],
+  ['crsConcurrencyDecr', 1, RedisLua.concurrency.decr],
+  ['crsConcurrencyGet', 1, RedisLua.concurrency.get],
+  ['touchApiKeyLastUsed', 2, RedisLua.apiKey.touchLastUsed],
+  ['crsRateLimitCheckAndIncr', 4, RedisLua.rateLimit.checkAndIncr],
+  ['crsRateLimitIncrCounters', 3, RedisLua.rateLimit.incrementCounters],
+]
+
+const CUSTOM_REDIS_COMMAND_NAMES = CUSTOM_REDIS_COMMANDS.map(([name]) => name)
+
+// 必须在首条业务命令创建 auto-pipeline 之前预注册全部自定义 Lua 命令，
+// 否则 ioredis v6 enableAutoPipelining 在同 tick 懒注册会触发 pipeline[fn] is not a function 并错位回调
+export const registerCustomRedisCommands = (client) => {
+  if (!client || typeof client.defineCommand !== 'function') {
+    return client
+  }
+  for (const [name, numberOfKeys, lua] of CUSTOM_REDIS_COMMANDS) {
+    if (typeof client[name] !== 'function') {
+      client.defineCommand(name, { numberOfKeys, lua })
+    }
+  }
+  client._crsCostCmdsDefined = true
+  client._crsConcurrencyCmdsDefined = true
+  client._crsRateLimitCheckDefined = true
+  return client
+}
+
 class RedisClient {
   constructor() {
     this.client = null
@@ -58,12 +92,14 @@ class RedisClient {
         connectTimeout: config.redis.connectTimeout || 10000,
         // 自动管道合并同一事件循环 tick 内并发请求发出的 Redis 命令，显著降低 RTT
         enableAutoPipelining: true,
+        autoPipeliningIgnoredCommands: CUSTOM_REDIS_COMMAND_NAMES,
         // ioredis v6 无 retryDelayOnFailover；用 retryStrategy 控制重连间隔
         retryStrategy: (times) => Math.min(times * (config.redis.retryDelayOnFailover || 100), 2000),
         maxRetriesPerRequest: config.redis.maxRetriesPerRequest,
         lazyConnect: config.redis.lazyConnect,
         tls: config.redis.enableTLS ? {} : false,
       })
+      registerCustomRedisCommands(this.client)
 
       this.client.on('connect', () => {
         this.isConnected = true
