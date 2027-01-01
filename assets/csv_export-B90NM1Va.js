@@ -1,0 +1,2 @@
+var e=(e,{guardFormula:t=!0}={})=>{let n=e==null?``:String(e);return t&&/^[=+\-@]/.test(n)&&(n=`'${n}`),`"${n.replace(/"/g,`""`)}"`},t=(t,n,r={})=>[t.join(`,`),...n.map(t=>t.map(t=>e(t,r)).join(`,`))].join(`
+`),n=(e,n,r,i={})=>{let a=t(n,r,i),o=new Blob([`\uFEFF${a}`],{type:`text/csv;charset=utf-8;`}),s=URL.createObjectURL(o),c=document.createElement(`a`);c.href=s,c.download=e,c.click(),URL.revokeObjectURL(s)};export{n as t};

@@ -1,0 +1,1 @@
+import{L as e,_ as t,b as n,w as r}from"./vendor-BqPBwbAN.js";import{t as i}from"./tutorial_view-Bi9FtW7k.js";var a={class:`tab-content`},o={class:`glass-strong rounded-2xl shadow-xl`},s={__name:`tutorial_tab`,setup(s){return(s,c)=>(e(),n(`div`,a,[t(`div`,o,[r(i)])]))}};export{s as default};
