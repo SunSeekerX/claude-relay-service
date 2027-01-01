@@ -434,11 +434,6 @@ html.dark .stat-card {
   }
 }
 
-/* Toast通知 */
-.toast {
-  /* legacy; use .app-toast */
-}
-
 /* 响应式设计 - 移动端优化 */
 @media (max-width: 640px) {
   /* 玻璃态容器 */

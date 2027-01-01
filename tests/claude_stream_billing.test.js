@@ -44,7 +44,6 @@ const mocks = {
   '../src/common/performance_optimizer.js': {
     getHttpsAgentForStream: () => null,
     getHttpsAgentForNonStream: () => null,
-    getPricingData: () => null,
   },
   '../src/modules/account/account_claude_service.js': { claudeAccountService },
   '../src/modules/account/account_claude_console_service.js': { claudeConsoleAccountService },

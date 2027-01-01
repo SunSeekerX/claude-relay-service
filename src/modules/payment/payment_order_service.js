@@ -2,12 +2,11 @@ import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
 import { paymentConfig } from './payment_config.js'
-import { orderRepository } from './payment_order_repository.js'
+import { orderRepository, paymentAudit } from './payment_order_repository.js'
 import { planRepository } from './payment_plan_repository.js'
 import { balanceLedger } from './payment_balance_ledger.js'
 import { registry } from './payment_registry.js'
 import { providerRepository } from './payment_provider_repository.js'
-import { paymentAudit } from './payment_audit.js'
 import * as rules from './payment_rules.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { appendChangeHistory } from '../apikey/apikey_change_history_service.js'
@@ -21,6 +20,15 @@ const PROVIDER_RESERVATION_TTL_DAYS = Math.ceil(TTL.providerDailyReservation / 8
 // 孤儿预留宽限：对账对「订单不存在」的预留，仅当其早于此时长才清——远超锁内「预留→落库」的 ~ms 窗口，
 // 避免误清「预留已成、落库未完」的在途单（崩溃孤儿会停留更久，下个 cron tick 即被清）。
 const RESERVATION_ORPHAN_GRACE_MS = 60000
+
+export const sanitizePublicOrder = (order) => {
+  if (!order || typeof order !== 'object') {
+    return order
+  }
+  const sanitized = { ...order }
+  delete sanitized.providerConfigSnapshot
+  return sanitized
+}
 
 class PaymentOrderService {
   _genOutTradeNo() {
@@ -224,8 +232,8 @@ class PaymentOrderService {
         keyData.userId || 'user',
       )
       logger.info(`[payment] order created id=${order.id} type=${paymentType} payAmount=${payAmount}`)
-      // 返回内存态订单（合并 pay 凭证），避免 commit 后再 getById 抛错触发外层 catch 误释放预留
-      return { order: { ...order, ...payFields }, pay: payResult }
+      // 返回内存态订单（合并 pay 凭证并剥离商户私钥快照），避免 commit 后再 getById 抛错触发外层 catch 误释放预留
+      return { order: sanitizePublicOrder({ ...order, ...payFields }), pay: payResult }
     } catch (error) {
       // 未 committed 的失败按 orderId 幂等释放预留（date=reservedDate，与预留同源、不受跨午夜影响）。
       // committed 后（createPayment 已成功）订单有效，预留交由订单生命周期，不在此释放。
@@ -243,8 +251,24 @@ class PaymentOrderService {
 
   // 确认支付并履约（webhook / verify / 误关单复活 共用）。幂等。
   // 可从 pending / expired / cancelled → paid（后两者=上游已付、本地曾误关或取消后到账）。
-  async confirmPayment(order, { paidAmount = null, tradeNo = '', operator = '', operatorType = '' } = {}) {
-    if (paidAmount !== null && paidAmount > 0 && !this._amountMatches(paidAmount, order.payAmount)) {
+  async confirmPayment(
+    order,
+    { paidAmount = null, tradeNo = '', operator = '', operatorType = '', providerKey = '' } = {},
+  ) {
+    if (providerKey && order.providerKey && order.providerKey !== providerKey) {
+      logger.security(
+        `[payment] provider mismatch order=${order.id} webhook=${providerKey} orderProvider=${order.providerKey}`,
+      )
+      throw new Error('支付渠道不匹配')
+    }
+    const expectedAmount = Number(order.payAmount)
+    if (expectedAmount > 0) {
+      const paid = paidAmount === null || paidAmount === undefined ? Number.NaN : Number(paidAmount)
+      if (!Number.isFinite(paid) || paid <= 0 || !this._amountMatches(paid, expectedAmount)) {
+        logger.error(`[payment] amount mismatch order=${order.id} paid=${paidAmount} expect=${order.payAmount}`)
+        throw new Error('支付金额不匹配')
+      }
+    } else if (paidAmount !== null && paidAmount !== undefined && !this._amountMatches(paidAmount, expectedAmount)) {
       logger.error(`[payment] amount mismatch order=${order.id} paid=${paidAmount} expect=${order.payAmount}`)
       throw new Error('支付金额不匹配')
     }
@@ -371,26 +395,31 @@ class PaymentOrderService {
       throw new Error('订单不存在')
     }
     if (order.status === ORDER_STATUS.COMPLETED) {
-      return order
+      return sanitizePublicOrder(order)
     }
     // paid 卡单：直接重试履约
     if (order.status === ORDER_STATUS.PAID) {
       await this.fulfillOrder(orderId)
-      return orderRepository.getById(orderId)
+      return sanitizePublicOrder(await orderRepository.getById(orderId))
+    }
+    // refunding 异步退款处理中：查渠道退款状态，明确成功才结单，明确失败则恢复已扣额度
+    if (order.status === ORDER_STATUS.REFUNDING) {
+      await this.syncRefundStatus(orderId)
+      return sanitizePublicOrder(await orderRepository.getById(orderId))
     }
     // pending / expired / cancelled 均可查上游并复活入账
     const recoverable = new Set([ORDER_STATUS.PENDING, ORDER_STATUS.EXPIRED, ORDER_STATUS.CANCELLED])
     if (!recoverable.has(order.status)) {
-      return order
+      return sanitizePublicOrder(order)
     }
     const provider = registry.getByKey(order.providerKey)
     const providerConfig = await this._providerConfigForOrder(order)
     const result = await provider.queryOrder(order.outTradeNo, providerConfig, order)
     if (result && result.success) {
       await this.confirmPayment(order, { paidAmount: result.paidAmount, tradeNo: result.tradeNo })
-      return orderRepository.getById(orderId)
+      return sanitizePublicOrder(await orderRepository.getById(orderId))
     }
-    return orderRepository.getById(orderId)
+    return sanitizePublicOrder(await orderRepository.getById(orderId))
   }
 
   // 管理端手工补单：pending / expired / cancelled → 入账；paid → 重试履约。
@@ -773,6 +802,10 @@ class PaymentOrderService {
       }
       return this._finalizeRefund(order, quota, amount, operator)
     }
+    // 渠道异步处理中（WxPay PROCESSING / Stripe pending）：禁止重调退款，等待回调/查单/人工裁决
+    if (order.channelRefundPendingAt) {
+      throw new Error('渠道退款处理中：请通过查单同步结果，或核对渠道流水后在订单管理执行「退款裁决」')
+    }
     // in-doubt：前次渠道调用已发起、结果未知（throw 中断 / 成功未落标记 / 调用中崩溃）——
     // 自动重调=双退风险，一律转人工裁决：管理端「退款裁决」（resolveRefundInDoubt）核渠道流水后
     // 判已退（补终态）或判未退（回滚解锁）
@@ -828,8 +861,8 @@ class PaymentOrderService {
       if (!order || order.status !== ORDER_STATUS.REFUNDING) {
         throw new Error(`订单当前状态不允许裁决: ${order ? order.status : '不存在'}`)
       }
-      if (!order.channelRefundAttemptAt && !order.channelRefundedAt) {
-        throw new Error('该订单不在 in-doubt 状态：直接重新审批退款即可自动续退')
+      if (!order.channelRefundAttemptAt && !order.channelRefundPendingAt && !order.channelRefundedAt) {
+        throw new Error('该订单不在 in-doubt 或处理中状态：直接重新审批退款即可自动续退')
       }
       // 已标记渠道已退款的单只能补终态：判未退=回滚额度+解锁，与渠道金流相反（用户钱与额度双拿）
       if (outcome === 'not_refunded' && order.channelRefundedAt) {
@@ -851,7 +884,10 @@ class PaymentOrderService {
       }
       // not_refunded：按账本实扣额回滚 + 解锁（_rollbackRefund 会清在途标记、记异常审计）。
       // 回滚是本裁决的核心动作：未生效不得记 RESOLVED、不得报成功（已留 REFUND_ROLLBACK_FAILED 审计）
-      const quota = await balanceLedger.getReversedQuota(order.apiKeyId, `${order.id}:refund`)
+      let quota = await balanceLedger.getReversedQuota(order.apiKeyId, `${order.id}:refund`)
+      if (!(quota > 0)) {
+        quota = parseFloat(order.reversedQuota || 0)
+      }
       const rolledBack = await this._rollbackRefund(order, quota, operator, 'in-doubt resolved: channel not refunded')
       if (!rolledBack) {
         throw new Error('裁决未完成：额度回滚未生效（已记审计），请人工对账后重试')
@@ -865,6 +901,149 @@ class PaymentOrderService {
     } finally {
       await redis.releaseAccountLock(lockKey, lockValue)
     }
+  }
+
+  // 主动查询异步退款结果（管理端/用户端查单入口）。与 approveRefund / handleRefundResult 共用 per-order 锁。
+  async syncRefundStatus(orderId, { operator = 'system' } = {}) {
+    const lockKey = RedisKeys.payment.lockRefund(orderId)
+    const lockValue = crypto.randomUUID()
+    if (!(await redis.setAccountLock(lockKey, lockValue, 60000))) {
+      throw new Error('该订单退款执行中，请稍后重试')
+    }
+    try {
+      const order = await orderRepository.getById(orderId, { withConfigSnapshot: true })
+      if (!order || order.status !== ORDER_STATUS.REFUNDING) {
+        return { success: false, ignored: true, status: order ? order.status : '' }
+      }
+      if (order.channelRefundedAt) {
+        return this._resumeRefund(order.id, operator)
+      }
+      if (
+        !order.channelRefundAttemptAt &&
+        !order.channelRefundPendingAt &&
+        !order.channelRefundId &&
+        !order.channelOutRefundNo
+      ) {
+        return { success: false, ignored: true, status: order.status }
+      }
+      const provider = registry.getByKey(order.providerKey)
+      if (!provider || typeof provider.queryRefund !== 'function') {
+        return { success: true, pending: true, status: order.status }
+      }
+      const providerConfig = await this._providerConfigForOrder(order)
+      const queryResult = await provider.queryRefund(order, providerConfig)
+      if (!queryResult || !queryResult.status) {
+        return { success: true, pending: true, status: order.status }
+      }
+      return this._applyRefundOutcomeLocked(order, { ...queryResult, source: 'query' }, operator)
+    } finally {
+      await redis.releaseAccountLock(lockKey, lockValue)
+    }
+  }
+
+  // 渠道退款结果回调入口（webhook 驱动）。幂等：终态/非退款中直接忽略，失败最多恢复一次额度。
+  async handleRefundResult(
+    orderId,
+    { status, refundId = '', outRefundNo = '', message = '', source = 'webhook' } = {},
+    { operator = 'system' } = {},
+  ) {
+    const lockKey = RedisKeys.payment.lockRefund(orderId)
+    const lockValue = crypto.randomUUID()
+    if (!(await redis.setAccountLock(lockKey, lockValue, 60000))) {
+      throw new Error('该订单退款执行中，请稍后重试')
+    }
+    try {
+      const order = await orderRepository.getById(orderId)
+      if (!order) {
+        return { success: false, ignored: true, status: '' }
+      }
+      return this._applyRefundOutcomeLocked(order, { status, refundId, outRefundNo, message, source }, operator)
+    } finally {
+      await redis.releaseAccountLock(lockKey, lockValue)
+    }
+  }
+
+  // 锁内应用退款终态/中间态（webhook 与 queryRefund 共用）
+  async _applyRefundOutcomeLocked(
+    order,
+    { status, refundId = '', outRefundNo = '', message = '', source = 'query' },
+    operator,
+  ) {
+    if (order.status === ORDER_STATUS.REFUNDED) {
+      return { success: true, alreadyDone: true, status: ORDER_STATUS.REFUNDED }
+    }
+    if (order.status !== ORDER_STATUS.REFUNDING) {
+      return { success: false, ignored: true, status: order.status }
+    }
+    // 同一订单失败后可重新退款。只有本次受理的退款编号能变更状态，未能关联的结果留待核对。
+    if (
+      !order.channelRefundId ||
+      refundId !== order.channelRefundId ||
+      (outRefundNo && order.channelOutRefundNo && outRefundNo !== order.channelOutRefundNo)
+    ) {
+      logger.warn(
+        `[payment] unmatched refund ${source} order=${order.id} refundId=${refundId} outRefundNo=${outRefundNo}`,
+      )
+      return { success: false, ignored: true, pending: true, status: order.status }
+    }
+    if (status === 'processing') {
+      const patch = {}
+      if (outRefundNo && !order.channelOutRefundNo) {
+        patch.channelOutRefundNo = outRefundNo
+      }
+      if (message) {
+        patch.channelRefundStatus = message
+      }
+      if (Object.keys(patch).length > 0) {
+        await orderRepository.setFields(order.id, patch)
+      }
+      return { success: true, pending: true, status: ORDER_STATUS.REFUNDING }
+    }
+    if (status === 'succeeded') {
+      let quota = parseFloat(order.reversedQuota || 0)
+      let amount = parseFloat(order.pendingRefundAmount || 0)
+      if (!(quota > 0) || !(amount > 0)) {
+        quota = await balanceLedger.getReversedQuota(order.apiKeyId, `${order.id}:refund`)
+        amount = rules.computeRefundAmount(order.price, order.quotaAmount, quota)
+      }
+      if (!(quota > 0) || !(amount > 0)) {
+        throw new Error('渠道已确认退款但账本回收记录缺失，无法补终态，请人工核对处理')
+      }
+      return this._finalizeRefund(order, quota, amount, operator, { refundId, outRefundNo })
+    }
+    if (status === 'failed') {
+      if (order.channelRefundedAt) {
+        throw new Error('该订单已标记渠道已退款，收到失败结果存在冲突，请人工核实')
+      }
+      let quota = await balanceLedger.getReversedQuota(order.apiKeyId, `${order.id}:refund`)
+      if (!(quota > 0)) {
+        quota = parseFloat(order.reversedQuota || 0)
+      }
+      const rolledBack = await this._rollbackRefund(
+        order,
+        quota,
+        operator,
+        message || `channel refund failed (${source})`,
+      )
+      try {
+        await paymentAudit.record(
+          order.id,
+          'REFUND_FAILED',
+          { reversedQuota: quota, rolledBack, source, message: message || '' },
+          operator,
+        )
+      } catch (auditError) {
+        logger.error('[payment] audit record failed:', auditError)
+      }
+      return {
+        success: false,
+        failed: true,
+        rolledBack,
+        reversedQuota: quota,
+        status: ORDER_STATUS.COMPLETED,
+      }
+    }
+    return { success: true, pending: true, status: order.status }
   }
 
   // 回滚已回收额度并解锁订单（unreverse 按账本实扣额撤销、清幂等标记，可重试）。
@@ -900,7 +1079,15 @@ class PaymentOrderService {
     }
     // 清渠道在途标记（走到回滚=渠道结果已知为失败/未调），避免下轮重入被误判 in-doubt
     try {
-      await orderRepository.setFields(order.id, { channelRefundAttemptAt: '' })
+      await orderRepository.setFields(order.id, {
+        channelRefundAttemptAt: '',
+        channelRefundPendingAt: '',
+        channelRefundStatus: '',
+        channelRefundId: '',
+        channelOutRefundNo: '',
+        reversedQuota: '',
+        pendingRefundAmount: '',
+      })
     } catch (e) {
       logger.error(`[payment] clear attempt marker failed order=${order.id}:`, e)
     }
@@ -959,28 +1146,84 @@ class PaymentOrderService {
         { cause: error },
       )
     }
+    if (refundResult.pending) {
+      // 渠道受理但仍在处理（WxPay PROCESSING / Stripe pending）：保持 REFUNDING，不结单、不回滚额度，
+      // 等待回调、查单或人工裁决确认终态
+      try {
+        await orderRepository.setFields(order.id, {
+          reversedQuota: reversed,
+          pendingRefundAmount: actualRefundAmount,
+          channelRefundPendingAt: new Date().toISOString(),
+          channelRefundStatus: refundResult.message || 'processing',
+          channelRefundId: refundResult.refundId || '',
+          channelOutRefundNo: refundResult.outRefundNo || '',
+        })
+      } catch (error) {
+        logger.error(`[payment] persist pending refund fields failed order=${order.id}:`, error)
+      }
+      try {
+        await paymentAudit.record(
+          order.id,
+          'REFUND_PROCESSING',
+          {
+            refundAmount: actualRefundAmount,
+            reversedQuota: reversed,
+            refundId: refundResult.refundId || '',
+            outRefundNo: refundResult.outRefundNo || '',
+            status: refundResult.message || 'processing',
+          },
+          operator,
+        )
+      } catch (auditError) {
+        logger.error('[payment] audit record failed:', auditError)
+      }
+      logger.info(
+        `[payment] refund processing order=${order.id} amount=${actualRefundAmount} reversedQuota=${reversed} status=${refundResult.message || 'processing'}`,
+      )
+      return {
+        success: true,
+        pending: true,
+        status: ORDER_STATUS.REFUNDING,
+        refundAmount: actualRefundAmount,
+        reversedQuota: reversed,
+        refundId: refundResult.refundId || '',
+        message: refundResult.message || 'processing',
+      }
+    }
     if (!refundResult.success) {
       await this._rollbackRefund(order, reversed, operator, refundResult.message || 'refund rejected')
       throw new Error(refundResult.message || '渠道退款失败')
     }
     // 渠道已退钱：进入终态落库（先落「渠道已退」标记），失败重试、卡单重入只补终态绝不重调渠道
-    return this._finalizeRefund(order, reversed, actualRefundAmount, operator)
+    return this._finalizeRefund(order, reversed, actualRefundAmount, operator, {
+      refundId: refundResult.refundId || '',
+      outRefundNo: refundResult.outRefundNo || '',
+    })
   }
 
   // 渠道退款成功后的终态落库（可重入）：先落 channelRefundedAt 标记 + 回收/金额记录，再置 REFUNDED。
   // 任一步失败整体重试 3 次（钱已出、必须尽力落库）；全部失败时订单仍 REFUNDING——
   // channelRefundedAt 已落则重入只补终态、绝不再调渠道；连标记都没落则重入命中 in-doubt
   // （channelRefundAttemptAt 在）转人工裁决，任何路径都不会自动双退。
-  async _finalizeRefund(order, reversed, actualRefundAmount, operator) {
+  async _finalizeRefund(order, reversed, actualRefundAmount, operator, { refundId = '', outRefundNo = '' } = {}) {
     let transitioned = null
     let lastError = null
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        await orderRepository.setFields(order.id, {
+        const markerFields = {
           channelRefundedAt: new Date().toISOString(),
+          channelRefundPendingAt: '',
+          channelRefundStatus: 'succeeded',
           reversedQuota: reversed,
           pendingRefundAmount: actualRefundAmount,
-        })
+        }
+        if (refundId || order.channelRefundId) {
+          markerFields.channelRefundId = refundId || order.channelRefundId
+        }
+        if (outRefundNo || order.channelOutRefundNo) {
+          markerFields.channelOutRefundNo = outRefundNo || order.channelOutRefundNo
+        }
+        await orderRepository.setFields(order.id, markerFields)
         transitioned = await orderRepository.casStatus(order.id, ORDER_STATUS.REFUNDING, ORDER_STATUS.REFUNDED, {
           refundedAmount: actualRefundAmount,
           refundedAt: new Date().toISOString(),
@@ -1078,11 +1321,15 @@ class PaymentOrderService {
   }
 
   async getOrder(orderId) {
-    return orderRepository.getById(orderId)
+    return sanitizePublicOrder(await orderRepository.getById(orderId))
   }
 
   async listOrdersByApiKey(apiKeyId, options) {
-    return orderRepository.listByApiKey(apiKeyId, options)
+    const result = await orderRepository.listByApiKey(apiKeyId, options)
+    return {
+      ...result,
+      orders: Array.isArray(result?.orders) ? result.orders.map(sanitizePublicOrder) : [],
+    }
   }
 
   async getBalance(apiKeyId) {

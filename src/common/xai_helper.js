@@ -497,11 +497,6 @@ export const mapModel = (model) => {
   return mapping[raw] || raw
 }
 
-export const isGrokTextModel = (model) => {
-  const mapped = mapModel(model).toLowerCase()
-  return mapped.startsWith('grok') || mapped.startsWith('composer')
-}
-
 const REASONING_EFFORT_MODELS = new Set([
   'grok-4.7',
   'grok-4.6',
@@ -540,11 +535,6 @@ export const normalizeChatCompletionsBody = (body, officialUpstream) => {
     result.stream_options = { ...result.stream_options, include_usage: true }
   }
   return result
-}
-
-export const isGrokMediaModel = (model) => {
-  const mapped = mapModel(model).toLowerCase()
-  return mapped.includes('imagine')
 }
 
 export const buildCliIdentityHeaders = () => {

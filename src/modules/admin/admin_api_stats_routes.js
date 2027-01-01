@@ -13,6 +13,7 @@ import { formatApiKeyAuthError } from '../../common/client_error_builder.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
+import { ACCOUNT_TYPE_NAMES } from '../account/account_platform_registry.js'
 import { serviceRatesService } from '../payment/payment_service_rates_service.js'
 import { modelsConfig } from '../../../config/models.js'
 import { testModelConfigService } from '../relay/relay_test_model_config_service.js'
@@ -80,22 +81,7 @@ router.get(
   })),
 )
 
-const accountTypeNames = {
-  claude: 'Claude官方',
-  'claude-official': 'Claude官方',
-  'claude-console': 'Claude Console',
-  ccr: 'Claude Console Relay',
-  openai: 'OpenAI',
-  'openai-responses': 'OpenAI Responses',
-  gemini: 'Gemini',
-  'gemini-api': 'Gemini API',
-  'azure-openai': 'Azure OpenAI',
-  azure_openai: 'Azure OpenAI',
-  droid: 'Droid',
-  grok: 'Grok',
-  bedrock: 'AWS Bedrock',
-  unknown: '未知渠道',
-}
+const accountTypeNames = ACCOUNT_TYPE_NAMES
 
 router.get(
   '/test-model-defaults',

@@ -46,11 +46,18 @@ export class BasePaymentProvider {
     return false
   }
 
-  // 退款（可选）。返回 { success, message? }
-  // 实现契约（payment/CLAUDE.md 接渠道5）：确认「未执行/已拒绝」return {success:false}（上层自动回滚
-  // 可重试）；结果未知（超时/连接中断）必须 throw（上层按 in-doubt 转人工，绝不自动重试）。
+  // 退款（可选）。返回 { success, pending?, refundId?, outRefundNo?, message? }
+  // 实现契约（payment/CLAUDE.md 接渠道5）：确认「已退成功」return {success:true}；渠道「处理中」return
+  // {success:false, pending:true}（保持退款中，待回调/查单/人工确认）；确认「未执行/已拒绝」return
+  // {success:false}（上层自动回滚可重试）；结果未知（超时/连接中断）必须 throw（上层按 in-doubt 转人工，绝不自动重试）。
   // 未实现 = 必然没调渠道 = 确定未执行，故返回 success:false 而非 throw（throw 会被当 in-doubt 冻结订单）
   async refund(_order, _amount, _config) {
     return { success: false, message: 'refund not implemented' }
+  }
+
+  // 主动查询退款状态（可选，渠道异步退款返回 pending/PROCESSING 时用于查单同步）。
+  // 返回 { status: 'succeeded' | 'processing' | 'failed', refundId?, outRefundNo?, message? } | null
+  async queryRefund(_order, _config) {
+    return null
   }
 }

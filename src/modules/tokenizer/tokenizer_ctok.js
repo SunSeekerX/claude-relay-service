@@ -830,7 +830,6 @@ const familyCacheKey = (family) => family.name + (family.frameTail === 'free' ? 
 // 词表目录:dev 在 src 旁,编译后在 dist 旁;再兜底 cwd 下的源码树(swc 不拷 json)
 // __dirname 仅 CJS 有;ESM/strip-types 跑测时用 cwd 兜底
 const DATA_DIR = fileURLToPath(new URL('../../../resources/tokenizers/embedded/', import.meta.url))
-export const ctokDataDir = () => DATA_DIR
 let appliedVocabularyFiles = {}
 export const setCtokVocabularyFiles = (files) => {
   if (JSON.stringify(files) === JSON.stringify(appliedVocabularyFiles)) {

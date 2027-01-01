@@ -15,7 +15,7 @@ import { unifiedClaudeScheduler } from './relay_unified_claude_scheduler.js'
 import { claudeCodeHeadersService } from './relay_claude_code_headers_service.js'
 import { getSafeMessage } from '../../common/error_sanitizer.js'
 import { sessionHelper } from './relay_session_helper.js'
-import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
+import { applyRateLimitTracking as trackRateLimit } from './relay_rate_limit_helper.js'
 import { pricingService } from '../pricing/pricing_service.js'
 import { getEffectiveModel } from './relay_model_helper.js'
 import { createRequestDetailMeta } from './relay_request_detail_helper.js'
@@ -32,10 +32,6 @@ for (const path of ['/responses', '/v1/responses', '/responses/compact', '/v1/re
   })
 }
 
-// 辅助函数：检查 API Key 权限
-const checkPermissions = (apiKeyData, requiredPermission = 'claude') =>
-  apiKeyService.hasPermission(apiKeyData?.permissions, requiredPermission)
-
 const queueRateLimitUpdate = (
   rateLimitInfo,
   usageSummary,
@@ -45,24 +41,13 @@ const queueRateLimitUpdate = (
   accountType = null,
   preCalculatedCost = null,
 ) => {
-  if (!rateLimitInfo) {
-    return
-  }
-
-  const label = context ? ` (${context})` : ''
-
-  updateRateLimitCounters(rateLimitInfo, usageSummary, model, keyId, accountType, preCalculatedCost)
-    .then(({ totalTokens, totalCost }) => {
-      if (totalTokens > 0) {
-        logger.api(`Updated rate limit token count${label}: +${totalTokens} tokens`)
-      }
-      if (typeof totalCost === 'number' && totalCost > 0) {
-        logger.api(`Updated rate limit cost count${label}: +$${totalCost.toFixed(6)}`)
-      }
-    })
-    .catch((error) => {
-      logger.error(`Failed to update rate limit counters${label}:`, error)
-    })
+  void trackRateLimit(rateLimitInfo, usageSummary, model, {
+    context,
+    keyId,
+    accountType,
+    preCalculatedCost,
+    logLevel: 'api',
+  })
 }
 
 // OpenAI 兼容的模型列表端点
@@ -71,7 +56,7 @@ openaiClaudeRoutes.get('/v1/models', authenticateApiKey, async (req, res) => {
     const apiKeyData = req.apiKey
 
     // 检查权限
-    if (!checkPermissions(apiKeyData, 'claude')) {
+    if (!apiKeyService.hasPermission(apiKeyData?.permissions, 'claude')) {
       const err = buildGatewayClientError({
         req,
         protocol: 'openai',
@@ -113,7 +98,7 @@ openaiClaudeRoutes.get('/v1/models/:model', authenticateApiKey, async (req, res)
     const modelId = req.params.model
 
     // 检查权限
-    if (!checkPermissions(apiKeyData, 'claude')) {
+    if (!apiKeyService.hasPermission(apiKeyData?.permissions, 'claude')) {
       const err = buildGatewayClientError({
         req,
         protocol: 'openai',
@@ -188,7 +173,7 @@ export const handleChatCompletion = async (req, res, apiKeyData) => {
 
   try {
     // 检查权限
-    if (!checkPermissions(apiKeyData, 'claude')) {
+    if (!apiKeyService.hasPermission(apiKeyData?.permissions, 'claude')) {
       const err = buildGatewayClientError({
         req,
         protocol: 'openai',

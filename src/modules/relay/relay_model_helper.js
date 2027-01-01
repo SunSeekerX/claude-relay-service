@@ -49,16 +49,6 @@ export const parseVendorPrefixedModel = (modelStr) => {
 }
 
 /**
- * Check if a model string has a vendor prefix
- * @param {string} modelStr - Model string to check
- * @returns {boolean} - True if the model has a vendor prefix
- */
-export const hasVendorPrefix = (modelStr) => {
-  const { vendor } = parseVendorPrefixedModel(modelStr)
-  return vendor !== null
-}
-
-/**
  * Get the effective model name for scheduling and processing
  * This removes vendor prefixes to get the actual model name used for API calls
  * @param {string} modelStr - Original model string
@@ -67,16 +57,6 @@ export const hasVendorPrefix = (modelStr) => {
 export const getEffectiveModel = (modelStr) => {
   const { baseModel } = parseVendorPrefixedModel(modelStr)
   return baseModel
-}
-
-/**
- * Get the vendor type from a model string
- * @param {string} modelStr - Model string to parse
- * @returns {string|null} - Vendor type ('ccr') or null if no prefix
- */
-export const getVendorType = (modelStr) => {
-  const { vendor } = parseVendorPrefixedModel(modelStr)
-  return vendor
 }
 
 /**

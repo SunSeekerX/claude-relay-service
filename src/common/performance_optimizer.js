@@ -1,10 +1,9 @@
 import https from 'node:https'
-import fs from 'node:fs'
 import { LRUCache } from './lru_cache.js'
 import { env } from '../../config/env.js'
 /**
  * 性能优化工具模块
- * 提供 HTTP keep-alive 连接池、定价数据缓存等优化功能
+ * 提供 HTTP keep-alive 连接池与 Redis 配置缓存优化功能
  */
 
 // 连接池配置（从环境变量读取）
@@ -31,10 +30,6 @@ const httpsAgentNonStream = new https.Agent({
   freeSocketTimeout: FREE_SOCKET_TIMEOUT,
 })
 
-// 定价数据缓存（按文件路径区分）
-const pricingDataCache = new Map()
-const PRICING_CACHE_TTL = 5 * 60 * 1000 // 5分钟
-
 // Redis 配置缓存（短 TTL）
 const configCache = new LRUCache(100)
 const CONFIG_CACHE_TTL = 30 * 1000 // 30秒
@@ -48,33 +43,6 @@ export const getHttpsAgentForStream = () => httpsAgentStream
  * 获取非流式请求的 HTTPS agent
  */
 export const getHttpsAgentForNonStream = () => httpsAgentNonStream
-
-/**
- * 获取定价数据（带缓存，按路径区分）
- * @param {string} pricingFilePath - 定价文件路径
- * @returns {Object|null} 定价数据
- */
-export const getPricingData = (pricingFilePath) => {
-  const now = Date.now()
-  const cached = pricingDataCache.get(pricingFilePath)
-
-  // 检查缓存是否有效
-  if (cached && now - cached.loadTime < PRICING_CACHE_TTL) {
-    return cached.data
-  }
-
-  // 重新加载
-  try {
-    if (!fs.existsSync(pricingFilePath)) {
-      return null
-    }
-    const data = JSON.parse(fs.readFileSync(pricingFilePath, 'utf8'))
-    pricingDataCache.set(pricingFilePath, { data, loadTime: now })
-    return data
-  } catch (error) {
-    return null
-  }
-}
 
 /**
  * 获取缓存的配置

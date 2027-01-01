@@ -14,7 +14,7 @@ import crypto from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { canRetryOpenAIRequest, getOpenAIHistoryRetryBody } from './relay_openai_account_bound_history.js'
-import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
+import { applyRateLimitTracking as trackRateLimit } from './relay_rate_limit_helper.js'
 import {
   forwardOpenAIStream,
   readOpenAIJson,
@@ -226,33 +226,14 @@ const applyRateLimitTracking = async (
   context = '',
   accountType = null,
   preCalculatedCost = null,
-) => {
-  if (!req.rateLimitInfo) {
-    return
-  }
-
-  const label = context ? ` (${context})` : ''
-
-  try {
-    const { totalTokens, totalCost } = await updateRateLimitCounters(
-      req.rateLimitInfo,
-      usageSummary,
-      model,
-      req.apiKey?.id,
-      accountType,
-      preCalculatedCost,
-    )
-
-    if (totalTokens > 0) {
-      logger.debug(`Updated rate limit token count${label}: +${totalTokens} tokens`)
-    }
-    if (typeof totalCost === 'number' && totalCost > 0) {
-      logger.debug(`Updated rate limit cost count${label}: +$${totalCost.toFixed(6)}`)
-    }
-  } catch (error) {
-    logger.error(`Failed to update rate limit counters${label}:`, error)
-  }
-}
+) =>
+  trackRateLimit(req.rateLimitInfo, usageSummary, model, {
+    context,
+    keyId: req.apiKey?.id,
+    accountType,
+    preCalculatedCost,
+    logLevel: 'debug',
+  })
 
 // 使用统一调度器选择 OpenAI 账户
 const getOpenAIAuthToken = async (

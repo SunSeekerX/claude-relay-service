@@ -204,7 +204,7 @@
         <div class="rr-card__foot">
           <span>运行用量在点击「刷新」或保存时同步。</span>
           <span v-if="saved.updatedAt" class="tabular-nums">
-            最后更新：{{ settingsStore.formatDateTime(saved.updatedAt) }}
+            最后更新：{{ formatDateTime(saved.updatedAt) }}
             <span v-if="saved.updatedBy">· {{ saved.updatedBy }}</span>
           </span>
         </div>
@@ -217,10 +217,8 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { getRequestResourcesApi, updateRequestResourcesApi } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { showToast } from '@/libs/tools'
-import { useSettingsStore } from '@/stores/settings'
+import { formatDateTime, showToast } from '@/libs/tools'
 
-const settingsStore = useSettingsStore()
 const controller = new AbortController()
 const loading = ref(true)
 const saving = ref(false)

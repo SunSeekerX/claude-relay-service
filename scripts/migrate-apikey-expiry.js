@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util'
-import readline from 'node:readline'
 import { getCliArgs } from '../src/common/cli_args.js'
+import { askConfirmationOnce as askConfirmation } from './lib/script_helpers.js'
 
 const HELP_TEXT = `为未设置过期时间的存量 API Key 批量补齐默认有效期
 
@@ -17,15 +17,6 @@ const HELP_TEXT = `为未设置过期时间的存量 API Key 批量补齐默认�
   pnpm run migrate:apikey-expiry:dry
   pnpm run migrate:apikey-expiry --days=90
 `
-
-const askConfirmation = (question) =>
-  new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-    rl.question(`${question} (yes/no): `, (answer) => {
-      rl.close()
-      resolve(answer.trim().toLowerCase() === 'yes' || answer.trim().toLowerCase() === 'y')
-    })
-  })
 
 async function migrateApiKeys() {
   const { values } = parseArgs({

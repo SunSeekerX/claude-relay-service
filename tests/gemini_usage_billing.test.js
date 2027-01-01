@@ -6,7 +6,7 @@ import {
   normalizeGeminiTokenUsage
 } from '../src/modules/relay/relay_request_detail_helper.js'
 import { mapGeminiUsageToOpenAI } from '../src/modules/relay/relay_gemini_to_openai.js'
-import { reconcileGeminiCacheUsage } from '../src/modules/pricing/pricing_gemini_cache_reconciliation.js'
+import { reconcileGeminiCacheUsage } from '../scripts/audit-gemini-cache-usage.js'
 
 describe('Gemini official usage accounting', () => {
   const usage = {

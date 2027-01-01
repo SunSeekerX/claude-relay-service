@@ -23,7 +23,7 @@ const fakeClient = {
   get: getFn,
 }
 
-jest.unstable_mockModule('../config/env.js', () => ({ env: {} }))
+jest.unstable_mockModule('../config/env.js', () => ({ env: { get: (_key, fallback) => fallback } }))
 jest.unstable_mockModule('../src/common/logger.js', () => ({
   logger: new Proxy({}, { get: () => jest.fn() }),
 }))

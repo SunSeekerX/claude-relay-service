@@ -3,7 +3,6 @@ import { ref } from 'vue'
 
 import { getOemSettingsApi, updateOemSettingsApi } from '@/libs/http_apis'
 import { isOk } from '@/libs/http_envelope'
-import { formatLocalDateTime } from '@/libs/time'
 
 export const useSettingsStore = defineStore('settings', () => {
   // 状态
@@ -56,12 +55,6 @@ export const useSettingsStore = defineStore('settings', () => {
     return saveOemSettings(defaultSettings)
   }
 
-  // 格式化日期时间
-  const formatDateTime = (dateString) => {
-    if (!dateString) return ''
-    return formatLocalDateTime(dateString)
-  }
-
   // 验证文件上传
   const validateIconFile = (file) => {
     const errors = []
@@ -103,7 +96,6 @@ export const useSettingsStore = defineStore('settings', () => {
     loadOemSettings,
     saveOemSettings,
     resetOemSettings,
-    formatDateTime,
     validateIconFile,
     fileToBase64
   }

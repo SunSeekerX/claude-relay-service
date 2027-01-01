@@ -145,7 +145,8 @@
 import { ref, computed, onMounted } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
-import { showToast } from '@/libs/tools'
+import { copyText, showToast } from '@/libs/tools'
+import { useConfirmModal } from '@/libs/use_confirm'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 
 const props = defineProps({
@@ -170,37 +171,13 @@ const onClosed = () => emit('close')
 const showFullKey = ref(false)
 
 // ConfirmModal 状态
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
-
-const showConfirm = (
-  title,
-  message,
-  confirmText = '确认',
-  cancelText = '取消',
-  type = 'primary'
-) => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-const handleConfirmModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(true)
-}
-const handleCancelModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(false)
-}
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal,
+  handleCancelModal
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 
 // 获取 API Base URL 前缀
 const getBaseUrlPrefix = () => {
@@ -258,26 +235,8 @@ const getDisplayedApiKey = () => {
   }
 }
 
-// 通用复制工具，包含降级处理
-const copyTextWithFallback = async (text, successMessage) => {
-  try {
-    await navigator.clipboard.writeText(text)
-    showToast(successMessage, 'success')
-  } catch (error) {
-    const textArea = document.createElement('textarea')
-    textArea.value = text
-    document.body.appendChild(textArea)
-    textArea.select()
-    try {
-      document.execCommand('copy')
-      showToast(successMessage, 'success')
-    } catch (fallbackError) {
-      showToast('复制失败，请手动复制', 'error')
-    } finally {
-      document.body.removeChild(textArea)
-    }
-  }
-}
+// 通用复制工具，复用统一剪贴板封装
+const copyTextWithFallback = (text, successMessage) => copyText(text, successMessage)
 
 // 复制完整配置（包含提示信息）
 const copyFullConfig = async () => {

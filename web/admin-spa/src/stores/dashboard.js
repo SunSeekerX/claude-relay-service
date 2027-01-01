@@ -210,7 +210,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   // 方法
-  async function loadDashboardData(timeRange = null) {
+  const loadDashboardData = async (timeRange = null) => {
     const request = ++overviewRequest
     loading.value = true
     try {
@@ -317,7 +317,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  async function loadUsageTrend(days = 7, granularity = getEffectiveGranularity(), options = {}) {
+  const loadUsageTrend = async (days = 7, granularity = getEffectiveGranularity(), options = {}) => {
     const request = ++trendRequest
     try {
       const context = getCurrentQueryContext({ ...options, granularity })
@@ -336,7 +336,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  async function loadModelStats(period = 'daily', granularity = null, options = {}) {
+  const loadModelStats = async (period = 'daily', granularity = null, options = {}) => {
     const request = ++modelRequest
     const currentGranularity = granularity || getEffectiveGranularity()
     try {
@@ -370,7 +370,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  async function loadApiKeysTrend(metric = 'requests', granularity = null, options = {}) {
+  const loadApiKeysTrend = async (metric = 'requests', granularity = null, options = {}) => {
     const request = ++apiKeysRequest
     const currentGranularity = granularity || getEffectiveGranularity()
     if (metric && metric !== apiKeysTrendMetric.value) {
@@ -398,7 +398,11 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  async function loadAccountUsageTrend(group = accountUsageGroup.value, granularity = null, options = {}) {
+  const loadAccountUsageTrend = async (
+    group = accountUsageGroup.value,
+    granularity = null,
+    options = {}
+  ) => {
     const request = ++accountRequest
     const currentGranularity = granularity || getEffectiveGranularity()
     try {
@@ -426,7 +430,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   // 日期筛选相关方法
-  function setDateFilterPreset(preset, options = {}) {
+  const setDateFilterPreset = (preset, options = {}) => {
     const { silent = false, skipSave = false, now = new Date() } = options
     const normalizedPreset = normalizePresetForGranularity(preset, trendGranularity.value)
 
@@ -459,7 +463,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  function onCustomDateRangeChange(value) {
+  const onCustomDateRangeChange = (value) => {
     if (value && value.length === 2) {
       const startMs = parseSystemWallTimeUtcMs(value[0])
       const endMs = parseSystemWallTimeUtcMs(value[1])
@@ -501,7 +505,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  function setTrendGranularity(granularity, options = {}) {
+  const setTrendGranularity = (granularity, options = {}) => {
     const { silent = false, skipSave = false, presetOverride } = options
     trendGranularity.value = granularity
 
@@ -554,7 +558,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     }
   }
 
-  async function refreshChartsData() {
+  const refreshChartsData = async () => {
     // 同一次刷新固定时刻与 refreshId，确保模型分布与各趋势图共用一致范围并复用原始桶数据
     const now = new Date()
     if (dateFilter.value.type === 'preset') {
@@ -594,12 +598,12 @@ export const useDashboardStore = defineStore('dashboard', () => {
     ])
   }
 
-  function setAccountUsageGroup(group) {
+  const setAccountUsageGroup = (group) => {
     accountUsageGroup.value = group
     return loadAccountUsageTrend(group, getEffectiveGranularity())
   }
 
-  function disabledDate(date) {
+  const disabledDate = (date) => {
     return date > new Date()
   }
 

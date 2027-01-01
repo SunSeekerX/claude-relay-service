@@ -10,6 +10,33 @@ export const PLATFORM_ICONS = {
   ccr: 'i-lucide-git-branch'
 }
 
+export const ACCOUNT_PLATFORM_LABELS = {
+  'claude-official': 'Claude OAuth',
+  claude: 'Claude OAuth',
+  'claude-oauth': 'Claude OAuth',
+  'claude-console': 'Claude Console',
+  bedrock: 'AWS Bedrock',
+  ccr: 'CCR Relay',
+  openai: 'OpenAI OAuth',
+  'openai-responses': 'OpenAI Responses',
+  'azure-openai': 'Azure OpenAI',
+  azure_openai: 'Azure OpenAI',
+  gemini: 'Gemini OAuth',
+  'gemini-api': 'Gemini API',
+  'gemini-antigravity': 'Gemini Antigravity',
+  droid: 'Droid',
+  grok: 'Grok'
+}
+
+export const GROUP_PLATFORM_LABELS = {
+  claude: 'Claude',
+  openai: 'OpenAI',
+  gemini: 'Gemini',
+  antigravity: 'Antigravity',
+  droid: 'Droid',
+  grok: 'Grok'
+}
+
 export const CLIENT_ICONS = {
   claude_code: 'i-lobe-claudecode-color',
   codex: 'i-lobe-codex'

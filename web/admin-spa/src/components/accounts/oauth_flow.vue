@@ -943,10 +943,11 @@
 
 <script setup>
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { showToast } from '@/libs/tools'
+import { copyText, showToast } from '@/libs/tools'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
-import { useAccountsStore } from '@/stores/accounts'
+import * as httpApis from '@/libs/http_apis'
+import { unwrapAccountApiData } from './account_api_dispatch'
 import CuteOptionCards from '@/components/common/cute_option_cards.vue'
 
 const props = defineProps({
@@ -969,8 +970,6 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['success', 'back'])
-
-const accountsStore = useAccountsStore()
 
 // 状态
 const loading = ref(false)
@@ -1237,25 +1236,37 @@ const generateAuthUrl = async () => {
     }
 
     if (props.platform === 'claude') {
-      const result = await accountsStore.generateClaudeAuthUrl(proxyConfig)
+      const result = await unwrapAccountApiData(
+        httpApis.generateClaudeAuthUrlApi(proxyConfig),
+        '生成授权链接失败'
+      )
       authUrl.value = result.authUrl
       sessionId.value = result.sessionId
     } else if (props.platform === 'gemini' || props.platform === 'gemini-antigravity') {
-      const result = await accountsStore.generateGeminiAuthUrl({
-        ...proxyConfig,
-        oauthProvider: geminiOauthProvider.value,
-        ...(props.platform === 'gemini-antigravity' && antigravityAuth.value !== 'legacy'
-          ? { oauthClient: 'unified', accountTrack: antigravityAuth.value }
-          : {})
-      })
+      const result = await unwrapAccountApiData(
+        httpApis.generateGeminiAuthUrlApi({
+          ...proxyConfig,
+          oauthProvider: geminiOauthProvider.value,
+          ...(props.platform === 'gemini-antigravity' && antigravityAuth.value !== 'legacy'
+            ? { oauthClient: 'unified', accountTrack: antigravityAuth.value }
+            : {})
+        }),
+        '生成授权链接失败'
+      )
       authUrl.value = result.authUrl
       sessionId.value = result.sessionId
     } else if (props.platform === 'openai') {
-      const result = await accountsStore.generateOpenAIAuthUrl(proxyConfig)
+      const result = await unwrapAccountApiData(
+        httpApis.generateOpenAIAuthUrlApi(proxyConfig),
+        '生成授权链接失败'
+      )
       authUrl.value = result.authUrl
       sessionId.value = result.sessionId
     } else if (props.platform === 'droid') {
-      const result = await accountsStore.generateDroidAuthUrl(proxyConfig)
+      const result = await unwrapAccountApiData(
+        httpApis.generateDroidAuthUrlApi(proxyConfig),
+        '生成授权链接失败'
+      )
       authUrl.value = result.verificationUriComplete || result.verificationUri
       verificationUri.value = result.verificationUri
       verificationUriComplete.value = result.verificationUriComplete || result.verificationUri
@@ -1263,7 +1274,10 @@ const generateAuthUrl = async () => {
       startCountdown(result.expiresIn || 300)
       sessionId.value = result.sessionId
     } else if (props.platform === 'grok') {
-      const result = await accountsStore.generateGrokAuthUrl(proxyConfig)
+      const result = await unwrapAccountApiData(
+        httpApis.generateGrokAuthUrlApi(proxyConfig || {}),
+        '生成授权链接失败'
+      )
       authUrl.value = result.authUrl
       sessionId.value = result.sessionId
     }
@@ -1295,23 +1309,9 @@ const copyAuthUrl = async () => {
     showToast('请先生成授权链接', 'warning')
     return
   }
-  try {
-    await navigator.clipboard.writeText(authUrl.value)
+  const ok = await copyText(authUrl.value, '链接已复制')
+  if (ok) {
     copied.value = true
-    showToast('链接已复制', 'success')
-    setTimeout(() => {
-      copied.value = false
-    }, 2000)
-  } catch (error) {
-    // 降级方案
-    const input = document.createElement('input')
-    input.value = authUrl.value
-    document.body.appendChild(input)
-    input.select()
-    document.execCommand('copy')
-    document.body.removeChild(input)
-    copied.value = true
-    showToast('链接已复制', 'success')
     setTimeout(() => {
       copied.value = false
     }, 2000)
@@ -1323,18 +1323,7 @@ const copyUserCode = async () => {
     showToast('请先生成授权验证码', 'warning')
     return
   }
-  try {
-    await navigator.clipboard.writeText(userCode.value)
-    showToast('验证码已复制', 'success')
-  } catch (error) {
-    const input = document.createElement('input')
-    input.value = userCode.value
-    document.body.appendChild(input)
-    input.select()
-    document.execCommand('copy')
-    document.body.removeChild(input)
-    showToast('验证码已复制', 'success')
-  }
+  await copyText(userCode.value, '验证码已复制')
 }
 
 const openVerificationPage = () => {
@@ -1392,17 +1381,26 @@ const exchangeCode = async () => {
     // 交换阶段不再带静态 proxy：授权代理已在生成 URL 时解析并存入 session，统一从 session 取（绑池则走池）
     let tokenInfo
     if (props.platform === 'claude') {
-      tokenInfo = await accountsStore.exchangeClaudeCode(data)
+      tokenInfo = await unwrapAccountApiData(
+        httpApis.exchangeClaudeCodeApi(data),
+        '授权码交换失败，请重新生成授权链接并重试'
+      )
     } else if (props.platform === 'gemini' || props.platform === 'gemini-antigravity') {
-      tokenInfo = await accountsStore.exchangeGeminiCode(data)
+      tokenInfo = await unwrapAccountApiData(
+        httpApis.exchangeGeminiCodeApi(data),
+        '授权码交换失败，请重新生成授权链接并重试'
+      )
       // 附加 oauthProvider 信息到 tokenInfo
       if (tokenInfo) {
         tokenInfo.oauthProvider = geminiOauthProvider.value
       }
     } else if (props.platform === 'openai') {
-      tokenInfo = await accountsStore.exchangeOpenAICode(data)
+      tokenInfo = await unwrapAccountApiData(
+        httpApis.exchangeOpenAICodeApi(data),
+        '授权码交换失败，请重新生成授权链接并重试'
+      )
     } else if (props.platform === 'droid') {
-      const response = await accountsStore.exchangeDroidCode(data)
+      const response = await httpApis.exchangeDroidCodeApi(data)
       // pending 走 ok({pending:true}, msg)，isOk 为 true，须先读 data.pending
       const payload = dataOf(response)
       if (payload?.pending) {
@@ -1418,7 +1416,10 @@ const exchangeCode = async () => {
       tokenInfo = payload
       stopCountdown()
     } else if (props.platform === 'grok') {
-      tokenInfo = await accountsStore.exchangeGrokCode(data)
+      tokenInfo = await unwrapAccountApiData(
+        httpApis.exchangeGrokCodeApi(data),
+        '授权码交换失败，请重新生成授权链接并重试'
+      )
     }
 
     if (!tokenInfo) {
@@ -1472,12 +1473,15 @@ const handleCookieAuth = async () => {
   for (let i = 0; i < sessionKeys.length; i++) {
     batchProgress.value.current = i + 1
     try {
-      const result = await accountsStore.oauthWithCookie({
-        sessionKey: sessionKeys[i],
-        proxy: proxyConfig,
-        proxyGroupId: props.proxyGroupId || '',
-        proxyId: props.proxyId || ''
-      })
+      const result = await unwrapAccountApiData(
+        httpApis.claudeOAuthWithCookieApi({
+          sessionKey: sessionKeys[i],
+          proxy: proxyConfig,
+          proxyGroupId: props.proxyGroupId || '',
+          proxyId: props.proxyId || ''
+        }),
+        'Cookie 授权失败'
+      )
       results.push(result)
     } catch (error) {
       errors.push({
@@ -1553,12 +1557,15 @@ const importGrokSso = async () => {
           password: props.proxy.password || null
         }
       : null
-    const result = await accountsStore.importGrokSsoAccounts({
-      ssoTokens: lines,
-      proxy: proxyConfig,
-      proxyGroupId: props.proxyGroupId || '',
-      proxyId: props.proxyId || ''
-    })
+    const result = await unwrapAccountApiData(
+      httpApis.importGrokSsoAccountsApi({
+        ssoTokens: lines,
+        proxy: proxyConfig,
+        proxyGroupId: props.proxyGroupId || '',
+        proxyId: props.proxyId || ''
+      }),
+      'SSO 导入失败'
+    )
     if (!result) {
       showToast('SSO 导入失败', 'error')
       return

@@ -235,7 +235,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { exportAdminBackupApi, getAdminBackupSummaryApi } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { copyText, formatDateTime, showToast } from '@/libs/tools'
+import { copyText, filenameFromDisposition, formatDateTime, showToast } from '@/libs/tools'
 
 const controller = new AbortController()
 const summaryLoading = ref(false)
@@ -328,12 +328,6 @@ const loadSummary = async () => {
   } finally {
     summaryLoading.value = false
   }
-}
-
-const filenameFromDisposition = (response, fallback) => {
-  const disposition = response.headers.get('content-disposition') || ''
-  const match = disposition.match(/filename="?([^"]+)"?/i)
-  return match ? decodeURIComponent(match[1]) : fallback
 }
 
 const downloadBackup = async (mode) => {

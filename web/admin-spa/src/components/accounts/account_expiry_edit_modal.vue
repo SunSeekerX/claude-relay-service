@@ -175,14 +175,16 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onUnmounted } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
+import { registerModalEscape } from '@/libs/modal_escape'
+import { formatLocalDateTime, toStoreDateTime } from '@/libs/time'
 import {
-  formatLocalDateTime,
-  toStoreDateTime,
-  localDateTimeInputToISOString
-} from '@/libs/time'
+  applyQuickExpiryOption,
+  applyCustomExpiryPreview,
+  getExpiryStatus
+} from '@/libs/expiry_edit'
 
 const props = defineProps({
   show: {
@@ -198,6 +200,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'save'])
 
 const saving = ref(false)
+let releaseEsc = null
 
 // 表单数据
 const localForm = reactive({
@@ -219,26 +222,6 @@ const quickOptions = [
 // 计算最小日期时间
 const minDateTime = computed(() => toStoreDateTime(new Date(Date.now() + 60_000)))
 
-// 监听显示状态，初始化表单
-watch(
-  () => props.show,
-  (newVal) => {
-    if (newVal) {
-      initializeForm()
-    }
-  }
-)
-
-// 监听 account 变化，重新初始化
-watch(
-  () => props.account?.id,
-  (newId) => {
-    if (newId && props.show) {
-      initializeForm()
-    }
-  }
-)
-
 // 初始化表单
 const initializeForm = () => {
   saving.value = false
@@ -254,51 +237,45 @@ const initializeForm = () => {
   }
 }
 
-// 选择快捷选项
-const selectQuickOption = (value) => {
-  localForm.expireDuration = value
-
-  if (!value) {
-    localForm.expiresAt = null
-    return
-  }
-
-  if (value === 'custom') {
-    return
-  }
-
-  const now = new Date()
-  const match = value.match(/(\d+)([dhmy])/)
-
-  if (match) {
-    const [, num, unit] = match
-    const amount = parseInt(num)
-
-    switch (unit) {
-      case 'd':
-        now.setDate(now.getDate() + amount)
-        break
-      case 'h':
-        now.setHours(now.getHours() + amount)
-        break
-      case 'm':
-        now.setMonth(now.getMonth() + amount)
-        break
-      case 'y':
-        now.setFullYear(now.getFullYear() + amount)
-        break
+// 监听显示状态，初始化表单并管理 ESC 关闭栈
+watch(
+  () => props.show,
+  (newVal) => {
+    if (newVal) {
+      initializeForm()
+      if (!releaseEsc) {
+        releaseEsc = registerModalEscape(() => emit('close'))
+      }
+    } else if (releaseEsc) {
+      releaseEsc()
+      releaseEsc = null
     }
+  },
+  { immediate: true }
+)
 
-    localForm.expiresAt = now.toISOString()
+// 监听 account 变化，重新初始化
+watch(
+  () => props.account?.id,
+  (newId) => {
+    if (newId && props.show) {
+      initializeForm()
+    }
   }
-}
+)
+
+onUnmounted(() => {
+  if (releaseEsc) {
+    releaseEsc()
+    releaseEsc = null
+  }
+})
+
+// 选择快捷选项
+const selectQuickOption = (value) => applyQuickExpiryOption(localForm, value)
 
 // 更新自定义过期时间
-const updateCustomExpiryPreview = () => {
-  if (localForm.customExpireDate) {
-    localForm.expiresAt = localDateTimeInputToISOString(localForm.customExpireDate)
-  }
-}
+const updateCustomExpiryPreview = () => applyCustomExpiryPreview(localForm)
 
 // 格式化完整过期日期（包含时分）
 const formatFullExpireDate = (dateString) => {
@@ -310,38 +287,6 @@ const formatFullExpireDate = (dateString) => {
 const isExpired = (dateString) => {
   if (!dateString) return false
   return new Date(dateString) < new Date()
-}
-
-// 获取过期状态
-const getExpiryStatus = (expiresAt) => {
-  if (!expiresAt) return null
-
-  const now = new Date()
-  const expiryDate = new Date(expiresAt)
-  const diffMs = expiryDate - now
-  const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24))
-
-  if (diffMs < 0) {
-    return {
-      text: '已过期',
-      class: 'text-red-600'
-    }
-  } else if (diffDays <= 7) {
-    return {
-      text: `${diffDays} 天后过期`,
-      class: 'text-orange-600'
-    }
-  } else if (diffDays <= 30) {
-    return {
-      text: `${diffDays} 天后过期`,
-      class: 'text-yellow-600'
-    }
-  } else {
-    return {
-      text: `${Math.ceil(diffDays / 30)} 个月后过期`,
-      class: 'text-green-600'
-    }
-  }
 }
 
 // 保存
@@ -384,19 +329,6 @@ defineExpose({
 .loading-spinner {
   width: 16px;
   height: 16px;
-  border: 2px solid rgba(255, 255, 255, 0.3);
-  border-top: 2px solid white;
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
-  display: inline-block;
-}
-
-@keyframes spin {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
+  animation-duration: 0.8s;
 }
 </style>

@@ -1,4 +1,5 @@
 import { resolveSchedulableTarget } from './account_schedulable.js'
+import { isSubscriptionExpired, isRateLimited } from './account_status_helper.js'
 import { normalizeAccountModelRange } from './account_model_policy.js'
 import { redis as redisClient } from '../../infra/redis.js'
 import axios from 'axios'
@@ -7,7 +8,7 @@ import { config } from '../../../config/config.js'
 import { logger } from '../../common/logger.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { tokenRefreshService } from './account_token_refresh_service.js'
-import { createEncryptor } from '../../common/common_helper.js'
+import { createEncryptor, registerVaultCleanupTask } from '../../common/account_crypto_vault.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
 import * as tokenRefreshLogger from '../../common/token_refresh_logger.js'
@@ -53,12 +54,6 @@ export const getProactiveRefreshCooldownUntil = (accountId, nowMs = Date.now()) 
 export const isProactiveRefreshInCooldown = (accountId, nowMs = Date.now()) =>
   getProactiveRefreshCooldownUntil(accountId, nowMs) !== null
 
-export const clearProactiveRefreshCooldown = (accountId) => {
-  if (accountId) {
-    proactiveRefreshCooldowns.delete(accountId)
-  }
-}
-
 export const shouldProactivelyRefreshToken = (account, refreshAheadMs = 24 * 60 * 60 * 1000, nowMs = Date.now()) => {
   if (!account) {
     return false
@@ -85,20 +80,15 @@ export const shouldProactivelyRefreshToken = (account, refreshAheadMs = 24 * 60 
   return expiryMs - nowMs <= refreshAheadMs
 }
 
-// 定期清理过期缓存（每10分钟，仅清理 TTL 过期项避免整表清空引起解密风暴）
-setInterval(
-  () => {
-    encryptor.cleanupCache()
-    const now = Date.now()
-    for (const [id, until] of proactiveRefreshCooldowns.entries()) {
-      if (until <= now) {
-        proactiveRefreshCooldowns.delete(id)
-      }
+// 复用共享保险库定时器清理过期退避记录
+registerVaultCleanupTask(() => {
+  const now = Date.now()
+  for (const [id, until] of proactiveRefreshCooldowns.entries()) {
+    if (until <= now) {
+      proactiveRefreshCooldowns.delete(id)
     }
-    logger.info('OpenAI decrypt cache cleanup completed', encryptor.getStats())
-  },
-  10 * 60 * 1000,
-).unref?.()
+  }
+})
 
 const toNumberOrNull = (value) => {
   if (value === undefined || value === null || value === '') {
@@ -330,19 +320,6 @@ export const isTokenExpired = (account) => {
   return new Date(tokenExpiry) <= new Date()
 }
 
-/**
- * 检查账户订阅是否过期
- * @param {Object} account - 账户对象
- * @returns {boolean} - true: 已过期, false: 未过期
- */
-const isSubscriptionExpired = (account) => {
-  if (!account.subscriptionExpiresAt) {
-    return false // 未设置视为永不过期
-  }
-  const expiryDate = new Date(account.subscriptionExpiresAt)
-  return expiryDate <= new Date()
-}
-
 // 刷新账户的 access token（带分布式锁）
 export const refreshAccountToken = async (accountId, options = {}) => {
   const proactive = options?.proactive === true
@@ -378,7 +355,7 @@ export const refreshAccountToken = async (accountId, options = {}) => {
 
     const prevExpiryMs = account.expiresAt ? Date.parse(account.expiresAt) : Number.NaN
 
-    // 尝试获取分布式锁
+    // 尝试获取分布式锁（返回本次独占 lockId）
     lockAcquired = await tokenRefreshService.acquireRefreshLock(accountId, 'openai')
 
     if (!lockAcquired) {
@@ -404,6 +381,41 @@ export const refreshAccountToken = async (accountId, options = {}) => {
       throw new Error('Token refresh in progress by another process')
     }
 
+    // 锁内 Double-Check：重读最新账户数据，避免并发协程重复消费已轮换的单次 refresh_token
+    const freshAccount = await getAccount(accountId)
+    if (!freshAccount) {
+      throw new Error('Account not found')
+    }
+    account = freshAccount
+    accountName = account.name || accountId
+    const freshRefreshToken =
+      typeof account.refreshToken === 'string' && account.refreshToken.trim() ? account.refreshToken.trim() : null
+    const freshExpiryMs = account.expiresAt ? Date.parse(account.expiresAt) : Number.NaN
+    const alreadyRefreshed =
+      options?.force !== true &&
+      !isTokenExpired(account) &&
+      Boolean(account.accessToken) &&
+      ((Number.isFinite(freshExpiryMs) && (!Number.isFinite(prevExpiryMs) || freshExpiryMs > prevExpiryMs)) ||
+        (freshRefreshToken && freshRefreshToken !== refreshToken))
+
+    if (alreadyRefreshed) {
+      logger.info(
+        `Skip token refresh for OpenAI account ${accountName} (${accountId}): already refreshed by another worker`,
+      )
+      tokenRefreshLogger.logRefreshSkipped(accountId, accountName, 'openai', 'already_refreshed')
+      return {
+        access_token: decrypt(account.accessToken),
+        id_token: account.idToken,
+        refresh_token: account.refreshToken,
+        expires_in: Math.max(1, Math.floor((freshExpiryMs - Date.now()) / 1000)),
+        expiry_date: freshExpiryMs,
+      }
+    }
+
+    if (!freshRefreshToken) {
+      throw new Error('No refresh token available')
+    }
+
     // 获取锁成功，开始刷新
     tokenRefreshLogger.logRefreshStart(accountId, accountName, 'openai')
     logger.info(`Starting token refresh for OpenAI account: ${accountName} (${accountId})`)
@@ -418,7 +430,7 @@ export const refreshAccountToken = async (accountId, options = {}) => {
       }
     }
 
-    const newTokens = await refreshAccessToken(refreshToken, proxy)
+    const newTokens = await refreshAccessToken(freshRefreshToken, proxy)
     if (!newTokens) {
       throw new Error('Failed to refresh token')
     }
@@ -520,15 +532,13 @@ export const refreshAccountToken = async (accountId, options = {}) => {
 
     throw error
   } finally {
-    // 确保释放锁
+    // 确保 Owner-CAS 释放本次持有的锁
     if (lockAcquired) {
-      await tokenRefreshService.releaseRefreshLock(accountId, 'openai')
+      await tokenRefreshService.releaseRefreshLock(accountId, 'openai', lockAcquired)
       logger.debug(`Released refresh lock for OpenAI account ${accountId}`)
     }
   }
 }
-
-export const proactiveRefreshAccountToken = async (accountId) => refreshAccountToken(accountId, { proactive: true })
 
 // 创建账户
 export const createAccount = async (accountData) => {
@@ -1053,18 +1063,6 @@ export const selectAvailableAccount = async (apiKeyId, sessionHash = null) => {
   }
 
   return selectedAccount
-}
-
-// 检查账户是否被限流
-const isRateLimited = (account) => {
-  if (account.rateLimitStatus === 'limited' && account.rateLimitedAt) {
-    const limitedAt = new Date(account.rateLimitedAt).getTime()
-    const now = Date.now()
-    const limitDuration = 60 * 60 * 1000 // 1小时
-
-    return now < limitedAt + limitDuration
-  }
-  return false
 }
 
 // 设置账户限流状态

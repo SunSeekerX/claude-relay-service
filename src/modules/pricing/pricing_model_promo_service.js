@@ -231,33 +231,6 @@ export const isModelPromoActiveAt = (promo, at = Date.now()) => {
   return true
 }
 
-export const serializeModelPromoForClient = (raw) => {
-  const parsed = parseModelPromo(raw)
-  if (!parsed || !parsed.enabled || !parsed.showToClient) {
-    return null
-  }
-  const out = {
-    enabled: true,
-    mode: parsed.mode,
-    factor: parsed.factor,
-    applyTo: parsed.applyTo,
-    showToClient: true,
-  }
-  if (Array.isArray(parsed.tiers) && parsed.tiers.length > 0) {
-    out.tiers = [...parsed.tiers]
-  }
-  if (parsed.startAt) {
-    out.startAt = parsed.startAt
-  }
-  if (parsed.endAt) {
-    out.endAt = parsed.endAt
-  }
-  if (parsed.label) {
-    out.label = parsed.label
-  }
-  return out
-}
-
 export class ModelPromoService {
   constructor({ redisProvider = getRedis } = {}) {
     this._getRedis = redisProvider

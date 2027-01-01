@@ -29,6 +29,7 @@ jest.unstable_mockModule('../src/modules/payment/payment_order_repository.js', (
   orderRepository: {
     save: jest.fn(),
     getById: jest.fn(),
+    getByOutTradeNo: jest.fn(),
     setFields: jest.fn(),
     casStatus: jest.fn(),
     pendingStats: jest.fn(),
@@ -41,6 +42,10 @@ jest.unstable_mockModule('../src/modules/payment/payment_order_repository.js', (
     // dashboard 用分片字段迭代，不再 listAll 全量
     iterateOrderFields: jest.fn(async function* () {}),
   },
+  paymentAudit: {
+    record: jest.fn(),
+    list: jest.fn(),
+  },
 }))
 jest.unstable_mockModule('../src/modules/payment/payment_plan_repository.js', () => ({
   planRepository: { getById: jest.fn() },
@@ -50,6 +55,7 @@ jest.unstable_mockModule('../src/modules/payment/payment_balance_ledger.js', () 
     get: jest.fn(),
     applyChange: jest.fn(),
     reverse: jest.fn(),
+    unreverse: jest.fn(),
     getReversedQuota: jest.fn(),
   },
 }))
@@ -65,14 +71,10 @@ jest.unstable_mockModule('../src/modules/payment/payment_provider_repository.js'
   providerRepository: {
     selectInstance: jest.fn(),
     getById: jest.fn(),
+    enabledConfigs: jest.fn(),
     releaseDailyReservation: jest.fn(),
+    restoreDailyReservation: jest.fn(),
     getDailyReservations: jest.fn(),
-    list: jest.fn(),
-  },
-}))
-jest.unstable_mockModule('../src/modules/payment/payment_audit.js', () => ({
-  paymentAudit: {
-    record: jest.fn(),
     list: jest.fn(),
   },
 }))
@@ -83,6 +85,7 @@ jest.unstable_mockModule('../src/common/logger.js', () => ({
     warn: jest.fn(),
     success: jest.fn(),
     debug: jest.fn(),
+    security: jest.fn(),
   },
 }))
 
@@ -98,6 +101,7 @@ const { balanceLedger } = await import('../src/modules/payment/payment_balance_l
 const { registry } = await import('../src/modules/payment/payment_registry.js')
 const { providerRepository } = await import('../src/modules/payment/payment_provider_repository.js')
 const { paymentOrderService } = await import('../src/modules/payment/payment_order_service.js')
+const { router: webhookRouter } = await import('../src/modules/payment/payment_webhook_routes.js')
 
 const formatDate = redis.getDateStringInTimezone.getMockImplementation()
 beforeEach(() => {
@@ -741,5 +745,558 @@ describe('verifyOrder - 卡单兜底（问题1）', () => {
 
     expect(balanceLedger.applyChange).not.toHaveBeenCalled()
     expect(r.status).toBe('completed')
+  })
+
+  test('Stripe 会话完成但未付款（queryOrder 返回 false）：不入账、保持 pending；确认付款后仅入账一次', async () => {
+    const state = {
+      id: 'o_stripe',
+      outTradeNo: 'PS1',
+      apiKeyId: 'k1',
+      quotaAmount: 100,
+      payAmount: 15,
+      providerKey: 'stripe',
+      status: 'pending',
+      tradeNo: 'cs_1',
+      providerConfigSnapshot: { secretKey: 'sk_test' },
+    }
+    orderRepository.getById.mockImplementation(() => Promise.resolve({ ...state }))
+    orderRepository.casStatus.mockImplementation((id, from, to, fields = {}) => {
+      if (state.status !== from) {
+        return Promise.resolve(0)
+      }
+      Object.assign(state, fields, { status: to })
+      return Promise.resolve(1)
+    })
+    balanceLedger.applyChange.mockResolvedValue({ balance: 100 })
+    const provider = {
+      queryOrder: jest
+        .fn()
+        .mockResolvedValueOnce({ success: false })
+        .mockResolvedValueOnce({ success: true, paidAmount: 15, tradeNo: 'pi_1' }),
+    }
+    registry.getByKey.mockReturnValue(provider)
+
+    const unpaidOrder = await paymentOrderService.verifyOrder('o_stripe')
+    expect(unpaidOrder.status).toBe('pending')
+    expect(balanceLedger.applyChange).not.toHaveBeenCalled()
+
+    const paidOrder = await paymentOrderService.verifyOrder('o_stripe')
+    expect(paidOrder.status).toBe('completed')
+    expect(balanceLedger.applyChange).toHaveBeenCalledTimes(1)
+
+    await paymentOrderService.confirmPayment({ ...state }, { paidAmount: 15, tradeNo: 'pi_1' })
+    expect(balanceLedger.applyChange).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('异步退款状态机：处理中保持 refunding，失败仅恢复一次额度，确认成功才置 refunded', () => {
+  const createStatefulOrder = (initial) => {
+    const state = { ...initial }
+    orderRepository.getById.mockImplementation(() => Promise.resolve({ ...state }))
+    orderRepository.setFields.mockImplementation((_id, fields) => {
+      Object.assign(state, fields)
+      return Promise.resolve()
+    })
+    orderRepository.casStatus.mockImplementation((_id, from, to, fields = {}) => {
+      if (state.status !== from) {
+        return Promise.resolve(0)
+      }
+      Object.assign(state, fields, { status: to })
+      return Promise.resolve(1)
+    })
+    return state
+  }
+
+  test('先返回 processing 保持退款中，再收到失败结果仅恢复一次额度并回到 completed', async () => {
+    const state = createStatefulOrder({
+      id: 'o_rf_fail',
+      outTradeNo: 'PRF1',
+      apiKeyId: 'k1',
+      quotaAmount: 100,
+      price: 35,
+      payAmount: 35,
+      status: 'completed',
+      providerKey: 'wxpay',
+      refundEnabledSnapshot: true,
+      providerConfigSnapshot: { mchId: 'm1' },
+    })
+    balanceLedger.get.mockResolvedValue(40)
+    balanceLedger.reverse.mockResolvedValue(40)
+    balanceLedger.getReversedQuota.mockResolvedValue(40)
+    balanceLedger.unreverse.mockResolvedValue(40)
+    const provider = {
+      supportsRefund: true,
+      refund: jest.fn().mockResolvedValue({
+        success: false,
+        pending: true,
+        refundId: 'wxrf_1',
+        outRefundNo: 'RFPRF1',
+        message: 'PROCESSING',
+      }),
+      queryRefund: jest.fn().mockResolvedValue({
+        status: 'failed',
+        refundId: 'wxrf_1',
+        outRefundNo: 'RFPRF1',
+        message: 'ABNORMAL',
+      }),
+    }
+    registry.getByKey.mockReturnValue(provider)
+    registry.findByKey.mockReturnValue(provider)
+
+    const submitRes = await paymentOrderService.approveRefund('o_rf_fail', { operator: 'admin' })
+    expect(submitRes).toMatchObject({
+      success: true,
+      pending: true,
+      status: 'refunding',
+      refundAmount: 14,
+      reversedQuota: 40,
+    })
+    expect(state.status).toBe('refunding')
+    expect(state.channelRefundedAt).toBeUndefined()
+    expect(state.channelRefundPendingAt).toBeTruthy()
+    expect(state.channelRefundId).toBe('wxrf_1')
+
+    // 首次查单收到明确失败：恢复已扣额度并解锁回 completed
+    const afterFail = await paymentOrderService.verifyOrder('o_rf_fail')
+    expect(afterFail.status).toBe('completed')
+    expect(balanceLedger.unreverse).toHaveBeenCalledTimes(1)
+    expect(state.channelRefundPendingAt).toBe('')
+    expect(state.channelRefundAttemptAt).toBe('')
+
+    // 重复收到失败回调：幂等忽略，绝不重复恢复额度
+    const dupFail = await paymentOrderService.handleRefundResult('o_rf_fail', {
+      status: 'failed',
+      message: 'ABNORMAL',
+      source: 'webhook',
+    })
+    expect(dupFail).toMatchObject({ success: false, ignored: true, status: 'completed' })
+    expect(balanceLedger.unreverse).toHaveBeenCalledTimes(1)
+  })
+
+  test('先返回 pending 保持退款中，确认成功后才变为 refunded 并写入退款金额', async () => {
+    const state = createStatefulOrder({
+      id: 'o_rf_ok',
+      outTradeNo: 'PRF2',
+      apiKeyId: 'k1',
+      quotaAmount: 100,
+      price: 35,
+      payAmount: 35,
+      status: 'completed',
+      providerKey: 'stripe',
+      refundEnabledSnapshot: true,
+      providerConfigSnapshot: { secretKey: 'sk_test' },
+    })
+    balanceLedger.get.mockResolvedValue(40)
+    balanceLedger.reverse.mockResolvedValue(40)
+    const provider = {
+      supportsRefund: true,
+      refund: jest.fn().mockResolvedValue({
+        success: false,
+        pending: true,
+        refundId: 're_pending_2',
+        message: 'pending',
+      }),
+    }
+    registry.getByKey.mockReturnValue(provider)
+    registry.findByKey.mockReturnValue(provider)
+
+    const submitRes = await paymentOrderService.approveRefund('o_rf_ok', { operator: 'admin' })
+    expect(submitRes.pending).toBe(true)
+    expect(state.status).toBe('refunding')
+    expect(state.refundedAmount).toBeUndefined()
+
+    // 收到 processing 通知：仍保持退款中
+    const stillPending = await paymentOrderService.handleRefundResult('o_rf_ok', {
+      status: 'processing',
+      refundId: 're_pending_2',
+      message: 'pending',
+      source: 'webhook',
+    })
+    expect(stillPending).toMatchObject({ success: true, pending: true, status: 'refunding' })
+    expect(state.status).toBe('refunding')
+
+    // 收到 succeeded 通知：流转至 refunded
+    const done = await paymentOrderService.handleRefundResult('o_rf_ok', {
+      status: 'succeeded',
+      refundId: 're_pending_2',
+      message: 'succeeded',
+      source: 'webhook',
+    })
+    expect(done).toMatchObject({ success: true, refundAmount: 14, reversedQuota: 40 })
+    expect(state.status).toBe('refunded')
+    expect(state.refundedAmount).toBe(14)
+
+    // 重复成功通知幂等
+    const dupOk = await paymentOrderService.handleRefundResult('o_rf_ok', {
+      status: 'succeeded',
+      refundId: 're_pending_2',
+      source: 'webhook',
+    })
+    expect(dupOk).toMatchObject({ success: true, alreadyDone: true, status: 'refunded' })
+  })
+
+  test('重新退款后旧通知和不匹配的查单结果不影响本次扣款', async () => {
+    const state = createStatefulOrder({
+      id: 'o_retry',
+      apiKeyId: 'k1',
+      quotaAmount: 100,
+      price: 35,
+      status: 'completed',
+      providerKey: 'stripe',
+      refundEnabledSnapshot: true,
+      providerConfigSnapshot: {},
+    })
+    const provider = {
+      supportsRefund: true,
+      refund: jest.fn()
+        .mockResolvedValueOnce({ pending: true, refundId: 're_1' })
+        .mockResolvedValueOnce({ pending: true, refundId: 're_2' }),
+      queryRefund: jest.fn().mockResolvedValue({ status: 'succeeded', refundId: 're_1' }),
+    }
+    registry.getByKey.mockReturnValue(provider)
+    registry.findByKey.mockReturnValue(provider)
+    balanceLedger.get.mockResolvedValue(100)
+    balanceLedger.reverse.mockResolvedValue(100)
+    balanceLedger.getReversedQuota.mockResolvedValue(100)
+    balanceLedger.unreverse.mockResolvedValue(100)
+
+    await paymentOrderService.approveRefund(state.id)
+    await paymentOrderService.handleRefundResult(state.id, { status: 'failed', refundId: 're_1' })
+    await paymentOrderService.approveRefund(state.id)
+    await paymentOrderService.handleRefundResult(state.id, { status: 'failed', refundId: 're_1' })
+    await paymentOrderService.handleRefundResult(state.id, { status: 'succeeded' })
+    await paymentOrderService.syncRefundStatus(state.id)
+    expect(state).toMatchObject({ status: 'refunding', channelRefundId: 're_2', reversedQuota: 100 })
+    expect(balanceLedger.unreverse).toHaveBeenCalledTimes(1)
+    await paymentOrderService.handleRefundResult(state.id, { status: 'succeeded', refundId: 're_2' })
+    expect(state).toMatchObject({ status: 'refunded', refundedAmount: 35 })
+  })
+
+  test('未记录本次受理号时等待核对，不能由通知自行认领', async () => {
+    const state = createStatefulOrder({ id: 'o_unknown', status: 'refunding', channelRefundAttemptAt: '2026-06-01' })
+    for (const status of ['processing', 'failed', 'succeeded']) {
+      const res = await paymentOrderService.handleRefundResult(state.id, { status, refundId: 're_old' })
+      expect(res).toMatchObject({ ignored: true, pending: true })
+    }
+    expect(state.channelRefundId).toBeUndefined()
+    expect(balanceLedger.unreverse).not.toHaveBeenCalled()
+  })
+
+  test('处理中订单支持管理端人工裁决（判未退恢复额度 / 判已退补终态）', async () => {
+    const state = createStatefulOrder({
+      id: 'o_rf_manual',
+      outTradeNo: 'PRF3',
+      apiKeyId: 'k1',
+      quotaAmount: 100,
+      price: 35,
+      payAmount: 35,
+      status: 'refunding',
+      channelRefundAttemptAt: '2026-06-05T00:00:00.000Z',
+      channelRefundPendingAt: '2026-06-05T00:00:01.000Z',
+      reversedQuota: 40,
+      pendingRefundAmount: 14,
+      providerKey: 'wxpay',
+    })
+    balanceLedger.getReversedQuota.mockResolvedValue(40)
+    balanceLedger.unreverse.mockResolvedValue(40)
+
+    const resolvedNotRefunded = await paymentOrderService.resolveRefundInDoubt(
+      'o_rf_manual',
+      'not_refunded',
+      { operator: 'admin' },
+    )
+    expect(resolvedNotRefunded).toMatchObject({
+      success: true,
+      resolved: 'not_refunded',
+      reversedQuota: 40,
+    })
+    expect(state.status).toBe('completed')
+    expect(balanceLedger.unreverse).toHaveBeenCalledTimes(1)
+  })
+
+  test('webhook 路由按 refund 回调分流至 handleRefundResult（不误走 confirmPayment）', async () => {
+    const state = createStatefulOrder({
+      id: 'o_rf_hook',
+      outTradeNo: 'PRF_HOOK',
+      apiKeyId: 'k1',
+      quotaAmount: 100,
+      price: 35,
+      payAmount: 35,
+      status: 'refunding',
+      providerKey: 'wxpay',
+      providerInstanceId: 'inst_wx',
+      channelRefundId: 'wxrf_hook',
+      channelOutRefundNo: 'RFPRF_HOOK',
+      channelRefundAttemptAt: '2026-06-05T00:00:00.000Z',
+      channelRefundPendingAt: '2026-06-05T00:00:01.000Z',
+      reversedQuota: 40,
+      pendingRefundAmount: 14,
+    })
+    orderRepository.getByOutTradeNo.mockImplementation(() => Promise.resolve({ ...state }))
+    providerRepository.enabledConfigs.mockResolvedValue([
+      { id: 'inst_wx', providerKey: 'wxpay', config: { apiV3Key: 'k' } },
+    ])
+    const provider = {
+      extractOutTradeNo: jest.fn().mockReturnValue(null),
+      verifyWebhook: jest.fn().mockResolvedValue({
+        eventKind: 'refund',
+        outTradeNo: 'PRF_HOOK',
+        refundId: 'wxrf_hook',
+        outRefundNo: 'RFPRF_HOOK',
+        refundStatus: 'succeeded',
+        message: 'SUCCESS',
+        success: true,
+      }),
+      webhookSuccessResponse: jest.fn().mockReturnValue('{"code":"SUCCESS","message":"OK"}'),
+    }
+    registry.findByKey.mockReturnValue(provider)
+
+    const handler = webhookRouter.stack[0].route.stack[0].handle
+    const res = {
+      statusCode: 0,
+      body: '',
+      status(code) {
+        this.statusCode = code
+        return this
+      },
+      send(body) {
+        this.body = body
+        return this
+      },
+    }
+    await handler(
+      { params: { provider: 'wxpay' }, headers: {}, query: {}, body: '{}' },
+      res,
+    )
+
+    expect(res.statusCode).toBe(200)
+    expect(res.body).toBe('{"code":"SUCCESS","message":"OK"}')
+    expect(state.status).toBe('refunded')
+    expect(state.refundedAmount).toBe(14)
+    expect(balanceLedger.applyChange).not.toHaveBeenCalled()
+  })
+})
+
+describe('支付回调安全与脱敏回归', () => {
+  const invokeWebhook = async (providerKey, { body = '{}', headers = {}, query = {} } = {}) => {
+    const handler = webhookRouter.stack[0].route.stack[0].handle
+    const res = {
+      statusCode: 0,
+      body: '',
+      status(code) {
+        this.statusCode = code
+        return this
+      },
+      send(payload) {
+        this.body = payload
+        return this
+      },
+    }
+    await handler({ params: { provider: providerKey }, headers, query, body }, res)
+    return res
+  }
+
+  test('Mock 回调在未显式开启或生产环境一律拒收（403），即使存在历史旧订单', async () => {
+    const prevNodeEnv = process.env.NODE_ENV
+    const prevMock = process.env.PAYMENT_MOCK_ENABLED
+    try {
+      delete process.env.PAYMENT_MOCK_ENABLED
+      process.env.NODE_ENV = 'production'
+      orderRepository.getByOutTradeNo.mockResolvedValue({
+        id: 'old_mock',
+        outTradeNo: 'P_MOCK',
+        providerKey: 'mock',
+        payAmount: 100,
+        status: 'pending',
+      })
+      const res = await invokeWebhook('mock', {
+        body: JSON.stringify({ outTradeNo: 'P_MOCK', paidAmount: 100 }),
+      })
+      expect(res.statusCode).toBe(403)
+      expect(res.body).toBe('fail')
+      expect(orderRepository.casStatus).not.toHaveBeenCalled()
+    } finally {
+      if (prevNodeEnv === undefined) {
+        delete process.env.NODE_ENV
+      } else {
+        process.env.NODE_ENV = prevNodeEnv
+      }
+      if (prevMock === undefined) {
+        delete process.env.PAYMENT_MOCK_ENABLED
+      } else {
+        process.env.PAYMENT_MOCK_ENABLED = prevMock
+      }
+    }
+  })
+
+  test('无启用配置实例时禁止空配置兜底，直接返回 401 拒收', async () => {
+    const provider = {
+      extractOutTradeNo: jest.fn().mockReturnValue('P_EPAY'),
+      verifyWebhook: jest.fn(),
+      webhookSuccessResponse: jest.fn().mockReturnValue('success'),
+    }
+    registry.findByKey.mockReturnValue(provider)
+    orderRepository.getByOutTradeNo.mockResolvedValue(null)
+    providerRepository.enabledConfigs.mockResolvedValue([])
+
+    const res = await invokeWebhook('epay', { body: 'out_trade_no=P_EPAY&money=100' })
+    expect(res.statusCode).toBe(401)
+    expect(res.body).toBe('fail')
+    expect(provider.verifyWebhook).not.toHaveBeenCalled()
+  })
+
+  test.each([false, true])('微信按绑定实例确认，仅入账一次（前置同密钥实例 %s）', async (shared) => {
+    const state = {
+      id: 'o_wx_1',
+      outTradeNo: 'PWX_1',
+      apiKeyId: 'k1',
+      quotaAmount: 50,
+      payAmount: 40,
+      providerKey: 'wxpay',
+      providerInstanceId: 'inst_wx_1',
+      status: 'pending',
+    }
+    orderRepository.getByOutTradeNo.mockResolvedValue(state)
+    orderRepository.getById.mockResolvedValue({ ...state, status: 'paid' })
+    orderRepository.casStatus.mockResolvedValue(1)
+    balanceLedger.applyChange.mockResolvedValue({ balance: 50 })
+    const bound = { id: 'inst_wx_1', providerKey: 'wxpay', config: { apiV3Key: '12345678901234567890123456789012' } }
+    providerRepository.enabledConfigs.mockResolvedValue(shared ? [{ ...bound, id: 'other' }, bound] : [bound])
+    const provider = {
+      extractOutTradeNo: jest.fn().mockReturnValue(null),
+      verifyWebhook: jest.fn().mockResolvedValue({
+        outTradeNo: 'PWX_1',
+        tradeNo: 'WX_TX_1',
+        paidAmount: 40,
+        success: true,
+      }),
+      webhookSuccessResponse: jest.fn().mockReturnValue('{"code":"SUCCESS","message":"OK"}'),
+    }
+    registry.findByKey.mockReturnValue(provider)
+
+    const res = await invokeWebhook('wxpay', { body: '{"resource":{}}' })
+    expect(res.statusCode).toBe(200)
+    expect(res.body).toBe('{"code":"SUCCESS","message":"OK"}')
+    expect(provider.verifyWebhook).toHaveBeenCalledTimes(shared ? 2 : 1)
+    expect(balanceLedger.applyChange).toHaveBeenCalledTimes(1)
+  })
+
+  test('微信其他实例能解密但订单绑定实例复核失败，不入账', async () => {
+    orderRepository.getByOutTradeNo.mockResolvedValue({
+      providerKey: 'wxpay',
+      providerInstanceId: 'bound',
+      outTradeNo: 'P_WX',
+      payAmount: 40,
+      status: 'pending',
+    })
+    providerRepository.enabledConfigs.mockResolvedValue([
+      { id: 'other', config: {} },
+      { id: 'bound', config: {} },
+    ])
+    const verifyWebhook = jest
+      .fn()
+      .mockResolvedValueOnce({ success: true, outTradeNo: 'P_WX', paidAmount: 40 })
+      .mockResolvedValueOnce({ success: false })
+    registry.findByKey.mockReturnValue({ extractOutTradeNo: () => null, verifyWebhook })
+    const res = await invokeWebhook('wxpay')
+    expect(res.statusCode).toBe(400)
+    expect(verifyWebhook).toHaveBeenCalledTimes(2)
+    expect(orderRepository.casStatus).not.toHaveBeenCalled()
+    expect(balanceLedger.applyChange).not.toHaveBeenCalled()
+  })
+
+  test('跨渠道回调串单（微信回调解密单号实为 alipay 订单）返回 400 拒收且不入账', async () => {
+    orderRepository.getByOutTradeNo.mockResolvedValue({
+      id: 'o_ali_1',
+      outTradeNo: 'PALI_1',
+      apiKeyId: 'k1',
+      quotaAmount: 50,
+      payAmount: 40,
+      providerKey: 'alipay',
+      providerInstanceId: 'inst_ali_1',
+      status: 'pending',
+    })
+    providerRepository.enabledConfigs.mockResolvedValue([
+      { id: 'inst_wx_1', providerKey: 'wxpay', config: { apiV3Key: '12345678901234567890123456789012' } },
+    ])
+    const provider = {
+      extractOutTradeNo: jest.fn().mockReturnValue(null),
+      verifyWebhook: jest.fn().mockResolvedValue({
+        outTradeNo: 'PALI_1',
+        tradeNo: 'WX_SPOOF',
+        paidAmount: 40,
+        success: true,
+      }),
+      webhookSuccessResponse: jest.fn().mockReturnValue('{"code":"SUCCESS","message":"OK"}'),
+    }
+    registry.findByKey.mockReturnValue(provider)
+
+    const res = await invokeWebhook('wxpay', { body: '{"resource":{}}' })
+    expect(res.statusCode).toBe(400)
+    expect(res.body).toBe('fail')
+    expect(orderRepository.casStatus).not.toHaveBeenCalled()
+    expect(balanceLedger.applyChange).not.toHaveBeenCalled()
+  })
+
+  test('confirmPayment 对非零金额订单严格拒绝 null / 0 / 负数实付金额与渠道不匹配', async () => {
+    const order = { id: 'o_amt', payAmount: 50, providerKey: 'stripe', status: 'pending' }
+    await expect(paymentOrderService.confirmPayment(order, { paidAmount: null })).rejects.toThrow('支付金额不匹配')
+    await expect(paymentOrderService.confirmPayment(order, { paidAmount: 0 })).rejects.toThrow('支付金额不匹配')
+    await expect(paymentOrderService.confirmPayment(order, { paidAmount: -10 })).rejects.toThrow('支付金额不匹配')
+    await expect(
+      paymentOrderService.confirmPayment(order, { paidAmount: 50, providerKey: 'mock' }),
+    ).rejects.toThrow('支付渠道不匹配')
+    expect(orderRepository.casStatus).not.toHaveBeenCalled()
+  })
+
+  test('createOrder 与 verifyOrder 全状态均剥离 providerConfigSnapshot 商户私钥', async () => {
+    paymentConfig.getConfig.mockResolvedValue({
+      enabled: true,
+      maxPendingOrders: 3,
+      feeRate: 0,
+      orderTimeoutMinutes: 30,
+      allowCustomAmount: false,
+      customRatio: 0,
+      dailyLimit: 0,
+      lbStrategy: 'least_amount',
+      enabledPaymentTypes: ['alipay'],
+    })
+    registry.hasType.mockReturnValue(true)
+    redis.getApiKey.mockResolvedValue({ id: 'k1', userId: 'u1', name: 'My Key' })
+    planRepository.getById.mockResolvedValue({
+      id: 'p1',
+      enabled: true,
+      quotaAmount: 100,
+      price: 35,
+      currency: 'CNY',
+    })
+    providerRepository.selectInstance.mockResolvedValue({
+      instance: { id: 'inst1', providerKey: 'alipay', refundEnabled: true },
+      config: { appId: 'app1', privateKey: 'SECRET_MERCHANT_PRIVATE_KEY' },
+    })
+    registry.getByKey.mockReturnValue({
+      providerKey: 'alipay',
+      createPayment: jest.fn().mockResolvedValue({ payUrl: '', qrCode: 'qr', tradeNo: '' }),
+    })
+    orderRepository.pendingStats.mockResolvedValue({ count: 0, pendingPayAmountSum: 0 })
+
+    const created = await paymentOrderService.createOrder({
+      apiKeyId: 'k1',
+      planId: 'p1',
+      paymentType: 'alipay',
+    })
+    expect(created.order.providerConfigSnapshot).toBeUndefined()
+    expect(JSON.stringify(created.order)).not.toContain('SECRET_MERCHANT_PRIVATE_KEY')
+
+    for (const status of ['completed', 'failed', 'refunded']) {
+      orderRepository.getById.mockResolvedValueOnce({
+        id: `o_${status}`,
+        status,
+        providerConfigSnapshot: { privateKey: 'SECRET_MERCHANT_PRIVATE_KEY' },
+      })
+      const verified = await paymentOrderService.verifyOrder(`o_${status}`)
+      expect(verified.providerConfigSnapshot).toBeUndefined()
+      expect(JSON.stringify(verified)).not.toContain('SECRET_MERCHANT_PRIVATE_KEY')
+    }
   })
 })

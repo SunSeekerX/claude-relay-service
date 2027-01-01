@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util'
 import { getCliArgs } from '../src/common/cli_args.js'
 import { redis } from '../src/infra/redis.js'
 import { logger } from '../src/common/logger.js'
+import { scanClientKeys } from './lib/script_helpers.js'
 /**
  * Redis 键调试工具（只读 SCAN，不阻塞 Redis）
  * 用于查看 Redis 中存储的键分类与数据结构抽样
@@ -20,18 +21,7 @@ const HELP_TEXT = `Redis 键分布只读诊断工具（基于 SCAN）
   -h, --help        显示帮助信息
 `
 
-const scanKeys = async (pattern) => {
-  let cursor = '0'
-  const keys = []
-  do {
-    const [nextCursor, batch] = await redis.client.scan(cursor, 'MATCH', pattern, 'COUNT', SCAN_COUNT)
-    cursor = nextCursor
-    if (Array.isArray(batch) && batch.length > 0) {
-      keys.push(...batch)
-    }
-  } while (cursor !== '0')
-  return keys
-}
+const scanKeys = (pattern) => scanClientKeys(redis.client, pattern, SCAN_COUNT)
 
 async function debugRedisKeys() {
   const { values } = parseArgs({

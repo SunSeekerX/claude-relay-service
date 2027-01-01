@@ -23,7 +23,7 @@ export const formatDateWithTimezone = (date, includeTimezone = true) => {
   }
 
   // 获取配置的时区偏移（小时）
-  const timezoneOffset = config.system.timezoneOffset || 8 // 默认 UTC+8
+  const timezoneOffset = config.system.timezoneOffset ?? 8 // 默认 UTC+8
 
   // 计算本地时间
   const offsetMs = timezoneOffset * 3600000 // 转换为毫秒
@@ -58,7 +58,7 @@ export const getISOStringWithTimezone = (date) => {
   const localTimeStr = formatDateWithTimezone(date, false)
 
   // 获取时区偏移
-  const timezoneOffset = config.system.timezoneOffset || 8
+  const timezoneOffset = config.system.timezoneOffset ?? 8
 
   // 构建ISO格式，添加时区偏移
   const sign = timezoneOffset >= 0 ? '+' : '-'

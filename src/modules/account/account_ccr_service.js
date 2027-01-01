@@ -1,10 +1,16 @@
 import { normalizeAccountApiKeyUpdate } from './account_api_key_update.js'
+import {
+  dailyQuotaRecoveryPatch,
+  isSubscriptionExpired as checkSubscriptionExpired,
+  shouldResetDailyQuota,
+} from './account_status_helper.js'
 import { readMappedAccountModelRange } from '../../common/compat_account_models.js'
 import { normalizeAccountModelRange } from './account_model_policy.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
-import { createEncryptor, getMappedModelName } from '../../common/common_helper.js'
+import { getMappedModelName } from '../../common/common_helper.js'
+import { createEncryptor } from '../../common/account_crypto_vault.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
@@ -12,17 +18,8 @@ import crypto from 'node:crypto'
 
 class CcrAccountService {
   constructor() {
-    // 使用 commonHelper 的加密器
+    // 使用共享账户加密保险库（自动纳入统一定时清理）
     this._encryptor = createEncryptor('ccr-account-salt')
-
-    // 定期清理过期缓存（每10分钟）
-    setInterval(
-      () => {
-        this._encryptor.cleanupCache()
-        logger.info('CCR account decrypt cache cleanup completed', this._encryptor.getStats())
-      },
-      10 * 60 * 1000,
-    ).unref?.()
   }
 
   // 创建CCR账户
@@ -92,6 +89,7 @@ class CcrAccountService {
       lastResetDate: redis.getDateStringInTimezone(), // 最后重置日期（按配置时区）
       quotaResetTime, // 额度重置时间
       quotaStoppedAt: '', // 因额度停用的时间
+      quotaAutoStopped: '', // 因日额度耗尽自动停用标记
       disableAutoProtection: disableAutoProtection.toString(), // 关闭自动防护
     }
 
@@ -175,7 +173,8 @@ class CcrAccountService {
             rateLimitInfo,
             schedulable: accountData.schedulable !== 'false', // 默认为true，只有明确设置为false才不可调度
 
-            // 前端显示订阅过期时间（业务字段）
+            // 前端显示订阅过期时间（业务字段），同时保留 subscriptionExpiresAt 供调度硬门读取
+            subscriptionExpiresAt: accountData.subscriptionExpiresAt || null,
             expiresAt: accountData.subscriptionExpiresAt || null,
 
             // 额度管理相关
@@ -184,6 +183,7 @@ class CcrAccountService {
             lastResetDate: accountData.lastResetDate || '',
             quotaResetTime: accountData.quotaResetTime || '00:00',
             quotaStoppedAt: accountData.quotaStoppedAt || null,
+            quotaAutoStopped: accountData.quotaAutoStopped || '',
             disableAutoProtection: accountData.disableAutoProtection === 'true',
           })
         }
@@ -308,9 +308,15 @@ class CcrAccountService {
       }
       if (updates.schedulable !== undefined) {
         updatedData.schedulable = updates.schedulable.toString()
+        // 手动修改调度状态时清除自动停止标记，防止跨日恢复覆盖人工配置
+        updatedData.rateLimitAutoStopped = ''
+        updatedData.quotaAutoStopped = ''
       }
       if (updates.dailyQuota !== undefined) {
         updatedData.dailyQuota = updates.dailyQuota.toString()
+        if (Number(updates.dailyQuota) === 0) {
+          Object.assign(updatedData, dailyQuotaRecoveryPatch({ ...existingAccount, ...updatedData }))
+        }
       }
       if (updates.quotaResetTime !== undefined) {
         updatedData.quotaResetTime = updates.quotaResetTime
@@ -671,15 +677,18 @@ class CcrAccountService {
 
       const dailyQuota = parseFloat(account.dailyQuota || '0')
       // 如果未设置额度限制，则不限制
-      if (dailyQuota <= 0) {
+      if (isNaN(dailyQuota) || dailyQuota <= 0) {
         return false
       }
 
       // 检查是否需要重置每日使用量
-      const today = redis.getDateStringInTimezone()
-      if (account.lastResetDate !== today) {
+      if (shouldResetDailyQuota(account, redis.getDateInTimezone())) {
         await this.resetDailyUsage(accountId)
         return false // 刚重置，不会超额
+      }
+
+      if (account.quotaStoppedAt) {
+        return true
       }
 
       // 获取当日使用统计
@@ -692,13 +701,20 @@ class CcrAccountService {
       const isExceeded = dailyUsage >= dailyQuota
 
       if (isExceeded) {
-        // 标记账户因额度停用
+        // 标记账户因额度停用，单独记录 quotaAutoStopped 以便跨日仅恢复额度自动停用
         const client = redis.getClientSafe()
-        await client.hmset(RedisKeys.accounts.ccr(accountId), {
-          status: 'quota_exceeded',
+        const quotaUpdates = {
           errorMessage: `Daily quota exceeded: $${dailyUsage.toFixed(2)} / $${dailyQuota.toFixed(2)}`,
           quotaStoppedAt: new Date().toISOString(),
-        })
+        }
+        if (!account.status || account.status === 'active') {
+          quotaUpdates.status = 'quota_exceeded'
+        }
+        if (account.schedulable !== false && account.schedulable !== 'false') {
+          quotaUpdates.schedulable = 'false'
+          quotaUpdates.quotaAutoStopped = 'true'
+        }
+        await client.hmset(RedisKeys.accounts.ccr(accountId), quotaUpdates)
         logger.warn(
           ` CCR account ${account.name} (${accountId}) quota exceeded: $${dailyUsage.toFixed(2)} / $${dailyQuota.toFixed(2)}`,
         )
@@ -726,15 +742,20 @@ class CcrAccountService {
     }
   }
 
-  // 重置每日使用量（可选实现）
+  // 重置每日使用量（仅恢复因日额度耗尽自动停用的状态，保留人工禁用及其他错误状态）
   async resetDailyUsage(accountId) {
     try {
+      const account = await this.getAccount(accountId)
+      if (!account) {
+        return { success: false }
+      }
       const client = redis.getClientSafe()
-      await client.hmset(RedisKeys.accounts.ccr(accountId), {
+      const updates = {
         dailyUsage: '0',
         lastResetDate: redis.getDateStringInTimezone(),
-        quotaStoppedAt: '',
-      })
+        ...dailyQuotaRecoveryPatch(account),
+      }
+      await client.hmset(RedisKeys.accounts.ccr(accountId), updates)
       return { success: true }
     } catch (error) {
       logger.error(`Failed to reset daily usage for CCR account: ${accountId}`, error)
@@ -743,9 +764,9 @@ class CcrAccountService {
   }
 
   // 检查账户是否超额
-  async isAccountQuotaExceeded(accountId) {
+  async isAccountQuotaExceeded(accountId, preloadedAccount = null) {
     try {
-      const account = await this.getAccount(accountId)
+      const account = preloadedAccount || (await this.getAccount(accountId))
       if (!account) {
         return false
       }
@@ -754,8 +775,21 @@ class CcrAccountService {
 
       const dailyQuota = parseFloat(account.dailyQuota || '0')
       // 如果未设置额度限制，则不限制
-      if (dailyQuota <= 0) {
+      if (isNaN(dailyQuota) || dailyQuota <= 0) {
+        // 旧版已取消限额但仍残留停用标记的账户，在下次调度时恢复。
+        if (dailyQuota === 0 && (account.quotaStoppedAt || account.status === 'quota_exceeded')) {
+          await this.resetDailyUsage(accountId)
+        }
         return false
+      }
+
+      if (shouldResetDailyQuota(account, redis.getDateInTimezone())) {
+        await this.resetDailyUsage(accountId)
+        return false
+      }
+
+      if (account.quotaStoppedAt) {
+        return true
       }
 
       // 获取当日使用统计
@@ -770,11 +804,18 @@ class CcrAccountService {
       if (isExceeded && !account.quotaStoppedAt) {
         // 标记账户因额度停用
         const client = redis.getClientSafe()
-        await client.hmset(RedisKeys.accounts.ccr(accountId), {
-          status: 'quota_exceeded',
+        const quotaUpdates = {
           errorMessage: `Daily quota exceeded: $${dailyUsage.toFixed(2)} / $${dailyQuota.toFixed(2)}`,
           quotaStoppedAt: new Date().toISOString(),
-        })
+        }
+        if (!account.status || account.status === 'active') {
+          quotaUpdates.status = 'quota_exceeded'
+        }
+        if (account.schedulable !== false && account.schedulable !== 'false') {
+          quotaUpdates.schedulable = 'false'
+          quotaUpdates.quotaAutoStopped = 'true'
+        }
+        await client.hmset(RedisKeys.accounts.ccr(accountId), quotaUpdates)
         logger.warn(`CCR account ${account.name} (${accountId}) quota exceeded`)
       }
 
@@ -866,6 +907,7 @@ class CcrAccountService {
         'overloadStatus',
         'blockedAt',
         'quotaStoppedAt',
+        'quotaAutoStopped',
       ]
 
       await client.hset(accountKey, updates)
@@ -904,11 +946,11 @@ class CcrAccountService {
    * @returns {boolean} - true: 已过期, false: 未过期
    */
   isSubscriptionExpired(account) {
-    if (!account.subscriptionExpiresAt) {
-      return false // 未设置视为永不过期
+    const subscriptionExpiresAt = account?.subscriptionExpiresAt || account?.expiresAt
+    if (!subscriptionExpiresAt) {
+      return false
     }
-    const expiryDate = new Date(account.subscriptionExpiresAt)
-    return expiryDate <= new Date()
+    return checkSubscriptionExpired({ subscriptionExpiresAt })
   }
 }
 

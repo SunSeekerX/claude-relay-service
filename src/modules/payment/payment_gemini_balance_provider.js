@@ -1,7 +1,8 @@
 import { BaseBalanceProvider } from './payment_base_balance_provider.js'
 import * as antigravityClient from '../relay/relay_antigravity_client.js'
 import * as geminiAccountService from '../account/account_gemini_service.js'
-const OAUTH_PROVIDER_ANTIGRAVITY = 'antigravity'
+import { OAUTH_PROVIDER_ANTIGRAVITY } from '../account/account_platform_registry.js'
+import { round2 as round2Amount } from './payment_rules.js'
 
 const clamp01 = (value) => {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -16,12 +17,7 @@ const clamp01 = (value) => {
   return value
 }
 
-const round2 = (value) => {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return null
-  }
-  return Math.round(value * 100) / 100
-}
+const round2 = (value) => (typeof value === 'number' && Number.isFinite(value) ? round2Amount(value) : null)
 
 const normalizeQuotaCategory = (displayName, modelId) => {
   const name = String(displayName || '')

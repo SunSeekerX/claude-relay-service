@@ -1,4 +1,5 @@
 import request from '@/libs/request'
+import { userRequest } from '@/libs/user_request'
 
 const relayOps = (path, method = 'GET', data) =>
   request({
@@ -63,7 +64,6 @@ export const saveInternalModelApi = (name, data) =>
     data
   })
 // 单模型限时优惠
-export const getModelPromosApi = () => request({ url: '/admin/models/promos', method: 'GET' })
 export const saveModelPromoApi = (name, data) =>
   request({
     url: `/admin/models/promos/${encodeURIComponent(name)}`,
@@ -155,8 +155,6 @@ export const healthCheckProxyApi = (id) =>
   request({ url: `/admin/proxy-pool/proxies/${id}/health-check`, method: 'POST' })
 export const qualityCheckProxyApi = (id) =>
   request({ url: `/admin/proxy-pool/proxies/${id}/quality-check`, method: 'POST' })
-export const getProxyHealthHistoryApi = (id) =>
-  request({ url: `/admin/proxy-pool/proxies/${id}/health-history`, method: 'GET' })
 export const getProxyGroupsApi = () => request({ url: '/admin/proxy-pool/groups', method: 'GET' })
 export const createProxyGroupApi = (data) =>
   request({ url: '/admin/proxy-pool/groups', method: 'POST', data })
@@ -197,11 +195,6 @@ export const getRequestDetailApi = (requestId) =>
 // Grok 异步视频任务
 export const getGrokVideoTasksApi = (params = {}) =>
   request({ url: '/admin/grok-video-tasks', method: 'GET', params })
-export const getGrokVideoTaskApi = (apiKeyId, requestId) =>
-  request({
-    url: `/admin/grok-video-tasks/${encodeURIComponent(apiKeyId)}/${encodeURIComponent(requestId)}`,
-    method: 'GET'
-  })
 export const getSecurityEventsApi = (params) =>
   request({ url: '/admin/security-events', method: 'GET', params })
 
@@ -216,10 +209,9 @@ export const getKeyCredentialHistoryApi = (params) =>
 export const regenerateAdminKeyApi = (keyId, requestId) =>
   request({ url: `/admin/api-keys/${keyId}/regenerate`, method: 'POST', data: { requestId } })
 export const regenerateUserKeyApi = (keyId, requestId) =>
-  request({
-    url: `/users/api-keys/${keyId}/regenerate`,
+  userRequest({
+    url: `/api-keys/${keyId}/regenerate`,
     method: 'POST',
-    headers: { 'x-user-token': localStorage.getItem('userToken') ?? '' },
     data: { requestId }
   })
 export const regenerateSelfKeyApi = (apiKey, requestId) =>
@@ -227,10 +219,9 @@ export const regenerateSelfKeyApi = (apiKey, requestId) =>
 export const selfRenewKeyPublicApi = (apiKey) =>
   request({ url: '/apiStats/api/self-renew-key', method: 'POST', data: { apiKey } })
 export const getUserKeyCredentialHistoryApi = (keyId, params) =>
-  request({
-    url: `/users/api-keys/${keyId}/credential-history`,
+  userRequest({
+    url: `/api-keys/${keyId}/credential-history`,
     method: 'GET',
-    headers: { 'x-user-token': localStorage.getItem('userToken') ?? '' },
     params
   })
 export const getSelfKeyCredentialHistoryApi = (apiKey, params) =>
@@ -449,18 +440,8 @@ export const generateGrokAuthUrlApi = (data) =>
   request({ url: '/admin/grok-accounts/generate-auth-url', method: 'POST', data })
 export const exchangeGrokCodeApi = (data) =>
   request({ url: '/admin/grok-accounts/exchange-code', method: 'POST', data })
-export const createGrokAccountFromOAuthApi = (data) =>
-  request({ url: '/admin/grok-accounts/create-from-oauth', method: 'POST', data })
-export const getGrokAccountByIdApi = (id) =>
-  request({ url: `/admin/grok-accounts/${id}`, method: 'GET' })
-export const refreshGrokAccountTokenApi = (id) =>
-  request({ url: `/admin/grok-accounts/${id}/refresh-token`, method: 'POST' })
-export const getGrokAccountQuotaApi = (id) =>
-  request({ url: `/admin/grok-accounts/${id}/quota`, method: 'GET' })
 export const importGrokSsoAccountsApi = (data) =>
   request({ url: '/admin/grok-accounts/sso-to-oauth', method: 'POST', data })
-export const getGrokMediaEligibilityApi = (id) =>
-  request({ url: `/admin/grok-accounts/${id}/media-eligibility`, method: 'GET' })
 
 // CCR 账户
 export const getCcrAccountsApi = () => request({ url: '/admin/ccr-accounts', method: 'GET' })

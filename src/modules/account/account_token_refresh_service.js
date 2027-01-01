@@ -11,12 +11,12 @@ import crypto from 'node:crypto'
 class TokenRefreshService {
   constructor() {
     this.lockTTL = 60 // 锁的TTL: 60秒（token刷新通常在30秒内完成）
-    this.lockValue = new Map() // 存储每个锁的唯一值
   }
 
   /**
    * 获取分布式锁
-   * 使用唯一标识符作为值，避免误释放其他进程的锁
+   * 返回本次加锁独占的 lockId（真值字符串），未获取到时返回 null。
+   * 调用方必须把该 lockId 透传给 releaseLock，避免多协程共享 Map 覆盖导致误删他人活锁。
    */
   async acquireLock(lockKey) {
     try {
@@ -25,49 +25,48 @@ class TokenRefreshService {
       const result = await client.set(lockKey, lockId, 'NX', 'EX', this.lockTTL)
 
       if (result === 'OK') {
-        this.lockValue.set(lockKey, lockId)
         logger.debug(`Acquired lock ${lockKey} with ID ${lockId}, TTL: ${this.lockTTL}s`)
-        return true
+        return lockId
       }
-      return false
+      return null
     } catch (error) {
       logger.error(`Failed to acquire lock ${lockKey}:`, error)
-      return false
+      return null
     }
   }
 
   /**
    * 释放分布式锁
-   * 使用 Lua 脚本确保只释放自己持有的锁
+   * 使用 Lua Owner-CAS 脚本，仅当 Redis 中的锁值与本次持有的 lockId 精确匹配时才删除
    */
-  async releaseLock(lockKey) {
+  async releaseLock(lockKey, lockId) {
     try {
-      const client = redis.getClientSafe()
-      const lockId = this.lockValue.get(lockKey)
-
-      if (!lockId) {
-        logger.warn(`No lock ID found for ${lockKey}, skipping release`)
-        return
+      if (typeof lockId !== 'string' || !lockId) {
+        logger.warn(`No valid lock ID provided for ${lockKey}, skipping release`)
+        return false
       }
 
+      const client = redis.getClientSafe()
       const result = await client.eval(RedisLua.lock.compareAndDel, 1, lockKey, lockId)
 
       if (result === 1) {
-        this.lockValue.delete(lockKey)
         logger.debug(`Released lock ${lockKey} with ID ${lockId}`)
-      } else {
-        logger.warn(`Lock ${lockKey} was not released - value mismatch or already expired`)
+        return true
       }
+
+      logger.warn(`Lock ${lockKey} was not released - value mismatch or already expired`)
+      return false
     } catch (error) {
       logger.error(`Failed to release lock ${lockKey}:`, error)
+      return false
     }
   }
 
   /**
    * 获取刷新锁
    * @param {string} accountId - 账户ID
-   * @param {string} platform - 平台类型 (claude/gemini)
-   * @returns {Promise<boolean>} 是否成功获取锁
+   * @param {string} platform - 平台类型 (claude/gemini/openai/grok)
+   * @returns {Promise<string|null>} 成功返回唯一 lockId（真值），失败返回 null
    */
   async acquireRefreshLock(accountId, platform = 'claude') {
     const lockKey = RedisKeys.lock.tokenRefresh(platform, accountId)
@@ -77,11 +76,12 @@ class TokenRefreshService {
   /**
    * 释放刷新锁
    * @param {string} accountId - 账户ID
-   * @param {string} platform - 平台类型 (claude/gemini)
+   * @param {string} platform - 平台类型 (claude/gemini/openai/grok)
+   * @param {string} lockId - acquireRefreshLock 返回的唯一锁标识
    */
-  async releaseRefreshLock(accountId, platform = 'claude') {
+  async releaseRefreshLock(accountId, platform = 'claude', lockId = null) {
     const lockKey = RedisKeys.lock.tokenRefresh(platform, accountId)
-    await this.releaseLock(lockKey)
+    return await this.releaseLock(lockKey, lockId)
   }
 
   /**
@@ -121,12 +121,10 @@ class TokenRefreshService {
   }
 
   /**
-   * 清理本地锁记录
-   * 在进程退出时调用，避免内存泄漏
+   * 兼容旧进程退出钩子（当前锁 ID 由调用方按次持有，无全局可变 Map 状态）
    */
   cleanup() {
-    this.lockValue.clear()
-    logger.info('Cleaned up local lock records')
+    logger.info('TokenRefreshService cleanup completed (stateless owner-CAS locks)')
   }
 }
 

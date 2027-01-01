@@ -24,7 +24,6 @@ import * as _accountModelStore from './redis_account_model_store.js'
 import * as _tokenizerStore from './redis_tokenizer_store.js'
 import * as _responsesStore from './redis_responses_store.js'
 import * as _geminiInteractionsStore from './redis_gemini_interactions_store.js'
-import * as _geminiCodeAssistStore from './redis_gemini_code_assist_store.js'
 import * as timezone from '../common/timezone.js'
 
 let _webhookAlertServicePromise = null
@@ -503,7 +502,6 @@ _accountModelStore.attach(redis)
 _tokenizerStore.attach(redis)
 _responsesStore.attach(redis)
 _geminiInteractionsStore.attach(redis)
-_geminiCodeAssistStore.attach(redis)
 
 // 启动期数据迁移 — 已抽出至 ./redis/migrationStore.js
 _migrationStore.attach(redis)

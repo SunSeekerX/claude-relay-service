@@ -6,22 +6,9 @@ import { authenticateApiKey } from '../../infra/middleware_auth.js'
 import * as geminiAccountService from '../account/account_gemini_service.js'
 import { unifiedGeminiScheduler } from './relay_unified_gemini_scheduler.js'
 import { getAvailableModels, relayGeminiChatResponse } from './relay_gemini_relay_service.js'
-import crypto from 'node:crypto'
+import { generateRequestSessionHash } from './relay_session_helper.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 export const router = express.Router()
-
-// 生成会话哈希
-const generateSessionHash = (req) => {
-  const authSource = req.headers['authorization'] || req.headers['x-api-key'] || req.headers['x-goog-api-key']
-
-  const sessionData = [req.headers['user-agent'], req.ip, authSource?.substring(0, 20)].filter(Boolean).join(':')
-
-  return crypto.createHash('sha256').update(sessionData).digest('hex')
-}
-
-// 检查 API Key 权限
-const checkPermissions = (apiKeyData, requiredPermission = 'gemini') =>
-  apiKeyService.hasPermission(apiKeyData?.permissions, requiredPermission)
 
 // OpenAI 兼容的聊天完成端点
 router.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
@@ -36,7 +23,7 @@ router.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
     const apiKeyData = req.apiKey
 
     // 检查权限
-    if (!checkPermissions(apiKeyData, 'gemini')) {
+    if (!apiKeyService.hasPermission(apiKeyData?.permissions, 'gemini')) {
       return res.status(403).json({
         error: {
           message: 'This API key does not have permission to access Gemini',
@@ -108,7 +95,7 @@ router.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
     }
 
     // 生成会话哈希用于粘性会话
-    sessionHash = generateSessionHash(req)
+    sessionHash = generateRequestSessionHash(req, { includeAuthorization: true, prefixLength: 20 })
 
     // 选择可用的 Gemini 账户
     try {
@@ -222,7 +209,7 @@ const handleGetModels = async (req, res) => {
     const apiKeyData = req.apiKey
 
     // 检查权限
-    if (!checkPermissions(apiKeyData, 'gemini')) {
+    if (!apiKeyService.hasPermission(apiKeyData?.permissions, 'gemini')) {
       return res.status(403).json({
         error: {
           message: 'This API key does not have permission to access Gemini',
@@ -317,7 +304,7 @@ router.get('/v1/models/:model', authenticateApiKey, async (req, res) => {
     const modelId = req.params.model
 
     // 检查权限
-    if (!checkPermissions(apiKeyData, 'gemini')) {
+    if (!apiKeyService.hasPermission(apiKeyData?.permissions, 'gemini')) {
       return res.status(403).json({
         error: {
           message: 'This API key does not have permission to access Gemini',

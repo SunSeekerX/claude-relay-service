@@ -15,7 +15,7 @@ import { logger } from '../../common/logger.js'
 import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
 import { formatAccountExpiry, mapExpiryField } from './account_expiry_helper.js'
-import { stripReadonlyAccountFields } from '../../common/common_helper.js'
+import { stripReadonlyAccountFields } from './account_readonly_fields.js'
 import { extractErrorMessage } from '../../common/test_payload_helper.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import {

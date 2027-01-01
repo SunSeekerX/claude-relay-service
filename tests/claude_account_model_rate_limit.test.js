@@ -109,15 +109,15 @@ describe('per-model rate-limit buckets (claudeAccountService)', () => {
     expect(info.minutesRemaining).toBeGreaterThan(0)
   })
 
-  it('keeps the legacy Opus/Fable wrappers writing the same Redis fields', async () => {
-    await claudeAccountService.markAccountOpusRateLimited(ACCOUNT_ID, futureTs())
-    await claudeAccountService.markAccountFableRateLimited(ACCOUNT_ID, futureTs())
+  it('keeps Opus and Fable buckets writing distinct Redis fields', async () => {
+    await claudeAccountService.markAccountModelRateLimited(ACCOUNT_ID, 'opus', futureTs())
+    await claudeAccountService.markAccountModelRateLimited(ACCOUNT_ID, 'fable', futureTs())
 
     const stored = mockStore.get(ACCOUNT_ID)
     expect(stored.opusRateLimitEndAt).toBeTruthy()
     expect(stored.fableRateLimitEndAt).toBeTruthy()
-    expect(await claudeAccountService.isAccountOpusRateLimited(ACCOUNT_ID)).toBe(true)
-    expect(await claudeAccountService.isAccountFableRateLimited(ACCOUNT_ID)).toBe(true)
+    expect(await claudeAccountService.isAccountModelRateLimited(ACCOUNT_ID, 'opus')).toBe(true)
+    expect(await claudeAccountService.isAccountModelRateLimited(ACCOUNT_ID, 'fable')).toBe(true)
     expect(stored.schedulable).not.toBe('false')
   })
 })

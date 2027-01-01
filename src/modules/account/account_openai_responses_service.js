@@ -1,10 +1,10 @@
 import { resolveSchedulableTarget } from './account_schedulable.js'
+import { isSubscriptionExpired as checkSubscriptionExpired } from './account_status_helper.js'
 import { normalizeAccountApiKeyUpdate } from './account_api_key_update.js'
 import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
-import { config } from '../../../config/config.js'
-import { LRUCache } from '../../common/lru_cache.js'
+import { createEncryptor } from '../../common/account_crypto_vault.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
@@ -15,24 +15,11 @@ import {
 } from './account_rate_limit_clear.js'
 class OpenAIResponsesAccountService {
   constructor() {
-    // 加密相关常量
-    this.ENCRYPTION_ALGORITHM = 'aes-256-cbc'
     this.ENCRYPTION_SALT = 'openai-responses-salt'
-
-    // 性能优化：缓存派生的加密密钥，避免每次重复计算
-    this._encryptionKeyCache = null
-
-    // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(4096)
-
-    // 定期清理缓存（每10分钟）
-    setInterval(
-      () => {
-        this._decryptCache.cleanup()
-        logger.info('OpenAI-Responses decrypt cache cleanup completed', this._decryptCache.getStats())
-      },
-      10 * 60 * 1000,
-    ).unref?.()
+    this._encryptor = createEncryptor(this.ENCRYPTION_SALT, {
+      fallbackOnError: '',
+      onDecryptError: (error) => logger.error('Decryption error:', error),
+    })
   }
 
   // 创建账户
@@ -554,20 +541,12 @@ class OpenAIResponsesAccountService {
 
   // 检查账户订阅是否已过期
   isSubscriptionExpired(account) {
-    if (!account.subscriptionExpiresAt) {
-      return false // 未设置过期时间，视为永不过期
-    }
-
-    const expiryDate = new Date(account.subscriptionExpiresAt)
-    const now = new Date()
-
-    if (expiryDate <= now) {
+    if (checkSubscriptionExpired(account)) {
       logger.debug(
         ` OpenAI-Responses Account ${account.name} (${account.id}) subscription expired at ${account.subscriptionExpiresAt}`,
       )
       return true
     }
-
     return false
   }
 
@@ -603,62 +582,17 @@ class OpenAIResponsesAccountService {
 
   // 加密敏感数据
   _encryptSensitiveData(text) {
-    if (!text) {
-      return ''
-    }
-
-    const key = this._getEncryptionKey()
-    const iv = crypto.randomBytes(16)
-    const cipher = crypto.createCipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-
-    let encrypted = cipher.update(text)
-    encrypted = Buffer.concat([encrypted, cipher.final()])
-
-    return `${iv.toString('hex')}:${encrypted.toString('hex')}`
+    return this._encryptor.encrypt(text)
   }
 
   // 解密敏感数据
   _decryptSensitiveData(text) {
-    if (!text || text === '') {
-      return ''
-    }
-
-    // 检查缓存（密文含随机 IV，直接作为键，跳过每次热路径 SHA-256）
-    const cacheKey = text
-    const cached = this._decryptCache.get(cacheKey)
-    if (cached !== undefined) {
-      return cached
-    }
-
-    try {
-      const key = this._getEncryptionKey()
-      const [ivHex, encryptedHex] = text.split(':')
-
-      const iv = Buffer.from(ivHex, 'hex')
-      const encryptedText = Buffer.from(encryptedHex, 'hex')
-
-      const decipher = crypto.createDecipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-      let decrypted = decipher.update(encryptedText)
-      decrypted = Buffer.concat([decrypted, decipher.final()])
-
-      const result = decrypted.toString()
-
-      // 存入缓存（5分钟过期）
-      this._decryptCache.set(cacheKey, result, 5 * 60 * 1000)
-
-      return result
-    } catch (error) {
-      logger.error('Decryption error:', error)
-      return ''
-    }
+    return this._encryptor.decrypt(text)
   }
 
   // 获取加密密钥
   _getEncryptionKey() {
-    if (!this._encryptionKeyCache) {
-      this._encryptionKeyCache = crypto.scryptSync(config.security.encryptionKey, this.ENCRYPTION_SALT, 32)
-    }
-    return this._encryptionKeyCache
+    return this._encryptor.getKey()
   }
 
   // 保存账户到 Redis

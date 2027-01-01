@@ -8,7 +8,7 @@ import {
   finalizeRequestDetailMeta
 } from '../src/modules/relay/relay_request_detail_helper.js'
 
-jest.unstable_mockModule('../src/modules/relay/relay_anthropic_request_dump.js', () => ({
+jest.unstable_mockModule('../src/modules/relay/relay_debug_dump.js', () => ({
   dumpAnthropicMessagesRequest: jest.fn(),
 }))
 
@@ -41,11 +41,11 @@ it('exposes minimal probes and requires a live administrator session for operati
     ping.mockRejectedValueOnce(new Error('private storage error'))
     await request(app.app).get('/health').expect(503, { status: 'unhealthy' })
     await request(app.app).get('/metrics').expect(401)
-    await request(app.app).get('/metrics').set('x-admin-token', 'x'.repeat(36)).expect(401)
+    await request(app.app).get('/metrics').set('x-admin-token', 'a'.repeat(64)).expect(401)
     expect(stats).not.toHaveBeenCalled()
     const { body, headers } = await request(app.app)
       .get('/metrics')
-      .set('Authorization', `Bearer ${'y'.repeat(36)}`)
+      .set('Authorization', `Bearer ${'b'.repeat(64)}`)
       .expect(200)
     expect(session).toHaveBeenCalledTimes(2)
     expect(stats).toHaveBeenCalledTimes(1)

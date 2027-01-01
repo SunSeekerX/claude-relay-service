@@ -57,14 +57,40 @@ for (const [file, name] of [
           ? { success: bedrockAccounts.has(id), data: bedrockAccounts.get(id) }
           : name === 'ccrAccountService'
             ? ccrAccounts.get(id)
-            : null
+            : null,
+      ...(name === 'ccrAccountService'
+        ? {
+            getAllAccounts: async () => [...ccrAccounts.values()],
+            isSubscriptionExpired: (acc) => {
+              const exp = acc?.subscriptionExpiresAt || acc?.expiresAt
+              return exp ? new Date(exp) <= new Date() : false
+            },
+            isAccountRateLimited: async () => false,
+            isAccountOverloaded: async () => false,
+            isAccountQuotaExceeded: async (id) => {
+              const acc = ccrAccounts.get(id)
+              if (!acc) return false
+              if (acc._quotaResetNextDay) {
+                acc.status = 'active'
+                acc.quotaStoppedAt = ''
+                if (acc.quotaAutoStopped === 'true') {
+                  acc.schedulable = true
+                  acc.quotaAutoStopped = ''
+                }
+                return false
+              }
+              return Boolean(acc.quotaStoppedAt)
+            }
+          }
+        : {})
     }
   }))
 }
 await jest.unstable_mockModule('../src/modules/account/account_openai_service.js', () => ({}))
 await jest.unstable_mockModule('../src/modules/account/account_gemini_service.js', () => ({
   getAccount: async (id) => oauthAccounts.get(id),
-  markAccountUsed: markOauth
+  markAccountUsed: markOauth,
+  normalizeOauthProvider: (provider) => (provider === 'antigravity' ? 'antigravity' : 'gemini-cli'),
 }))
 await jest.unstable_mockModule('../src/modules/account/account_gemini_api_service.js', () => ({
   geminiApiAccountService: { getAccount: async (id) => apiAccounts.get(id), markAccountUsed: markApi }
@@ -339,3 +365,61 @@ test.each(['claude-console', 'ccr'])(
     ).toBe(true)
   }
 )
+
+test('shared CCR pool never selects expired accounts and selects valid account when present', async () => {
+  ccrAccounts.set('expired-ccr', {
+    id: 'expired-ccr',
+    name: 'Expired CCR',
+    isActive: true,
+    accountType: 'shared',
+    schedulable: true,
+    status: 'active',
+    supportedModels: [],
+    subscriptionExpiresAt: '2020-01-01T00:00:00.000Z',
+    expiresAt: '2020-01-01T00:00:00.000Z'
+  })
+  expect(await unifiedClaudeScheduler._getAvailableCcrAccounts('claude-sonnet-4-5')).toEqual([])
+
+  ccrAccounts.set('valid-ccr', {
+    id: 'valid-ccr',
+    name: 'Valid CCR',
+    isActive: true,
+    accountType: 'shared',
+    schedulable: true,
+    status: 'active',
+    supportedModels: [],
+    subscriptionExpiresAt: '2099-01-01T00:00:00.000Z',
+    expiresAt: '2099-01-01T00:00:00.000Z'
+  })
+  const available = await unifiedClaudeScheduler._getAvailableCcrAccounts('claude-sonnet-4-5')
+  expect(available.map((item) => item.accountId)).toEqual(['valid-ccr'])
+})
+
+test('shared CCR pool recovers quota-auto-stopped account on next day while keeping manually disabled excluded', async () => {
+  ccrAccounts.set('quota-auto', {
+    id: 'quota-auto',
+    name: 'Quota Auto',
+    isActive: true,
+    accountType: 'shared',
+    schedulable: false,
+    status: 'quota_exceeded',
+    quotaStoppedAt: '2026-10-26T10:00:00.000Z',
+    quotaAutoStopped: 'true',
+    supportedModels: [],
+    _quotaResetNextDay: true
+  })
+  ccrAccounts.set('manual-off', {
+    id: 'manual-off',
+    name: 'Manual Off',
+    isActive: true,
+    accountType: 'shared',
+    schedulable: false,
+    status: 'active',
+    quotaStoppedAt: '',
+    quotaAutoStopped: '',
+    supportedModels: []
+  })
+
+  const available = await unifiedClaudeScheduler._getAvailableCcrAccounts('claude-sonnet-4-5')
+  expect(available.map((item) => item.accountId)).toEqual(['quota-auto'])
+})

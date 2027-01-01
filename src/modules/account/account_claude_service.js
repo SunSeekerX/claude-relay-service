@@ -1,4 +1,13 @@
 import { normalizeAccountModelRange } from './account_model_policy.js'
+import { isSubscriptionExpired as checkSubscriptionExpired } from './account_status_helper.js'
+import {
+  modelRateLimitFields,
+  markAccountModelRateLimited as markModelRateLimited,
+  clearAccountModelRateLimit as clearModelRateLimit,
+  getAccountModelRateLimitInfo as getModelRateLimitInfo,
+  isAccountModelRateLimited as isModelRateLimited,
+  clearExpiredModelRateLimit as clearExpiredModelLimit,
+} from './account_claude_rate_limit_service.js'
 import crypto from 'node:crypto'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import axios from 'axios'
@@ -6,9 +15,10 @@ import { redis } from '../../infra/redis.js'
 import { config } from '../../../config/config.js'
 import { logger } from '../../common/logger.js'
 import { maskToken } from '../../common/token_mask.js'
+import { safeParseJson } from '../../common/common_helper.js'
+import { createEncryptor, registerVaultCleanupTask } from '../../common/account_crypto_vault.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { tokenRefreshService } from './account_token_refresh_service.js'
-import { LRUCache } from '../../common/lru_cache.js'
 import { formatDateWithTimezone, getISOStringWithTimezone } from '../../common/date_helper.js'
 import { isOpus45OrNewer, isProAccount, RATE_LIMITED_MODEL_FAMILIES } from '../relay/relay_model_helper.js'
 import { buildClaudeCliUserAgent } from '../relay/relay_claude_cli_version.js'
@@ -39,34 +49,25 @@ class ClaudeAccountService {
 
     this.maxFiveHourWarningsPerWindow = Math.min(maxWarnings, 10)
 
-    // 加密相关常量
-    this.ENCRYPTION_ALGORITHM = 'aes-256-cbc'
+    // 加密器（统一复用 createEncryptor + 保留旧 createCipher 无冒号密文兼容）
     this.ENCRYPTION_SALT = 'salt'
-
-    // 性能优化：缓存派生的加密密钥，避免每次重复计算
-    // scryptSync 是 CPU 密集型操作，缓存可以减少 95%+ 的 CPU 占用
-    this._encryptionKeyCache = null
-
-    // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(4096)
+    this._encryptor = createEncryptor(this.ENCRYPTION_SALT, {
+      onDecryptError: (error) => logger.warn('Could not decrypt data, returning as-is:', error.message),
+      legacyDecrypt: (data) => this._decryptLegacyCreateCipherFormat(data),
+    })
 
     // 刷新后 expiresAt 未延长时的内存退避冷却（accountId -> nextRefreshAfterMs），避免高频刷接口
     this._refreshCooldownUntil = new Map()
 
-    // 定期清理缓存（每10分钟）
-    setInterval(
-      () => {
-        this._decryptCache.cleanup()
-        const now = Date.now()
-        for (const [accountId, until] of this._refreshCooldownUntil.entries()) {
-          if (until <= now) {
-            this._refreshCooldownUntil.delete(accountId)
-          }
+    // 复用共享保险库定时器清理过期退避记录
+    registerVaultCleanupTask(() => {
+      const now = Date.now()
+      for (const [accountId, until] of this._refreshCooldownUntil.entries()) {
+        if (until <= now) {
+          this._refreshCooldownUntil.delete(accountId)
         }
-        logger.info('Claude decrypt cache cleanup completed', this._decryptCache.getStats())
-      },
-      10 * 60 * 1000,
-    ).unref?.()
+      }
+    })
   }
 
   // 创建Claude账户
@@ -279,7 +280,7 @@ class ClaudeAccountService {
 
   // 刷新Claude账户token
   async refreshAccountToken(accountId, options = {}) {
-    let lockAcquired = false
+    let lockToken = null
 
     try {
       const accountData = await redis.getClaudeAccount(accountId)
@@ -323,10 +324,10 @@ class ClaudeAccountService {
         }
       }
 
-      // 尝试获取分布式锁
-      lockAcquired = await tokenRefreshService.acquireRefreshLock(accountId, 'claude')
+      // 尝试获取分布式锁（返回本次独占 lockId）
+      lockToken = await tokenRefreshService.acquireRefreshLock(accountId, 'claude')
 
-      if (!lockAcquired) {
+      if (!lockToken) {
         // 如果无法获取锁，说明另一个进程正在刷新
         logger.info(`Token refresh already in progress for account: ${accountData.name} (${accountId})`)
         tokenRefreshLogger.logRefreshSkipped(accountId, accountData.name, 'claude', 'already_locked')
@@ -348,12 +349,42 @@ class ClaudeAccountService {
         throw new Error('Token refresh in progress by another process')
       }
 
+      // 锁内 Double-Check：重读最新 Redis 快照，避免并发协程重放已被轮换的单次 refresh_token
+      const lockedAccountData = (await redis.getClaudeAccount(accountId)) || accountData
+      const lockedExpiresAt = parseInt(lockedAccountData.expiresAt, 10) || 0
+      const lockedRefreshToken = this._decryptSensitiveData(lockedAccountData.refreshToken)
+      const nowInLock = Date.now()
+      const alreadyRefreshed =
+        options.force !== true &&
+        Boolean(lockedAccountData.accessToken) &&
+        ((lockedExpiresAt > prevExpiresAt && lockedExpiresAt > nowInLock + 60000) ||
+          (lockedRefreshToken && lockedRefreshToken !== refreshToken && lockedExpiresAt > nowInLock + 10000))
+
+      if (alreadyRefreshed) {
+        const freshAccessToken = this._decryptSensitiveData(lockedAccountData.accessToken)
+        logger.info(
+          `Skip token refresh for account ${lockedAccountData.name} (${accountId}): already refreshed by another worker`,
+        )
+        tokenRefreshLogger.logRefreshSkipped(accountId, lockedAccountData.name, 'claude', 'already_refreshed')
+        return {
+          success: true,
+          skipped: true,
+          reason: 'already_refreshed',
+          accessToken: freshAccessToken,
+          expiresAt: lockedAccountData.expiresAt,
+        }
+      }
+
+      if (!lockedRefreshToken) {
+        throw new Error('No refresh token available - manual token update required')
+      }
+
       // 记录开始刷新
-      tokenRefreshLogger.logRefreshStart(accountId, accountData.name, 'claude', 'manual_refresh')
-      logger.info(`Starting token refresh for account: ${accountData.name} (${accountId})`)
+      tokenRefreshLogger.logRefreshStart(accountId, lockedAccountData.name, 'claude', 'manual_refresh')
+      logger.info(`Starting token refresh for account: ${lockedAccountData.name} (${accountId})`)
 
       // 创建代理agent
-      const agent = this._createProxyAgent(accountData.proxy)
+      const agent = this._createProxyAgent(lockedAccountData.proxy)
 
       const axiosConfig = {
         headers: {
@@ -377,7 +408,7 @@ class ClaudeAccountService {
         this.claudeApiUrl,
         {
           grant_type: 'refresh_token',
-          refresh_token: refreshToken,
+          refresh_token: lockedRefreshToken,
           client_id: this.claudeOauthClientId,
         },
         axiosConfig,
@@ -395,6 +426,8 @@ class ClaudeAccountService {
         })
 
         const { access_token, refresh_token, expires_in } = response.data
+        // 写回前基于最新快照合入刷新字段，避免陈旧快照覆盖刷新期间并发修改的 schedulable/priority/rateLimitStatus
+        const latestAccountData = (await redis.getClaudeAccount(accountId)) || lockedAccountData
 
         // 检查是否有套餐信息
         if (response.data.subscription || response.data.plan || response.data.tier || response.data.account_type) {
@@ -409,31 +442,31 @@ class ClaudeAccountService {
           logger.info('Found subscription info in refresh response:', subscriptionInfo)
 
           // 将套餐信息存储在账户数据中
-          accountData.subscriptionInfo = JSON.stringify(subscriptionInfo)
+          latestAccountData.subscriptionInfo = JSON.stringify(subscriptionInfo)
         }
 
         // 更新账户数据
         const refreshNow = Date.now()
         const newExpiresAt = refreshNow + expires_in * 1000
-        accountData.accessToken = this._encryptSensitiveData(access_token)
-        accountData.refreshToken = this._encryptSensitiveData(refresh_token)
-        accountData.expiresAt = newExpiresAt.toString()
-        accountData.lastRefreshAt = new Date(refreshNow).toISOString()
-        accountData.status = 'active'
-        accountData.errorMessage = ''
+        latestAccountData.accessToken = this._encryptSensitiveData(access_token)
+        latestAccountData.refreshToken = this._encryptSensitiveData(refresh_token)
+        latestAccountData.expiresAt = newExpiresAt.toString()
+        latestAccountData.lastRefreshAt = new Date(refreshNow).toISOString()
+        latestAccountData.status = 'active'
+        latestAccountData.errorMessage = ''
 
-        await redis.setClaudeAccount(accountId, accountData)
+        await redis.setClaudeAccount(accountId, latestAccountData)
 
         // 若刷新后 expiresAt 未延长或仍落在提前刷新窗口内（如临近会话上限），按剩余有效期比例退避
         const remainingMs = newExpiresAt - refreshNow
         const leadMs = 60000
-        if ((prevExpiresAt > 0 && newExpiresAt <= prevExpiresAt) || remainingMs <= leadMs) {
+        if ((lockedExpiresAt > 0 && newExpiresAt <= lockedExpiresAt) || remainingMs <= leadMs) {
           const cooldownMs = this._computeIneffectiveRefreshCooldownMs(remainingMs, leadMs)
           if (cooldownMs > 0) {
             this._refreshCooldownUntil.set(accountId, refreshNow + cooldownMs)
             logger.warn(
               `Token refresh did not extend expiresAt for account ${accountId} ` +
-                `(prev=${prevExpiresAt}, next=${newExpiresAt}, remainingMs=${remainingMs}), ` +
+                `(prev=${lockedExpiresAt}, next=${newExpiresAt}, remainingMs=${remainingMs}), ` +
                 `backing off proactive refresh for ${cooldownMs}ms`,
             )
           }
@@ -443,7 +476,7 @@ class ClaudeAccountService {
 
         // 刷新成功后，如果有 user:profile 权限，尝试获取账号 profile 信息
         // 检查账户的 scopes 是否包含 user:profile（标准 OAuth 有，Setup Token 没有）
-        const hasProfileScope = accountData.scopes && accountData.scopes.includes('user:profile')
+        const hasProfileScope = latestAccountData.scopes && latestAccountData.scopes.includes('user:profile')
 
         if (hasProfileScope) {
           try {
@@ -456,21 +489,21 @@ class ClaudeAccountService {
         }
 
         // 记录刷新成功
-        tokenRefreshLogger.logRefreshSuccess(accountId, accountData.name, 'claude', {
+        tokenRefreshLogger.logRefreshSuccess(accountId, latestAccountData.name, 'claude', {
           accessToken: access_token,
           refreshToken: refresh_token,
-          expiresAt: accountData.expiresAt,
-          scopes: accountData.scopes,
+          expiresAt: latestAccountData.expiresAt,
+          scopes: latestAccountData.scopes,
         })
 
         logger.success(
-          ` Refreshed token for account: ${accountData.name} (${accountId}) - Access Token: ${maskToken(access_token)}`,
+          ` Refreshed token for account: ${latestAccountData.name} (${accountId}) - Access Token: ${maskToken(access_token)}`,
         )
 
         return {
           success: true,
           accessToken: access_token,
-          expiresAt: accountData.expiresAt,
+          expiresAt: latestAccountData.expiresAt,
         }
       } else {
         throw new Error(`Token refresh failed with status: ${response.status}`)
@@ -523,9 +556,9 @@ class ClaudeAccountService {
 
       throw error
     } finally {
-      // 释放锁
-      if (lockAcquired) {
-        await tokenRefreshService.releaseRefreshLock(accountId, 'claude')
+      // Owner-CAS 释放本次持有的锁
+      if (lockToken) {
+        await tokenRefreshService.releaseRefreshLock(accountId, 'claude', lockToken)
       }
     }
   }
@@ -1072,18 +1105,10 @@ class ClaudeAccountService {
    * @returns {boolean} - true: 已过期, false: 未过期
    */
   isSubscriptionExpired(account) {
-    if (!account.subscriptionExpiresAt) {
-      return false // 未设置过期时间，视为永不过期
-    }
-
-    const expiryDate = new Date(account.subscriptionExpiresAt)
-    const now = new Date()
-
-    if (expiryDate <= now) {
+    if (checkSubscriptionExpired(account)) {
       logger.debug(`Account ${account.name} (${account.id}) expired at ${account.subscriptionExpiresAt}`)
       return true
     }
-
     return false
   }
 
@@ -1367,17 +1392,8 @@ class ClaudeAccountService {
     if (!data) {
       return ''
     }
-
     try {
-      const key = this._generateEncryptionKey()
-      const iv = crypto.randomBytes(16)
-
-      const cipher = crypto.createCipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-      let encrypted = cipher.update(data, 'utf8', 'hex')
-      encrypted += cipher.final('hex')
-
-      // 将IV和加密数据一起返回，用:分隔
-      return `${iv.toString('hex')}:${encrypted}`
+      return this._encryptor.encrypt(data)
     } catch (error) {
       logger.error('Encryption error:', error)
       return data
@@ -1386,64 +1402,7 @@ class ClaudeAccountService {
 
   // 解密敏感数据
   _decryptSensitiveData(encryptedData) {
-    if (!encryptedData) {
-      return ''
-    }
-
-    // 检查缓存（密文含随机 IV，直接作为键，跳过每次热路径 SHA-256）
-    const cacheKey = encryptedData
-    const cached = this._decryptCache.get(cacheKey)
-    if (cached !== undefined) {
-      return cached
-    }
-
-    try {
-      let decrypted = ''
-
-      // 检查是否是新格式（包含IV）
-      if (encryptedData.includes(':')) {
-        // 新格式：iv:encryptedData
-        const parts = encryptedData.split(':')
-        if (parts.length === 2) {
-          const key = this._generateEncryptionKey()
-          const iv = Buffer.from(parts[0], 'hex')
-          const encrypted = parts[1]
-
-          const decipher = crypto.createDecipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-          decrypted = decipher.update(encrypted, 'hex', 'utf8')
-          decrypted += decipher.final('utf8')
-
-          // 存入缓存（5分钟过期）
-          this._decryptCache.set(cacheKey, decrypted, 5 * 60 * 1000)
-
-          // 定期打印缓存统计
-          if ((this._decryptCache.hits + this._decryptCache.misses) % 1000 === 0) {
-            this._decryptCache.printStats()
-          }
-
-          return decrypted
-        }
-      }
-
-      // 旧格式（无 iv: 前缀）：兼容历史上 createCipher('aes-256-cbc', password) 写出的密文。
-      // Node 22+ 已移除 createDecipher，这里用 EVP_BytesToKey(MD5) + createDecipheriv 复现旧行为，
-      // 否则存量无冒号密文解密失败会原样当 token 发出。
-      try {
-        decrypted = this._decryptLegacyCreateCipherFormat(encryptedData)
-
-        // 旧格式也存入缓存
-        this._decryptCache.set(cacheKey, decrypted, 5 * 60 * 1000)
-
-        return decrypted
-      } catch (oldError) {
-        // 如果旧方式也失败，返回原数据
-        logger.warn('Could not decrypt data, returning as-is:', oldError.message)
-        return encryptedData
-      }
-    } catch (error) {
-      logger.error('Decryption error:', error)
-      return encryptedData
-    }
+    return this._encryptor.decrypt(encryptedData)
   }
 
   // 旧 createCipher/createDecipher 的密钥派生：OpenSSL EVP_BytesToKey(password, empty salt, MD5)
@@ -1473,16 +1432,7 @@ class ClaudeAccountService {
 
   // 生成加密密钥（辅助方法）
   _generateEncryptionKey() {
-    // 性能优化：缓存密钥派生结果，避免重复的 CPU 密集计算
-    // scryptSync 是故意设计为慢速的密钥派生函数（防暴力破解）
-    // 但在高并发场景下，每次都重新计算会导致 CPU 100% 占用
-    if (!this._encryptionKeyCache) {
-      // 只在第一次调用时计算，后续使用缓存
-      // 输入参数固定时派生结果不变，数据兼容
-      this._encryptionKeyCache = crypto.scryptSync(config.security.encryptionKey, this.ENCRYPTION_SALT, 32)
-      logger.info('Encryption key derived and cached for performance optimization')
-    }
-    return this._encryptionKeyCache
+    return this._encryptor.getKey()
   }
 
   // 掩码邮箱地址
@@ -1637,218 +1587,29 @@ class ClaudeAccountService {
     }
   }
 
-  // 按模型家族存储的限流字段名（沿用既有 opus/fable 字段名，向后兼容旧数据）
+  // 按模型家族存储的限流字段名（委托至 account_claude_rate_limit_service.js）
   _modelRateLimitFields(family) {
-    return {
-      atField: `${family}RateLimitedAt`,
-      endField: `${family}RateLimitEndAt`,
-    }
+    return modelRateLimitFields(family)
   }
 
-  // 标记账号在某个模型家族上的限流（仅影响该模型路由，不停用整个账号）
   async markAccountModelRateLimited(accountId, family, rateLimitResetTimestamp = null) {
-    try {
-      const accountData = await redis.getClaudeAccount(accountId)
-      if (!accountData || Object.keys(accountData).length === 0) {
-        throw new Error('Account not found')
-      }
-
-      // disableAutoProtection 检查：跳过 Opus 限流标记，仅记录错误历史
-      if (accountData.disableAutoProtection === true || accountData.disableAutoProtection === 'true') {
-        logger.info(
-          ` Account ${accountData.name} (${accountId}) has auto-protection disabled, skipping Opus rate limit marking`,
-        )
-        // 详细错误历史由 relay 层 markTempUnavailable 写入，此处只跳过自动暂停
-        return { success: true, skipped: true }
-      }
-
-      const { atField, endField } = this._modelRateLimitFields(family)
-      const updatedAccountData = { ...accountData }
-      updatedAccountData[atField] = new Date().toISOString()
-
-      if (rateLimitResetTimestamp) {
-        const resetTime = new Date(rateLimitResetTimestamp * 1000)
-        updatedAccountData[endField] = resetTime.toISOString()
-        logger.warn(
-          ` Account ${accountData.name} (${accountId}) reached ${family} model cap, resets at ${resetTime.toISOString()}`,
-        )
-      } else {
-        // 如果缺少准确时间戳，保留现有值但记录警告，便于后续人工干预
-        logger.warn(`Account ${accountData.name} (${accountId}) reported ${family} limit without reset timestamp`)
-      }
-
-      await redis.setClaudeAccount(accountId, updatedAccountData)
-      return { success: true }
-    } catch (error) {
-      logger.error(`Failed to mark ${family} rate limit for account: ${accountId}`, error)
-      throw error
-    }
+    return markModelRateLimited(accountId, family, rateLimitResetTimestamp)
   }
 
-  // 清除账号在某个模型家族上的限流状态
   async clearAccountModelRateLimit(accountId, family) {
-    try {
-      const accountData = await redis.getClaudeAccount(accountId)
-      if (!accountData || Object.keys(accountData).length === 0) {
-        return { success: true }
-      }
-
-      const { atField, endField } = this._modelRateLimitFields(family)
-      const updatedAccountData = { ...accountData }
-      delete updatedAccountData[atField]
-      delete updatedAccountData[endField]
-
-      await redis.setClaudeAccount(accountId, updatedAccountData)
-
-      const redisKey = RedisKeys.accounts.claude(accountId)
-      if (redis.client && typeof redis.client.hdel === 'function') {
-        await redis.client.hdel(redisKey, atField, endField)
-      }
-
-      logger.info(`Cleared ${family} rate limit state for account ${accountId}`)
-      return { success: true }
-    } catch (error) {
-      logger.error(`Failed to clear ${family} rate limit for account: ${accountId}`, error)
-      throw error
-    }
+    return clearModelRateLimit(accountId, family)
   }
 
-  // 获取账号在某个模型家族上的限流信息（自动清理过期状态）
   async getAccountModelRateLimitInfo(accountId, family, accountData = null) {
-    try {
-      const { atField, endField } = this._modelRateLimitFields(family)
-      const data = accountData || (await redis.getClaudeAccount(accountId))
-      if (!data || Object.keys(data).length === 0 || !data[endField]) {
-        return { isRateLimited: false, rateLimitedAt: null, resetAt: null, minutesRemaining: 0 }
-      }
-
-      const resetAtMs = Date.parse(data[endField])
-      if (Number.isNaN(resetAtMs)) {
-        return {
-          isRateLimited: false,
-          rateLimitedAt: data[atField] || null,
-          resetAt: null,
-          minutesRemaining: 0,
-        }
-      }
-
-      const nowMs = Date.now()
-      if (nowMs >= resetAtMs) {
-        // 自动清理过期标记，避免前端持续显示陈旧状态
-        await this.clearAccountModelRateLimit(accountId, family).catch(() => {})
-        return {
-          isRateLimited: false,
-          rateLimitedAt: data[atField] || null,
-          resetAt: data[endField],
-          minutesRemaining: 0,
-        }
-      }
-
-      return {
-        isRateLimited: true,
-        rateLimitedAt: data[atField] || null,
-        resetAt: data[endField],
-        minutesRemaining: Math.max(0, Math.ceil((resetAtMs - nowMs) / (1000 * 60))),
-      }
-    } catch (error) {
-      logger.error(`Failed to get ${family} rate limit info for account: ${accountId}`, error)
-      return { isRateLimited: false, rateLimitedAt: null, resetAt: null, minutesRemaining: 0 }
-    }
+    return getModelRateLimitInfo(accountId, family, accountData)
   }
 
-  // 检查账号在某个模型家族上是否处于限流状态（自动清理过期标记）
   async isAccountModelRateLimited(accountId, family, preloadedAccount = null) {
-    try {
-      const { endField } = this._modelRateLimitFields(family)
-      const accountData = preloadedAccount || (await redis.getClaudeAccount(accountId))
-      if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
-        return false
-      }
-
-      const resetTime = new Date(accountData[endField])
-      if (Number.isNaN(resetTime.getTime()) || new Date() >= resetTime) {
-        await this.clearAccountModelRateLimit(accountId, family)
-        return false
-      }
-
-      return true
-    } catch (error) {
-      logger.error(`Failed to check ${family} rate limit status for account: ${accountId}`, error)
-      return false
-    }
+    return isModelRateLimited(accountId, family, preloadedAccount)
   }
 
-  // 检查并清理已过期的模型家族限流标记
   async clearExpiredModelRateLimit(accountId, family) {
-    try {
-      const { endField } = this._modelRateLimitFields(family)
-      const accountData = await redis.getClaudeAccount(accountId)
-      if (!accountData || Object.keys(accountData).length === 0 || !accountData[endField]) {
-        return { success: true }
-      }
-
-      const resetTime = new Date(accountData[endField])
-      if (Number.isNaN(resetTime.getTime()) || new Date() >= resetTime) {
-        await this.clearAccountModelRateLimit(accountId, family)
-      }
-
-      return { success: true }
-    } catch (error) {
-      logger.error(`Failed to clear expired ${family} rate limit for account: ${accountId}`, error)
-      throw error
-    }
-  }
-
-  // ---- 以下为按模型家族限流的兼容封装：保持既有调用方与 Redis 字段名不变 ----
-
-  // 标记账号的 Opus 限流状态（不影响其他模型调度）
-  async markAccountOpusRateLimited(accountId, rateLimitResetTimestamp = null) {
-    return this.markAccountModelRateLimited(accountId, 'opus', rateLimitResetTimestamp)
-  }
-
-  // 清除账号的 Opus 限流状态
-  async clearAccountOpusRateLimit(accountId) {
-    return this.clearAccountModelRateLimit(accountId, 'opus')
-  }
-
-  // 获取账号 Opus 限流信息（自动清理过期状态）
-  async getAccountOpusRateLimitInfo(accountId, accountData = null) {
-    return this.getAccountModelRateLimitInfo(accountId, 'opus', accountData)
-  }
-
-  // 检查账号是否处于 Opus 限流状态（自动清理过期标记）
-  async isAccountOpusRateLimited(accountId) {
-    return this.isAccountModelRateLimited(accountId, 'opus')
-  }
-
-  // 检查并清理已过期的 Opus 限流标记
-  async clearExpiredOpusRateLimit(accountId) {
-    return this.clearExpiredModelRateLimit(accountId, 'opus')
-  }
-
-  // 标记账号的 Fable 限流状态（不影响其他模型调度）
-  async markAccountFableRateLimited(accountId, rateLimitResetTimestamp = null) {
-    return this.markAccountModelRateLimited(accountId, 'fable', rateLimitResetTimestamp)
-  }
-
-  // 清除账号的 Fable 限流状态
-  async clearAccountFableRateLimit(accountId) {
-    return this.clearAccountModelRateLimit(accountId, 'fable')
-  }
-
-  // 获取账号 Fable 限流信息（自动清理过期状态）
-  async getAccountFableRateLimitInfo(accountId, accountData = null) {
-    return this.getAccountModelRateLimitInfo(accountId, 'fable', accountData)
-  }
-
-  // 检查账号是否处于 Fable 限流状态（自动清理过期标记）
-  async isAccountFableRateLimited(accountId) {
-    return this.isAccountModelRateLimited(accountId, 'fable')
-  }
-
-  // 检查并清理已过期的 Fable 限流标记
-  async clearExpiredFableRateLimit(accountId) {
-    return this.clearExpiredModelRateLimit(accountId, 'fable')
+    return clearExpiredModelLimit(accountId, family)
   }
 
   // 移除账号的限流状态
@@ -3561,17 +3322,8 @@ class ClaudeAccountService {
    * @returns {object|null} 解析结果
    */
   _safeParseJson(value) {
-    if (!value || typeof value !== 'string') {
-      return null
-    }
-
-    try {
-      const parsed = JSON.parse(value)
-      return parsed && typeof parsed === 'object' ? parsed : null
-    } catch (error) {
-      logger.warn('解析扩展信息失败，已忽略：', error.message)
-      return null
-    }
+    const parsed = safeParseJson(value, null)
+    return parsed && typeof parsed === 'object' ? parsed : null
   }
 
   _safeParseAccountFieldJson(value, fieldName, accountId = '') {

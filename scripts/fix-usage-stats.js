@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { redis } from '../src/infra/redis.js'
 import { logger } from '../src/common/logger.js'
+import { scanClientKeys } from './lib/script_helpers.js'
 
 /**
  * 数据迁移脚本：修复历史使用统计数据
@@ -30,18 +31,7 @@ const HELP_TEXT = `修复历史使用统计数据的 allTokens 一致性
   -h, --help  显示帮助信息
 `
 
-const scanKeys = async (client, pattern) => {
-  let cursor = '0'
-  const keys = []
-  do {
-    const [nextCursor, batch] = await client.scan(cursor, 'MATCH', pattern, 'COUNT', SCAN_COUNT)
-    cursor = nextCursor
-    if (Array.isArray(batch) && batch.length > 0) {
-      keys.push(...batch)
-    }
-  } while (cursor !== '0')
-  return keys
-}
+const scanKeys = (client, pattern) => scanClientKeys(client, pattern, SCAN_COUNT)
 
 async function fixUsageStats() {
   if (showHelp) {

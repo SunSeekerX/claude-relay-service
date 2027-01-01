@@ -1,3 +1,5 @@
+export const DAY_MS = 24 * 60 * 60 * 1000
+
 export const getDateInTimezone = (date = new Date(), offset = 8) => {
   const offsetMs = offset * 3600000
   return new Date(date.getTime() + offsetMs)
@@ -16,16 +18,11 @@ export const getHourInTimezone = (date = new Date(), offset = 8) => {
 }
 
 export const getWeekStringInTimezone = (date = new Date(), offset = 8) => {
-  const tzDate = getDateInTimezone(date, offset)
-  const year = tzDate.getUTCFullYear()
-  const dateObj = new Date(tzDate)
-  const dayOfWeek = dateObj.getUTCDay() || 7
-  const firstThursday = new Date(dateObj)
-  firstThursday.setUTCDate(dateObj.getUTCDate() + 4 - dayOfWeek)
-
-  const yearStart = new Date(firstThursday.getUTCFullYear(), 0, 1)
-  const weekNumber = Math.ceil(((firstThursday - yearStart) / 86400000 + 1) / 7)
-
+  const thursday = getDateInTimezone(date, offset)
+  thursday.setUTCHours(0, 0, 0, 0)
+  thursday.setUTCDate(thursday.getUTCDate() + 4 - (thursday.getUTCDay() || 7))
+  const year = thursday.getUTCFullYear()
+  const weekNumber = 1 + Math.floor((thursday.getTime() - Date.UTC(year, 0, 1)) / (7 * DAY_MS))
   return `${year}-W${String(weekNumber).padStart(2, '0')}`
 }
 

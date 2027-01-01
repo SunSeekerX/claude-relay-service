@@ -8,7 +8,6 @@ import { getRateLimitModelFamily } from './relay_model_helper.js'
 import { isAutoProtectionDisabled, getMappedModelName } from '../../common/common_helper.js'
 import { isAccountModelInRange } from '../account/account_model_policy.js'
 import { isModelAllowed } from './relay_model_access.js'
-import { modelInterfaceSupport } from './relay_model_capabilities.js'
 import { modelService } from '../pricing/pricing_model_service.js'
 import {
   getAccountModelSnapshot,
@@ -626,6 +625,26 @@ export const routeModelSupport = async (route, target, keyData, format) => {
     isModelAllowed(keyData, accountMappedModel(entry, model)) &&
     (!target?.group || isModelAllowedByGroup(target.group, accountMappedModel(entry, model)))
   return { supportsModel: allowed, accountMappedModel, providerSupportsModel }
+}
+
+const modelInterfaceSupport = (model, format) => {
+  const name = model.toLowerCase().replace(/^models\//, '')
+  if (
+    /^(?:text-embedding|embedding|whisper|tts-|dall-e|gpt-image|sora|omni-moderation|text-moderation|gemini-embedding|imagen|veo-|grok-imagine|grok-.*(?:image|video))/.test(
+      name,
+    ) ||
+    /(?:^|[-_])(?:realtime|transcribe|tts)(?:[-_]|$)/.test(name)
+  ) {
+    return 'unsupported'
+  }
+  if (format === 'gemini-generate') {
+    return /^(?:gemini-|claude-)/.test(name) ? 'supported' : 'unknown'
+  }
+  return /^(?:(?:(?:us|eu|apac|global)\.)?anthropic\.)?(?:claude-|gemini-|gpt-|chatgpt-|codex-|o[134](?:-|$)|grok-|composer)/.test(
+    name,
+  )
+    ? 'supported'
+    : 'unknown'
 }
 
 export const getRouteModelDetails = async (

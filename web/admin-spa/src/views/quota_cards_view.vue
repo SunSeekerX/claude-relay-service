@@ -1180,6 +1180,7 @@ import ModalTransition from '@/components/common/modal_transition.vue'
 
 import * as httpApis from '@/libs/http_apis'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
+import { useConfirmModal } from '@/libs/use_confirm'
 import { showToast, copyText, formatDate, calcViewportBottomReserve } from '@/libs/tools'
 
 const loading = ref(false)
@@ -1202,15 +1203,13 @@ const redeemLocksBadgeCount = computed(
   () => redeemLocks.value.filter((row) => row.locked).length
 )
 const showResultModal = ref(false)
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal,
+  handleCancelModal
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 const createdCards = ref([])
 const showRevokeModal = ref(false)
 const revokeReason = ref('')
@@ -1345,28 +1344,6 @@ const cardCodeExample = computed(() => {
     : ''
   return prefix ? `${prefix}_A2B3_C4D5_E6F7` : 'A2B3_C4D5_E6F7'
 })
-
-const showConfirm = (
-  title,
-  message,
-  confirmText = '确认',
-  cancelText = '取消',
-  type = 'primary'
-) => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-const handleConfirmModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(true)
-}
-const handleCancelModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(false)
-}
 
 // 加载卡片列表 + 统计
 const loadCards = async () => {

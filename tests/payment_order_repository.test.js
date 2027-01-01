@@ -1,5 +1,5 @@
-import { orderRepository } from '../src/modules/payment/payment_order_repository.js'
-// 测 orderRepository.pendingStats 的日期过滤 + countActiveByProviderInstance（iterateOrderFields 路径）
+import { jest } from '@jest/globals'
+// 测 orderRepository.pendingStats 的日期过滤 + countActiveByProviderInstance（iterateOrderFields 路径）+ providerConfigSnapshot 加密落盘与兼容明文读
 
 // getDateStringInTimezone 按 UTC 切日（单测只验过滤逻辑，不验时区换算）
 const mockRedis = {
@@ -10,11 +10,15 @@ const mockRedis = {
     hmget: jest.fn(),
     hget: jest.fn(),
     hgetall: jest.fn(),
-    pipeline: jest.fn()
+    pipeline: jest.fn(),
   },
-  getDateStringInTimezone: jest.fn((d) => d.toISOString().slice(0, 10))
+  getDateStringInTimezone: jest.fn((d) => d.toISOString().slice(0, 10)),
 }
-jest.mock('../src/infra/redis.js', () => mockRedis)
+jest.unstable_mockModule('../src/infra/redis.js', () => ({ redis: mockRedis }))
+
+const { orderRepository, encryptConfigSnapshot, decryptConfigSnapshot } = await import(
+  '../src/modules/payment/payment_order_repository.js'
+)
 
 
 beforeEach(() => {
@@ -109,5 +113,45 @@ describe('orderRepository.countActiveByProviderInstance - provider 引用守卫'
       includeCompleted: false
     })
     expect(count).toBe(1) // 仅 pending（completed 已自包含快照、不再冻结实例）
+  })
+})
+
+describe('providerConfigSnapshot AES-256-GCM 加密落盘与历史明文兼容读', () => {
+  test('写入时 AES-256-GCM 加密带 enc:v1: 前缀，不落明文私钥；withConfigSnapshot=true 正确解密，默认读剥离', async () => {
+    const secretConfig = { appId: 'wx123', apiV3Key: 'SUPER_SECRET_V3_KEY', privateKey: '-----BEGIN PRIVATE KEY-----' }
+    const hash = orderRepository._toHash({
+      id: 'o_enc_1',
+      status: 'completed',
+      payAmount: 99.5,
+      providerConfigSnapshot: secretConfig,
+    })
+
+    expect(hash.providerConfigSnapshot).toMatch(/^enc:v1:[a-f0-9]{24}:[a-f0-9]{32}:[a-f0-9]+$/)
+    expect(hash.providerConfigSnapshot).not.toContain('SUPER_SECRET_V3_KEY')
+    expect(hash.providerConfigSnapshot).not.toContain('PRIVATE KEY')
+
+    mockRedis.client.hgetall.mockResolvedValue(hash)
+    const publicOrder = await orderRepository.getById('o_enc_1')
+    expect(publicOrder.providerConfigSnapshot).toBeUndefined()
+
+    const internalOrder = await orderRepository.getById('o_enc_1', { withConfigSnapshot: true })
+    expect(internalOrder.providerConfigSnapshot).toEqual(secretConfig)
+  })
+
+  test('平滑兼容历史已存的明文 JSON 快照（老订单退款不中断）', async () => {
+    const legacyConfig = { appId: 'legacy_app', privateKey: 'LEGACY_PLAINTEXT_KEY' }
+    mockRedis.client.hgetall.mockResolvedValue({
+      id: 'o_legacy_1',
+      status: 'completed',
+      payAmount: '50',
+      providerConfigSnapshot: JSON.stringify(legacyConfig),
+    })
+
+    const publicOrder = await orderRepository.getById('o_legacy_1')
+    expect(publicOrder.providerConfigSnapshot).toBeUndefined()
+
+    const internalOrder = await orderRepository.getById('o_legacy_1', { withConfigSnapshot: true })
+    expect(internalOrder.providerConfigSnapshot).toEqual(legacyConfig)
+    expect(decryptConfigSnapshot(encryptConfigSnapshot(legacyConfig))).toEqual(legacyConfig)
   })
 })

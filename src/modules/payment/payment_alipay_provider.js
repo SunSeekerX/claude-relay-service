@@ -56,6 +56,9 @@ export class AlipayProvider extends BasePaymentProvider {
   }
 
   _verify(params, sign, publicKey) {
+    if (typeof publicKey !== 'string' || !publicKey.trim() || typeof sign !== 'string' || !sign) {
+      return false
+    }
     try {
       return crypto
         .createVerify('RSA-SHA256')
@@ -116,8 +119,12 @@ export class AlipayProvider extends BasePaymentProvider {
   }
 
   async verifyWebhook(rawBody, headers, config, query) {
+    if (!config || typeof config.alipayPublicKey !== 'string' || !config.alipayPublicKey.trim()) {
+      return { success: false }
+    }
     const data = this._parse(rawBody, query)
-    const verified = data.sign ? this._verify(data, data.sign, config.alipayPublicKey) : false
+    const verified =
+      typeof data.sign === 'string' && data.sign ? this._verify(data, data.sign, config.alipayPublicKey) : false
     const success = verified && (data.trade_status === 'TRADE_SUCCESS' || data.trade_status === 'TRADE_FINISHED')
     return {
       outTradeNo: data.out_trade_no,

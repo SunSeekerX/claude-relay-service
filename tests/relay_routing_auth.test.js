@@ -52,6 +52,7 @@ await jest.unstable_mockModule('../src/modules/account/account_group_service.js'
   },
 }))
 await jest.unstable_mockModule('../src/modules/account/account_group_policy.js', () => ({
+  groupCostInput: jest.fn(),
   collectExclusiveMemberIds: async () => new Set(),
   getGroupSchedulingSnapshot: async () => null,
   releaseGroupCostHolds: jest.fn(),

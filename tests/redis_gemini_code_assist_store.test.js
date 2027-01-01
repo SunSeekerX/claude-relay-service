@@ -1,5 +1,5 @@
 import { beforeEach, expect, jest, test } from '@jest/globals'
-import { attach } from '../src/infra/redis_gemini_code_assist_store.js'
+import { attach } from '../src/infra/redis_gemini_interactions_store.js'
 import { RedisKeys, TTL } from '../src/infra/redis_key.js'
 
 let redis

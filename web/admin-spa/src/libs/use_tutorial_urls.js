@@ -1,6 +1,6 @@
 import { computed } from 'vue'
 
-export function useTutorialUrls() {
+export const useTutorialUrls = () => {
   const getBaseUrlPrefix = () => {
     const customPrefix = import.meta.env.VITE_API_BASE_PREFIX
     if (customPrefix) {

@@ -40,7 +40,7 @@ router.post(
         throw badRequest('导出完整备份必须输入当前管理员密码')
       }
 
-      const adminData = await redis.getSession('admin_credentials')
+      const adminData = await redis.getAdminCredentials()
       if (!adminData || !adminData.passwordHash) {
         throw new Error('Administrator credentials not found')
       }

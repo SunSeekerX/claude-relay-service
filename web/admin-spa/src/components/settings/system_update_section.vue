@@ -500,7 +500,7 @@ import {
 } from '@/libs/http_apis'
 import { isOk } from '@/libs/http_envelope'
 import { formatLocalDateTime } from '@/libs/time'
-import { copyText, showToast } from '@/libs/tools'
+import { copyText, formatBytes, showToast } from '@/libs/tools'
 
 const props = defineProps({ active: { type: Boolean, default: true } })
 
@@ -596,13 +596,6 @@ const latestInstallableRelease = computed(() => {
   return first.hasBundle || first.installedLocally ? first : null
 })
 
-const formatBytes = (value) => {
-  const num = Number(value) || 0
-  if (num >= 1048576) return `${(num / 1048576).toFixed(1)} MiB`
-  if (num >= 1024) return `${Math.ceil(num / 1024)} KiB`
-  return `${num} B`
-}
-
 const compareSemver = (left, right) => {
   const a = String(left || '').replace(/^v/, '').split('.').map(Number)
   const b = String(right || '').replace(/^v/, '').split('.').map(Number)
@@ -687,7 +680,10 @@ const startHealthReconnect = (targetVersion, fromVersion) => {
   const probe = async () => {
     if (disposed) return
     try {
-      const resp = await fetch('/health', { cache: 'no-store' })
+      const resp = await fetch('/health', {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(3000)
+      })
       if (resp.ok) {
         const body = await resp.json()
         const liveVersion = String(body?.version || '').replace(/^v/, '')

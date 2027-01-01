@@ -608,27 +608,6 @@ export const getSimilarityCacheStats = () => ({
 
 /**
  * @param {unknown} value
- * @returns {string}
- */
-export const normalizeSystemText = (value) => {
-  if (typeof value !== 'string') {
-    return ''
-  }
-
-  const collapsed = collapseWhitespace(value)
-
-  for (let i = 0; i < compiledTemplates.length; i++) {
-    const tpl = compiledTemplates[i]
-    if (tpl.fullMatchRegex && tpl.fullMatchRegex.test(collapsed)) {
-      return tpl.normalizedTemplate
-    }
-  }
-
-  return normalizePrompt(collapsed)
-}
-
-/**
- * @param {unknown} value
  * @returns {{bestScore: number}}
  */
 export const bestSimilarity = (value) => {

@@ -1,41 +1,30 @@
 import { normalizeAccountApiKeyUpdate } from './account_api_key_update.js'
+import {
+  dailyQuotaRecoveryPatch,
+  isSubscriptionExpired as checkSubscriptionExpired,
+  shouldResetDailyQuota,
+} from './account_status_helper.js'
 import { readMappedAccountModelRange } from '../../common/compat_account_models.js'
 import { normalizeAccountModelRange } from './account_model_policy.js'
 import crypto from 'node:crypto'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
-import { config } from '../../../config/config.js'
-import { LRUCache } from '../../common/lru_cache.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
 import { getISOStringWithTimezone } from '../../common/date_helper.js'
 import { env } from '../../../config/env.js'
 import { getMappedModelName } from '../../common/common_helper.js'
+import { createEncryptor } from '../../common/account_crypto_vault.js'
 import { buildClaudeCliUserAgent } from '../relay/relay_claude_cli_version.js'
 
 class ClaudeConsoleAccountService {
   constructor() {
-    // 加密相关常量
-    this.ENCRYPTION_ALGORITHM = 'aes-256-cbc'
     this.ENCRYPTION_SALT = 'claude-console-salt'
-
-    // 性能优化：缓存派生的加密密钥，避免每次重复计算
-    // scryptSync 是 CPU 密集型操作，缓存可以减少 95%+ 的 CPU 密集型操作
-    this._encryptionKeyCache = null
-
-    // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(4096)
-
-    // 定期清理缓存（每10分钟）
-    setInterval(
-      () => {
-        this._decryptCache.cleanup()
-        logger.info('Claude Console decrypt cache cleanup completed', this._decryptCache.getStats())
-      },
-      10 * 60 * 1000,
-    ).unref?.()
+    this._encryptor = createEncryptor(this.ENCRYPTION_SALT, {
+      onDecryptError: (error) => logger.error('Decryption error:', error),
+    })
   }
 
   _getBlockedHandlingMinutes() {
@@ -402,6 +391,9 @@ class ClaudeConsoleAccountService {
       // 额度管理相关字段
       if (updates.dailyQuota !== undefined) {
         updatedData.dailyQuota = updates.dailyQuota.toString()
+        if (Number(updates.dailyQuota) === 0) {
+          Object.assign(updatedData, dailyQuotaRecoveryPatch({ ...existingAccount, ...updatedData }))
+        }
       }
       if (updates.quotaResetTime !== undefined) {
         updatedData.quotaResetTime = updates.quotaResetTime
@@ -696,16 +688,20 @@ class ClaudeConsoleAccountService {
       // 如果没有设置额度限制，不会超额
       const dailyQuota = parseFloat(account.dailyQuota || '0')
       if (isNaN(dailyQuota) || dailyQuota <= 0) {
+        // 旧版已取消限额但仍残留停用标记的账户，在下次调度时恢复。
+        if (dailyQuota === 0 && (account.quotaStoppedAt || account.status === 'quota_exceeded')) {
+          await this.resetDailyUsage(accountId)
+        }
         return false
       }
 
       // 如果账户没有被额度停用，检查当前使用情况
-      if (!account.quotaStoppedAt) {
+      if (!account.quotaStoppedAt && account.status !== 'quota_exceeded') {
         return false
       }
 
       // 检查是否应该重置额度（到了新的重置时间点）
-      if (this._shouldResetQuota(account)) {
+      if (shouldResetDailyQuota(account, redis.getDateInTimezone())) {
         await this.resetDailyUsage(accountId)
         return false
       }
@@ -716,28 +712,6 @@ class ClaudeConsoleAccountService {
       logger.error(`Failed to check quota exceeded status for Claude Console account: ${accountId}`, error)
       return false
     }
-  }
-
-  // 判断是否应该重置账户额度
-  _shouldResetQuota(account) {
-    // 与 Redis 统计一致：按配置时区判断“今天”与时间点
-    const tzNow = redis.getDateInTimezone(new Date())
-    const today = redis.getDateStringInTimezone(tzNow)
-
-    // 如果已经是今天重置过的，不需要重置
-    if (account.lastResetDate === today) {
-      return false
-    }
-
-    // 检查是否到了重置时间点（按配置时区的小时/分钟）
-    const resetTime = account.quotaResetTime || '00:00'
-    const [resetHour, resetMinute] = resetTime.split(':').map((n) => parseInt(n))
-
-    const currentHour = tzNow.getUTCHours()
-    const currentMinute = tzNow.getUTCMinutes()
-
-    // 如果当前时间已过重置时间且不是同一天重置的，应该重置
-    return currentHour > resetHour || (currentHour === resetHour && currentMinute >= resetMinute)
   }
 
   // 标记账号为未授权状态（401错误）
@@ -1112,16 +1086,8 @@ class ClaudeConsoleAccountService {
     if (!data) {
       return ''
     }
-
     try {
-      const key = this._generateEncryptionKey()
-      const iv = crypto.randomBytes(16)
-
-      const cipher = crypto.createCipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-      let encrypted = cipher.update(data, 'utf8', 'hex')
-      encrypted += cipher.final('hex')
-
-      return `${iv.toString('hex')}:${encrypted}`
+      return this._encryptor.encrypt(data)
     } catch (error) {
       logger.error('Encryption error:', error)
       return data
@@ -1130,60 +1096,12 @@ class ClaudeConsoleAccountService {
 
   // 解密敏感数据
   _decryptSensitiveData(encryptedData) {
-    if (!encryptedData) {
-      return ''
-    }
-
-    // 检查缓存（密文含随机 IV，直接作为键，跳过每次热路径 SHA-256）
-    const cacheKey = encryptedData
-    const cached = this._decryptCache.get(cacheKey)
-    if (cached !== undefined) {
-      return cached
-    }
-
-    try {
-      if (encryptedData.includes(':')) {
-        const parts = encryptedData.split(':')
-        if (parts.length === 2) {
-          const key = this._generateEncryptionKey()
-          const iv = Buffer.from(parts[0], 'hex')
-          const encrypted = parts[1]
-
-          const decipher = crypto.createDecipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-          let decrypted = decipher.update(encrypted, 'hex', 'utf8')
-          decrypted += decipher.final('utf8')
-
-          // 存入缓存（5分钟过期）
-          this._decryptCache.set(cacheKey, decrypted, 5 * 60 * 1000)
-
-          // 定期打印缓存统计
-          if ((this._decryptCache.hits + this._decryptCache.misses) % 1000 === 0) {
-            this._decryptCache.printStats()
-          }
-
-          return decrypted
-        }
-      }
-
-      return encryptedData
-    } catch (error) {
-      logger.error('Decryption error:', error)
-      return encryptedData
-    }
+    return this._encryptor.decrypt(encryptedData)
   }
 
   // 生成加密密钥
   _generateEncryptionKey() {
-    // 性能优化：缓存密钥派生结果，避免重复的 CPU 密集计算
-    // scryptSync 是故意设计为慢速的密钥派生函数（防暴力破解）
-    // 但在高并发场景下，每次都重新计算会导致 CPU 100% 占用
-    if (!this._encryptionKeyCache) {
-      // 只在第一次调用时计算，后续使用缓存
-      // 输入参数固定时派生结果不变，数据兼容
-      this._encryptionKeyCache = crypto.scryptSync(config.security.encryptionKey, this.ENCRYPTION_SALT, 32)
-      logger.info('Console encryption key derived and cached for performance optimization')
-    }
-    return this._encryptionKeyCache
+    return this._encryptor.getKey()
   }
 
   // 掩码API URL
@@ -1298,16 +1216,20 @@ class ClaudeConsoleAccountService {
         }
 
         // 超过额度，停止调度但保持账户状态正常
-        // 不修改 isActive 和 status，只用独立字段标记配额超限
+        // 直接写 Redis 避免经 updateAccount 清空 quotaAutoStopped / 丢弃 errorMessage
+        const now = new Date().toISOString()
         const updates = {
-          quotaStoppedAt: new Date().toISOString(),
+          quotaStoppedAt: now,
           errorMessage: `Daily quota exceeded: $${currentDailyCost.toFixed(2)} / $${dailyQuota.toFixed(2)}`,
-          schedulable: false, // 停止调度
-          // 使用独立的额度超限自动停止标记
-          quotaAutoStopped: 'true',
+          updatedAt: now,
+        }
+        // 仅在账号当前可调度时记录额度自动停用，保留人工停用状态
+        if (accountData.schedulable !== false && accountData.schedulable !== 'false') {
+          updates.schedulable = 'false'
+          updates.quotaAutoStopped = 'true'
         }
 
-        await this.updateAccount(accountId, updates)
+        await client.hset(accountKey, updates)
 
         logger.warn(
           ` Account ${accountId} exceeded daily quota: $${currentDailyCost.toFixed(2)} / $${dailyQuota.toFixed(2)}`,
@@ -1342,28 +1264,26 @@ class ClaudeConsoleAccountService {
         return
       }
 
+      const client = redis.getClientSafe()
+      const accountKey = RedisKeys.accounts.claudeConsole(accountId)
       const today = redis.getDateStringInTimezone()
       const updates = {
+        dailyUsage: '0',
         lastResetDate: today,
+        updatedAt: new Date().toISOString(),
       }
 
-      // 如果账户因配额超限被停用，恢复账户
-      // 新逻辑：不再依赖 isActive === false 和 status 判断
-      // 只要有 quotaStoppedAt 就说明是因配额超限被停止的
-      if (accountData.quotaStoppedAt) {
-        updates.errorMessage = ''
-        updates.quotaStoppedAt = ''
-
-        // 只恢复因额度超限而自动停止的账户
-        if (accountData.quotaAutoStopped === 'true') {
-          updates.schedulable = true
-          updates.quotaAutoStopped = ''
-        }
-
+      // 仅撤销日额度耗尽导致的自动停用，保留人工停用及其他错误阻断
+      if (
+        accountData.quotaStoppedAt ||
+        accountData.status === 'quota_exceeded' ||
+        accountData.quotaAutoStopped === 'true'
+      ) {
+        Object.assign(updates, dailyQuotaRecoveryPatch(accountData))
         logger.info(`Restored account ${accountId} after daily quota reset`)
       }
 
-      await this.updateAccount(accountId, updates)
+      await client.hset(accountKey, updates)
 
       logger.debug(`Reset daily usage for account ${accountId}`)
     } catch (error) {
@@ -1454,6 +1374,7 @@ class ClaudeConsoleAccountService {
         'overloadStatus',
         'blockedAt',
         'quotaStoppedAt',
+        'quotaAutoStopped',
       ]
 
       // 执行更新
@@ -1493,11 +1414,7 @@ class ClaudeConsoleAccountService {
    * @returns {boolean} - true: 已过期, false: 未过期
    */
   isSubscriptionExpired(account) {
-    if (!account.subscriptionExpiresAt) {
-      return false // 未设置视为永不过期
-    }
-    const expiryDate = new Date(account.subscriptionExpiresAt)
-    return expiryDate <= new Date()
+    return checkSubscriptionExpired(account)
   }
 
   // 标记账户的 count_tokens 端点不可用

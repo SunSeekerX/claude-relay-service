@@ -45,3 +45,27 @@ export const maskToken = (token, visiblePercent = 70) => {
 
   return `${front}${middle}${back}`
 }
+
+/**
+ * 对任意敏感值（Header/密钥/凭证）做定长前后脱敏
+ * @param {*} value - 待脱敏值
+ * @param {object} options
+ * @returns {*}
+ */
+export const maskSecret = (
+  value,
+  { minLength = 8, head = 4, tail = 4, ellipsis = '***', preserveNullish = false } = {},
+) => {
+  if (preserveNullish && (value === null || value === undefined)) {
+    return value
+  }
+  const text = String(value ?? '')
+  if (!text) {
+    return ''
+  }
+  if (text.length <= minLength) {
+    return '***'
+  }
+  const tailPart = tail > 0 ? text.slice(-tail) : ''
+  return `${text.slice(0, head)}${ellipsis}${tailPart}`
+}

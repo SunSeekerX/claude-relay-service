@@ -34,9 +34,9 @@ const ERROR_MATCHERS = [
   { pattern: /ETIMEDOUT|timeout/i, code: 'E008' },
   { pattern: /ECONNABORTED|aborted/i, code: 'E002' },
 
-  // 认证错误
-  { pattern: /unauthorized|invalid.*token|token.*invalid|invalid.*key/i, code: 'E003' },
+  // 认证错误（API Key 专用规则置于通用 invalid.*key 之前，避免 E013 被 E003 遮蔽）
   { pattern: /invalid.*api.*key|api.*key.*invalid/i, code: 'E013' },
+  { pattern: /unauthorized|invalid.*token|token.*invalid|invalid.*key/i, code: 'E003' },
   { pattern: /authentication|auth.*fail/i, code: 'E003' },
 
   // 权限错误
@@ -193,21 +193,6 @@ export const createSafeErrorResponse = (error, options = {}) => {
 }
 
 /**
- * 创建安全的 SSE 错误事件
- * @param {Error|string|object} error - 原始错误
- * @param {object} options - 选项
- * @returns {string} - SSE 格式的错误事件
- */
-export const createSafeSSEError = (error, options = {}) => {
-  const mapped = mapToErrorCode(error, options)
-  return `event: error\ndata: ${JSON.stringify({
-    error: mapped.message,
-    code: mapped.code,
-    timestamp: new Date().toISOString(),
-  })}\n\n`
-}
-
-/**
  * 获取安全的错误消息（用于替换 error.message）
  * @param {Error|string|object} error - 原始错误
  * @param {object} options - 选项
@@ -216,8 +201,6 @@ export const createSafeSSEError = (error, options = {}) => {
 export const getSafeMessage = (error, options = {}) => mapToErrorCode(error, options).message
 
 export const sanitizeUpstreamError = (errorData) => createSafeErrorResponse(errorData, { logOriginal: false })
-
-export const extractErrorMessage = (body) => extractOriginalMessage(body)
 
 export const isAccountDisabledError = (statusCode, body) => {
   if (statusCode !== 400) {

@@ -7,7 +7,7 @@ jest.unstable_mockModule('../src/infra/redis.js', () => ({
 jest.unstable_mockModule('../src/modules/webhook/webhook_notifier.js', () => ({
   webhookNotifier: { sendAccountAnomalyNotification: notify }
 }))
-const { recordAuthFailureAlert } = await import('../src/modules/relay/relay_auth_failure_alert.js')
+const { recordAuthFailureAlert } = await import('../src/modules/relay/relay_upstream_error_helper.js')
 
 beforeEach(() => {
   jest.clearAllMocks()

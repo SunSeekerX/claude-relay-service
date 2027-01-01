@@ -170,11 +170,6 @@ export const formatSignedMoney = (value) => {
   return num > 0 ? `+$${formatNumberTrimmed(num)}` : `-$${formatNumberTrimmed(Math.abs(num))}`
 }
 
-export const formatDeltaMoney = (value) => {
-  const signed = formatSignedMoney(value)
-  return signed ? `（${signed}）` : ''
-}
-
 export const formatExpiry = (value) => {
   if (!value) return '永不过期'
   return formatDateTime(value) || String(value)

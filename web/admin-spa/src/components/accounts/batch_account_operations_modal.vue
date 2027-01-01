@@ -404,6 +404,10 @@ import SegmentedTabs from '@/components/common/segmented_tabs.vue'
 import { createHttp } from '@/libs/http'
 import * as httpApis from '@/libs/http_apis'
 import { dataOf, isOk, msgOf } from '@/libs/http_envelope'
+import {
+  ACCOUNT_PLATFORM_LABELS as PLATFORM_LABELS,
+  GROUP_PLATFORM_LABELS
+} from '@/libs/platform_icons'
 import { APP_CONFIG, showToast } from '@/libs/tools'
 
 const CONCURRENCY_LIMIT = 3
@@ -481,31 +485,6 @@ const GROUP_ACTION_OPTIONS = [
     icon: 'i-lucide-folder-minus'
   }
 ]
-
-const PLATFORM_LABELS = {
-  claude: 'Claude OAuth',
-  'claude-oauth': 'Claude OAuth',
-  'claude-console': 'Claude Console',
-  bedrock: 'AWS Bedrock',
-  ccr: 'CCR Relay',
-  openai: 'OpenAI OAuth',
-  'openai-responses': 'OpenAI Responses',
-  azure_openai: 'Azure OpenAI',
-  'azure-openai': 'Azure OpenAI',
-  gemini: 'Gemini OAuth',
-  'gemini-api': 'Gemini API',
-  droid: 'Droid',
-  grok: 'Grok'
-}
-
-const GROUP_PLATFORM_LABELS = {
-  claude: 'Claude',
-  openai: 'OpenAI',
-  gemini: 'Gemini',
-  antigravity: 'Antigravity',
-  droid: 'Droid',
-  grok: 'Grok'
-}
 
 // 与 proxy_binding.vue 对齐：仅以下平台的 relay 已接入代理池解析
 const POOL_SUPPORTED_PLATFORMS = new Set([

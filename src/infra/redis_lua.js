@@ -1271,84 +1271,102 @@ end
     `,
   },
 
-  // === 账户分组 USD 额度 ===
+  // === 账户分组 USD 额度（并发有界预占 + 零宕机幽灵扣费） ===
   groupPolicy: {
-    // KEYS[1]=hold KEYS[2]=dailyCost KEYS[3]=weeklyCost KEYS[4]=monthlyCost
-    // ARGV: dLimit wLimit mLimit epsilon holdTtl day week month dTtl wTtl mTtl holdId
+    // KEYS[1]=holdHash KEYS[2]=monthlyCost KEYS[3..]=今天至本周一的日账（无周限只传今天）
+    // ARGV: dLimit wLimit mLimit epsilon holdTtlSec day week month dTtl wTtl mTtl holdId nowMs estHoldUsd weekStart
+    // 不提前 INCRBYFLOAT 实付计数器；仅在 holdHash 中按 holdId 记录带过期时间戳的并发预占，
+    // 进程宕机后到期自动惰性清理，绝不永久烧毁日/周/月预算，且允许同组多请求并发执行。
     acquire: `
 local holdKey = KEYS[1]
-local dCost = KEYS[2]
-local wCost = KEYS[3]
-local mCost = KEYS[4]
+local weekStart = ARGV[15]
 local dLimit = tonumber(ARGV[1]) or 0
 local wLimit = tonumber(ARGV[2]) or 0
 local mLimit = tonumber(ARGV[3]) or 0
 local epsilon = tonumber(ARGV[4]) or 0
-local holdTtl = tonumber(ARGV[5]) or 7200
+local holdTtl = tonumber(ARGV[5]) or 600
 local day = ARGV[6]
 local week = ARGV[7]
 local month = ARGV[8]
-local dTtl = tonumber(ARGV[9]) or 2851200
-local wTtl = tonumber(ARGV[10]) or 3456000
-local mTtl = tonumber(ARGV[11]) or 6048000
 local holdId = ARGV[12] or ''
-
-if redis.call('EXISTS', holdKey) == 1 then
-  return {0, 'busy'}
+local nowMs = tonumber(ARGV[13]) or 0
+local estHoldUsd = tonumber(ARGV[14]) or 0.05
+if estHoldUsd <= epsilon then
+  estHoldUsd = 0.05
 end
 
-local function reserved_of(costKey, limit)
+if dLimit <= 0 and wLimit <= 0 and mLimit <= 0 then
+  return {1, ''}
+end
+
+-- 兼容旧版单字符串 holdKey，避免滚动升级出现 WRONGTYPE
+local keyType = redis.call('TYPE', holdKey).ok
+if keyType ~= 'none' and keyType ~= 'hash' then
+  redis.call('DEL', holdKey)
+end
+
+local activeDaily, activeWeekly, activeMonthly = 0, 0, 0
+local entries = redis.call('HGETALL', holdKey)
+for i = 1, #entries, 2 do
+  local fid = entries[i]
+  local raw = entries[i + 1]
+  local parts = {}
+  for part in string.gmatch(raw, '[^|]+') do
+    parts[#parts + 1] = part
+  end
+  local amt = tonumber(parts[1]) or 0
+  local expMs = tonumber(parts[2]) or 0
+  local hDay = parts[3]
+  local hMonth = parts[5]
+  if expMs <= nowMs or amt <= epsilon then
+    redis.call('HDEL', holdKey, fid)
+  else
+    if hDay == day then activeDaily = activeDaily + amt end
+    if hDay and hDay >= weekStart and hDay <= day then activeWeekly = activeWeekly + amt end
+    if hMonth == month then activeMonthly = activeMonthly + amt end
+  end
+end
+
+local costs = redis.call('MGET', unpack(KEYS, 2))
+local weekly = 0
+for i = 2, #costs do
+  weekly = weekly + (tonumber(costs[i]) or 0)
+end
+
+local function check_axis(spent, limit, activeHold)
   if limit <= 0 then
     return 0
   end
-  local used = tonumber(redis.call('GET', costKey) or '0') or 0
-  if used + epsilon >= limit then
-    return -1
-  end
+  local used = spent + activeHold
   local remaining = limit - used
-  if remaining <= epsilon then
+  if remaining <= epsilon or estHoldUsd > remaining + epsilon then
     return -1
   end
   return remaining
 end
 
-local dRes = reserved_of(dCost, dLimit)
-if dRes < 0 then
+if check_axis(tonumber(costs[2]) or 0, dLimit, activeDaily) < 0 then
   return {0, 'daily'}
 end
-local wRes = reserved_of(wCost, wLimit)
-if wRes < 0 then
+if check_axis(weekly, wLimit, activeWeekly) < 0 then
   return {0, 'weekly'}
 end
-local mRes = reserved_of(mCost, mLimit)
-if mRes < 0 then
+if check_axis(tonumber(costs[1]) or 0, mLimit, activeMonthly) < 0 then
   return {0, 'monthly'}
 end
 
-if dRes == 0 and wRes == 0 and mRes == 0 then
-  return {1, ''}
-end
-
-if dRes > 0 then
-  redis.call('INCRBYFLOAT', dCost, dRes)
-  redis.call('EXPIRE', dCost, dTtl)
-end
-if wRes > 0 then
-  redis.call('INCRBYFLOAT', wCost, wRes)
-  redis.call('EXPIRE', wCost, wTtl)
-end
-if mRes > 0 then
-  redis.call('INCRBYFLOAT', mCost, mRes)
-  redis.call('EXPIRE', mCost, mTtl)
-end
-
-local payload = string.format('%.8f|%.8f|%.8f|%s|%s|%s|%s', dRes, wRes, mRes, day, week, month, holdId)
-redis.call('SET', holdKey, payload, 'EX', holdTtl)
+local reserved = estHoldUsd
+local expiresAtMs = nowMs + (holdTtl * 1000)
+local payload = string.format('%.8f|%d|%s|%s|%s|%s', reserved, expiresAtMs, day, week, month, holdId)
+redis.call('HSET', holdKey, holdId, payload)
+redis.call('EXPIRE', holdKey, holdTtl + 60)
 return {1, payload}
 `,
 
-    // KEYS[1]=hold
-    // ARGV: groupId actual epsilon dTtl wTtl mTtl fallbackDay fallbackWeek fallbackMonth costPrefix expectedHoldId
+    // KEYS[1]=holdHash
+    // ARGV: groupId actual epsilon dTtl wTtl mTtl fallbackDay fallbackWeek fallbackMonth costPrefix expectedHoldId nowMs
+    // 严格 Owner-CAS：仅当 expectedHoldId 非空时摘除对应预占字段，绝不删除他人活预占；
+    // 仅将真实消费 actual 计入日/周/月实付计数器。
     settle: `
 local holdKey = KEYS[1]
 local groupId = ARGV[1]
@@ -1362,92 +1380,47 @@ local week = ARGV[8]
 local month = ARGV[9]
 local expectedHoldId = ARGV[11] or ''
 
-local dRes, wRes, mRes = 0, 0, 0
-local payload = redis.call('GET', holdKey)
-if payload then
-  local parts = {}
-  for part in string.gmatch(payload, '[^|]+') do
-    parts[#parts + 1] = part
-  end
-  local storedHoldId = parts[7] or ''
-  if storedHoldId == '' or (expectedHoldId ~= '' and storedHoldId == expectedHoldId) then
-    redis.call('DEL', holdKey)
-    dRes = tonumber(parts[1]) or 0
-    wRes = tonumber(parts[2]) or 0
-    mRes = tonumber(parts[3]) or 0
-    if parts[4] then day = parts[4] end
-    if parts[5] then week = parts[5] end
-    if parts[6] then month = parts[6] end
+if expectedHoldId ~= '' and redis.call('TYPE', holdKey).ok == 'hash' then
+  local payload = redis.call('HGET', holdKey, expectedHoldId)
+  if payload then
+    redis.call('HDEL', holdKey, expectedHoldId)
+    local parts = {}
+    for part in string.gmatch(payload, '[^|]+') do
+      parts[#parts + 1] = part
+    end
+    if parts[3] then day = parts[3] end
+    if parts[4] then week = parts[4] end
+    if parts[5] then month = parts[5] end
   end
 end
 
-local function apply_axis(axis, reserved, period, ttl)
-  local costKey = ARGV[10] .. axis .. ':' .. groupId .. ':' .. period
-  local delta
-  if reserved > epsilon then
-    delta = actual - reserved
-  else
-    delta = actual
-  end
-  if delta > epsilon or delta < -epsilon then
-    redis.call('INCRBYFLOAT', costKey, delta)
+local function apply_axis(axis, period, ttl)
+  if actual > epsilon then
+    local costKey = ARGV[10] .. axis .. ':' .. groupId .. ':' .. period
+    redis.call('INCRBYFLOAT', costKey, actual)
     redis.call('EXPIRE', costKey, ttl)
   end
 end
 
-apply_axis('daily', dRes, day, dTtl)
-apply_axis('weekly', wRes, week, wTtl)
-apply_axis('monthly', mRes, month, mTtl)
+apply_axis('daily', day, dTtl)
+apply_axis('weekly', week, wTtl)
+apply_axis('monthly', month, mTtl)
 return 1
 `,
 
-    // KEYS[1]=hold  ARGV: groupId epsilon dTtl wTtl mTtl costPrefix expectedHoldId
+    // KEYS[1]=holdHash  ARGV: groupId epsilon dTtl wTtl mTtl costPrefix expectedHoldId nowMs
+    // 严格 Owner-CAS：expectedHoldId 为空或不存在时直接返回 0，绝不误删他人预占；
+    // 实付计数器从未被预扣，因此释放预占无需反向扣减，崩溃零残留。
     release: `
 local holdKey = KEYS[1]
-local groupId = ARGV[1]
-local epsilon = tonumber(ARGV[2]) or 0
-local dTtl = tonumber(ARGV[3]) or 2851200
-local wTtl = tonumber(ARGV[4]) or 3456000
-local mTtl = tonumber(ARGV[5]) or 6048000
 local expectedHoldId = ARGV[7] or ''
-
-local payload = redis.call('GET', holdKey)
-if not payload then
+if expectedHoldId == '' then
   return 0
 end
-
-local parts = {}
-for part in string.gmatch(payload, '[^|]+') do
-  parts[#parts + 1] = part
-end
-local storedHoldId = parts[7] or ''
-if storedHoldId ~= '' and storedHoldId ~= expectedHoldId then
+if redis.call('TYPE', holdKey).ok ~= 'hash' then
   return 0
 end
-redis.call('DEL', holdKey)
-
-local dRes = tonumber(parts[1]) or 0
-local wRes = tonumber(parts[2]) or 0
-local mRes = tonumber(parts[3]) or 0
-local day = parts[4]
-local week = parts[5]
-local month = parts[6]
-if not day or not week or not month then
-  return 0
-end
-
-local function refund(axis, reserved, period, ttl)
-  if reserved > epsilon then
-    local costKey = ARGV[6] .. axis .. ':' .. groupId .. ':' .. period
-    redis.call('INCRBYFLOAT', costKey, -reserved)
-    redis.call('EXPIRE', costKey, ttl)
-  end
-end
-
-refund('daily', dRes, day, dTtl)
-refund('weekly', wRes, week, wTtl)
-refund('monthly', mRes, month, mTtl)
-return 1
+return redis.call('HDEL', holdKey, expectedHoldId)
 `,
   },
 

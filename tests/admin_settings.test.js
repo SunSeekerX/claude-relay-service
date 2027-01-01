@@ -4,6 +4,7 @@ import request from 'supertest'
 
 const settings = new Map()
 const sessions = new Map()
+let adminCredentials = null
 const client = {
   get: jest.fn(async (key) => settings.get(key) ?? null),
   set: jest.fn(async (key, value) => {
@@ -13,11 +14,20 @@ const client = {
 }
 const redis = {
   getClientSafe: () => client,
+  getAdminCredentials: jest.fn(async () => (adminCredentials ? { ...adminCredentials } : null)),
+  setAdminCredentials: jest.fn(async (value) => {
+    adminCredentials = { ...value }
+  }),
   getSession: jest.fn(async (id) => ({ ...sessions.get(id) })),
   setSession: jest.fn(async (id, value) => {
     sessions.set(id, Object.fromEntries(Object.entries(value).map(([key, field]) => [key, String(field)])))
   }),
   deleteSession: jest.fn(async (id) => sessions.delete(id)),
+  clearAllAdminSessions: jest.fn(async () => {
+    const count = sessions.size
+    sessions.clear()
+    return count
+  }),
 }
 const logger = new Proxy({}, { get: () => jest.fn() })
 jest.unstable_mockModule('../src/infra/redis.js', () => ({ redis }))
@@ -52,7 +62,7 @@ const { attach: attachSystemStatsStore } = await import('../src/infra/redis_syst
 const app = express().use(express.json()).use('/admin', settingsRouter).use('/web', webRouter)
 app.get('/admin/protected', authenticateAdmin, (req, res) => res.json({ username: req.admin.username }))
 app.get('/users/protected', authenticateUserOrAdmin, (req, res) => res.json({ username: req.admin.username }))
-const token = 'fixture-admin-token-with-at-least-32-characters'
+const token = 'a'.repeat(64)
 const auth = (req, value = token) => req.set('Authorization', `Bearer ${value}`)
 const session = (overrides = {}) => ({
   username: 'fixture-admin',
@@ -72,7 +82,7 @@ beforeEach(() => {
   jest.clearAllMocks()
   settings.clear()
   sessions.clear()
-  sessions.set('admin_credentials', { username: 'fixture-admin', passwordHash: 'fixture-hash' })
+  adminCredentials = { username: 'fixture-admin', passwordHash: 'fixture-hash' }
   sessions.set(token, session())
 })
 
@@ -122,20 +132,21 @@ describe('admin settings persistence and authorization', () => {
     })
     expect(client.set).not.toHaveBeenCalled()
     const result = await login()
-    expect(result.expiresIn).toBe(config.security.adminSessionTimeout)
+    const expectedDefaultTtlSeconds = Math.max(60, Math.floor(config.security.adminSessionTimeout / 1000))
+    expect(result.expiresIn).toBe(expectedDefaultTtlSeconds * 1000)
     expect(sessions.get(result.token).sessionTimeoutSeconds).toBeUndefined()
     expect(redis.setSession).toHaveBeenLastCalledWith(
       result.token,
       expect.any(Object),
-      config.security.adminSessionTimeout,
+      expectedDefaultTtlSeconds,
     )
     await auth(request(app).get('/admin/protected'), result.token).expect(200)
-    expect(redis.setSession).toHaveBeenLastCalledWith(result.token, expect.any(Object), TTL.adminSession)
+    expect(redis.setSession).toHaveBeenLastCalledWith(result.token, expect.any(Object), expectedDefaultTtlSeconds)
     await auth(request(app).post('/web/auth/refresh'), result.token).expect(200)
     expect(redis.setSession).toHaveBeenLastCalledWith(
       result.token,
       expect.any(Object),
-      config.security.adminSessionTimeout,
+      expectedDefaultTtlSeconds,
     )
   })
 
@@ -270,9 +281,86 @@ describe('configured admin session lifetime', () => {
     expect(redis.setSession).toHaveBeenLastCalledWith(current.token, expect.any(Object), 3600)
   })
 
-  it('keeps the original 24-hour inactivity check for default sessions', async () => {
-    sessions.set(token, session({ lastActivity: new Date(Date.now() - 25 * 3600000).toISOString() }))
-    await auth(request(app).get('/admin/protected')).expect(401)
+  it('keeps the original 24-hour inactivity check for default sessions across all admin entrypoints', async () => {
+    for (const [method, path] of [
+      ['get', '/admin/protected'],
+      ['get', '/users/protected'],
+      ['get', '/web/auth/user'],
+      ['post', '/web/auth/refresh'],
+      ['post', '/web/auth/change-password'],
+    ]) {
+      sessions.set(token, session({ lastActivity: new Date(Date.now() - 25 * 3600000).toISOString() }))
+      await auth(request(app)[method](path))
+        .send({ currentPassword: 'fixture-password', newPassword: 'fixture-new-password' })
+        .expect(401)
+      expect(redis.deleteSession).toHaveBeenCalledWith(token)
+    }
+  })
+
+  it('rejects non-hex logout token such as admin_credentials and preserves credentials', async () => {
+    await auth(request(app).post('/web/auth/logout'), 'admin_credentials').expect(400)
+    expect(redis.deleteSession).not.toHaveBeenCalled()
+    expect(adminCredentials).toEqual({ username: 'fixture-admin', passwordHash: 'fixture-hash' })
+  })
+
+  it('enforces 64-hex session token format and isolates admin:credentials in redis_session_store', async () => {
+    const { attach: attachSessionStore } = await import('../src/infra/redis_session_store.js')
+    const hashes = new Map()
+    const ttls = new Map()
+    const fakeClient = {
+      hset: jest.fn(async (key, data) => {
+        hashes.set(key, { ...data })
+      }),
+      hgetall: jest.fn(async (key) => ({ ...(hashes.get(key) || {}) })),
+      del: jest.fn(async (...keys) => {
+        let count = 0
+        for (const k of keys) {
+          if (hashes.delete(k)) {
+            count += 1
+          }
+          ttls.delete(k)
+        }
+        return count
+      }),
+      expire: jest.fn(async (key, seconds) => {
+        ttls.set(key, seconds)
+      }),
+      persist: jest.fn(async (key) => {
+        ttls.delete(key)
+      }),
+    }
+    const store = {
+      client: fakeClient,
+      scanKeys: jest.fn(async () => [...hashes.keys()].filter((k) => k.startsWith('session:'))),
+    }
+    attachSessionStore(store)
+
+    // 历史 session:admin_credentials 兼容迁移至独立无 TTL 键 admin:credentials
+    hashes.set(RedisKeys.session.adminCredentialsLegacy, { username: 'legacy-admin', passwordHash: 'hash1' })
+    const migrated = await store.getAdminCredentials()
+    expect(migrated).toEqual({ username: 'legacy-admin', passwordHash: 'hash1' })
+    expect(hashes.has('admin:credentials')).toBe(true)
+    expect(hashes.has('session:admin_credentials')).toBe(false)
+    expect(ttls.has('admin:credentials')).toBe(false)
+
+    // 非 64 位十六进制会话令牌禁止读取/写入/删除，无法误删 admin_credentials
+    expect(await store.getSession('admin_credentials')).toEqual({})
+    expect(await store.deleteSession('admin_credentials')).toBe(0)
+    await expect(store.setSession('admin_credentials', { username: 'x' }, 60)).rejects.toThrow(
+      'Invalid admin session token format',
+    )
+
+    // clearAllAdminSessions 清空全部 session:* 会话但保留 admin:credentials
+    const s1 = '1'.repeat(64)
+    const s2 = '2'.repeat(64)
+    await store.setSession(s1, { username: 'legacy-admin', loginTime: new Date().toISOString() }, 3600)
+    await store.setSession(s2, { username: 'legacy-admin', loginTime: new Date().toISOString() }, 3600)
+    expect(ttls.get(`session:${s1}`)).toBe(3600)
+    const cleared = await store.clearAllAdminSessions()
+    expect(cleared).toBe(2)
+    expect(hashes.has(`session:${s1}`)).toBe(false)
+    expect(hashes.has(`session:${s2}`)).toBe(false)
+    expect(hashes.has('admin:credentials')).toBe(true)
   })
 
   it.each(['0', 'NaN', '31536001', null])('rejects malformed stored custom lifetime %s', async (seconds) => {

@@ -25,8 +25,21 @@ import { redis } from '../../infra/redis.js'
 import { ClaudeCodeValidator } from '../../common/validator_client_claude_code_validator.js'
 import { formatDateWithTimezone } from '../../common/date_helper.js'
 import * as requestIdentityService from './relay_request_identity_service.js'
-import { createClaudeTestPayload } from '../../common/test_payload_helper.js'
-import { testPromptConfigService } from './relay_test_prompt_config_service.js'
+import {
+  toPascalCaseToolName,
+  transformToolNamesInRequestBody,
+  restoreToolName,
+  restoreToolNamesInContentBlocks,
+  restoreToolNamesInResponseObject,
+  restoreToolNamesInResponseBody,
+  restoreToolNamesInStreamEvent,
+  createToolNameStripperStreamTransformer,
+} from './relay_claude_tool_name_codec.js'
+import {
+  createClaudeTestStreamTransformer,
+  testClaudeAccountConnection,
+  testClaudeAccountConnectionSync,
+} from './relay_claude_connection_tester.js'
 import { userMessageQueueService } from '../user/user_message_queue_service.js'
 import { createSseKeepalive, createStreamBackpressure, isStreamWritable } from '../../common/stream_helper.js'
 import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
@@ -351,12 +364,7 @@ class ClaudeRelayService {
   }
 
   _toPascalCaseToolName(name) {
-    const parts = name.split(/[_-]/).filter(Boolean)
-    if (parts.length === 0) {
-      return name
-    }
-    const pascal = parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase()).join('')
-    return `${pascal}_tool`
+    return toPascalCaseToolName(name)
   }
 
   _getToolNameSuffix() {
@@ -374,170 +382,34 @@ class ClaudeRelayService {
   }
 
   _transformToolNamesInRequestBody(body, options = {}) {
-    if (!body || typeof body !== 'object') {
-      return null
-    }
-
-    const useRandomized = options.useRandomizedToolNames === true
-    const forwardMap = new Map()
-    const reverseMap = new Map()
-
-    const transformName = (name) => {
-      if (typeof name !== 'string' || name.length === 0) {
-        return name
-      }
-      if (forwardMap.has(name)) {
-        return forwardMap.get(name)
-      }
-      const transformed = useRandomized ? this._toRandomizedToolName(name) : this._toPascalCaseToolName(name)
-      if (transformed !== name) {
-        forwardMap.set(name, transformed)
-        reverseMap.set(transformed, name)
-      }
-      return transformed
-    }
-
-    if (Array.isArray(body.tools)) {
-      body.tools.forEach((tool) => {
-        if (tool && typeof tool.name === 'string') {
-          tool.name = transformName(tool.name)
-        }
-      })
-    }
-
-    if (body.tool_choice && typeof body.tool_choice === 'object') {
-      if (typeof body.tool_choice.name === 'string') {
-        body.tool_choice.name = transformName(body.tool_choice.name)
-      }
-    }
-
-    if (Array.isArray(body.messages)) {
-      body.messages.forEach((message) => {
-        const content = message?.content
-        if (Array.isArray(content)) {
-          content.forEach((block) => {
-            if (block?.type === 'tool_use' && typeof block.name === 'string') {
-              block.name = transformName(block.name)
-            }
-          })
-        }
-      })
-    }
-
-    return reverseMap.size > 0 ? reverseMap : null
-  }
-
-  _restoreToolName(name, toolNameMap) {
-    if (!toolNameMap || toolNameMap.size === 0) {
-      return name
-    }
-    return toolNameMap.get(name) || name
-  }
-
-  _restoreToolNamesInContentBlocks(content, toolNameMap) {
-    if (!Array.isArray(content)) {
-      return
-    }
-
-    content.forEach((block) => {
-      if (block?.type === 'tool_use' && typeof block.name === 'string') {
-        block.name = this._restoreToolName(block.name, toolNameMap)
-      }
+    return transformToolNamesInRequestBody(body, {
+      ...options,
+      toRandomizedToolName: (name) => this._toRandomizedToolName(name),
     })
   }
 
+  _restoreToolName(name, toolNameMap) {
+    return restoreToolName(name, toolNameMap)
+  }
+
+  _restoreToolNamesInContentBlocks(content, toolNameMap) {
+    return restoreToolNamesInContentBlocks(content, toolNameMap)
+  }
+
   _restoreToolNamesInResponseObject(responseBody, toolNameMap) {
-    if (!responseBody || typeof responseBody !== 'object') {
-      return
-    }
-
-    if (Array.isArray(responseBody.content)) {
-      this._restoreToolNamesInContentBlocks(responseBody.content, toolNameMap)
-    }
-
-    if (responseBody.message && Array.isArray(responseBody.message.content)) {
-      this._restoreToolNamesInContentBlocks(responseBody.message.content, toolNameMap)
-    }
+    return restoreToolNamesInResponseObject(responseBody, toolNameMap)
   }
 
   _restoreToolNamesInResponseBody(responseBody, toolNameMap) {
-    if (!responseBody || !toolNameMap || toolNameMap.size === 0) {
-      return responseBody
-    }
-
-    if (typeof responseBody === 'string') {
-      try {
-        const parsed = JSON.parse(responseBody)
-        this._restoreToolNamesInResponseObject(parsed, toolNameMap)
-        return JSON.stringify(parsed)
-      } catch (error) {
-        return responseBody
-      }
-    }
-
-    if (typeof responseBody === 'object') {
-      this._restoreToolNamesInResponseObject(responseBody, toolNameMap)
-    }
-
-    return responseBody
+    return restoreToolNamesInResponseBody(responseBody, toolNameMap)
   }
 
   _restoreToolNamesInStreamEvent(event, toolNameMap) {
-    if (!event || typeof event !== 'object') {
-      return
-    }
-
-    if (event.content_block && event.content_block.type === 'tool_use') {
-      if (typeof event.content_block.name === 'string') {
-        event.content_block.name = this._restoreToolName(event.content_block.name, toolNameMap)
-      }
-    }
-
-    if (event.delta && event.delta.type === 'tool_use') {
-      if (typeof event.delta.name === 'string') {
-        event.delta.name = this._restoreToolName(event.delta.name, toolNameMap)
-      }
-    }
-
-    if (event.message && Array.isArray(event.message.content)) {
-      this._restoreToolNamesInContentBlocks(event.message.content, toolNameMap)
-    }
-
-    if (Array.isArray(event.content)) {
-      this._restoreToolNamesInContentBlocks(event.content, toolNameMap)
-    }
+    return restoreToolNamesInStreamEvent(event, toolNameMap)
   }
 
   _createToolNameStripperStreamTransformer(streamTransformer, toolNameMap) {
-    if (!toolNameMap || toolNameMap.size === 0) {
-      return streamTransformer
-    }
-
-    return (payload) => {
-      const transformed = streamTransformer ? streamTransformer(payload) : payload
-      if (!transformed || typeof transformed !== 'string') {
-        return transformed
-      }
-      // 快速跳过普通文本/思考 delta 块，仅在出现 tool_use / name 字段时解析还原工具名
-      if (!transformed.includes('"tool_use"') && !transformed.includes('"name"')) {
-        return transformed
-      }
-
-      const parser = new IncrementalSSEParser()
-      return parser
-        .feedFrames(transformed)
-        .concat(parser.finishFrames())
-        .map((frame) => {
-          const event = parseSSEEvent(frame)
-          if (event.type !== 'data') {
-            return frame
-          }
-          this._restoreToolNamesInStreamEvent(event.data, toolNameMap)
-          const fields = frame.split(/\r\n|\n|\r/).filter((line) => line && !line.startsWith('data:'))
-          return `${fields.join('\n')}${fields.length ? '\n' : ''}` + `data: ${JSON.stringify(event.data)}\n\n`
-        })
-        .join('')
-    }
+    return createToolNameStripperStreamTransformer(streamTransformer, toolNameMap)
   }
 
   // 转发请求到Claude API
@@ -677,7 +549,7 @@ class ClaudeRelayService {
       let account = await claudeAccountService.getAccount(accountId)
 
       if (isOpusModelRequest) {
-        await claudeAccountService.clearExpiredOpusRateLimit(accountId)
+        await claudeAccountService.clearExpiredModelRateLimit(accountId, 'opus')
         account = await claudeAccountService.getAccount(accountId)
       }
 
@@ -690,7 +562,7 @@ class ClaudeRelayService {
       let opusRateLimitActive = false
       let opusRateLimitEndAt = null
       if (isOpusModelRequest) {
-        opusRateLimitActive = await claudeAccountService.isAccountOpusRateLimited(accountId)
+        opusRateLimitActive = await claudeAccountService.isAccountModelRateLimited(accountId, 'opus')
         opusRateLimitEndAt = account?.opusRateLimitEndAt || null
       }
 
@@ -1512,14 +1384,6 @@ class ClaudeRelayService {
     }
   }
 
-  // no-op: official Claude supports cache_control.ttl (5m/1h)
-  _stripTtlFromCacheControl(_body) {}
-
-  // 兼容旧调用：改为软上限透传策略
-  _enforceCacheControlLimit(body) {
-    this._prepareOfficialCacheControl(body)
-  }
-
   async _getProxyAgent(accountId, account = null) {
     try {
       // 优先使用传入的 account 对象，避免重复查询
@@ -2041,7 +1905,7 @@ class ClaudeRelayService {
       let account = await claudeAccountService.getAccount(accountId)
 
       if (isOpusModelRequest) {
-        await claudeAccountService.clearExpiredOpusRateLimit(accountId)
+        await claudeAccountService.clearExpiredModelRateLimit(accountId, 'opus')
         account = await claudeAccountService.getAccount(accountId)
       }
 
@@ -2053,7 +1917,7 @@ class ClaudeRelayService {
 
       let opusRateLimitActive = false
       if (isOpusModelRequest) {
-        opusRateLimitActive = await claudeAccountService.isAccountOpusRateLimited(accountId)
+        opusRateLimitActive = await claudeAccountService.isAccountModelRateLimited(accountId, 'opus')
       }
 
       if (isOpusModelRequest && isDedicatedOfficialAccount && opusRateLimitActive) {
@@ -3329,27 +3193,6 @@ class ClaudeRelayService {
     }
   }
 
-  // 重试逻辑
-  async _retryRequest(requestFunc, maxRetries = 3) {
-    let lastError
-
-    for (let i = 0; i < maxRetries; i++) {
-      try {
-        return await requestFunc()
-      } catch (error) {
-        lastError = error
-
-        if (i < maxRetries - 1) {
-          const delay = Math.pow(2, i) * 1000 // 指数退避
-          logger.warn(`Retry ${i + 1}/${maxRetries} in ${delay}ms: ${error.message}`)
-          await new Promise((resolve) => setTimeout(resolve, delay))
-        }
-      }
-    }
-
-    throw lastError
-  }
-
   // 记录401未授权错误
   async recordUnauthorizedError(accountId) {
     try {
@@ -3489,61 +3332,7 @@ class ClaudeRelayService {
 
   // 创建测试用的流转换器，将 Claude API SSE 格式转换为前端期望的格式
   _createTestStreamTransformer() {
-    let testStartSent = false
-
-    return (rawData) => {
-      const lines = rawData.split('\n')
-      const outputLines = []
-
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) {
-          // 保留空行用于 SSE 分隔
-          if (line.trim() === '') {
-            outputLines.push('')
-          }
-          continue
-        }
-
-        const jsonStr = line.substring(6).trim()
-        if (!jsonStr || jsonStr === '[DONE]') {
-          continue
-        }
-
-        try {
-          const data = JSON.parse(jsonStr)
-
-          // 发送 test_start 事件（只在第一次 message_start 时发送）
-          if (data.type === 'message_start' && !testStartSent) {
-            testStartSent = true
-            outputLines.push(`data: ${JSON.stringify({ type: 'test_start' })}`)
-            outputLines.push('')
-          }
-
-          // 转换 content_block_delta 为 content
-          if (data.type === 'content_block_delta' && data.delta && data.delta.text) {
-            outputLines.push(`data: ${JSON.stringify({ type: 'content', text: data.delta.text })}`)
-            outputLines.push('')
-          }
-
-          // 转换 message_stop 为 test_complete
-          if (data.type === 'message_stop') {
-            outputLines.push(`data: ${JSON.stringify({ type: 'test_complete', success: true })}`)
-            outputLines.push('')
-          }
-
-          // 处理错误事件
-          if (data.type === 'error') {
-            const errorMsg = data.error?.message || data.message || '未知错误'
-            outputLines.push(`data: ${JSON.stringify({ type: 'error', error: errorMsg })}`)
-            outputLines.push('')
-          }
-        } catch {
-          // 忽略解析错误
-        }
-      }
-
-      return outputLines.length > 0 ? outputLines.join('\n') : null
-    }
+    return createClaudeTestStreamTransformer()
   }
 
   // 准备测试请求的公共逻辑（供 testAccountConnection 和 testAccountConnectionSync 共用）
@@ -3567,197 +3356,14 @@ class ClaudeRelayService {
     return { account, accessToken, proxyAgent }
   }
 
-  // 测试账号连接（供Admin API使用，直接复用 _makeClaudeStreamRequestWithUsageCapture）
+  // 测试账号连接（供Admin API使用，委托至独立连接测试模块）
   async testAccountConnection(accountId, responseStream, model = 'claude-sonnet-4-5-20250929', requestedPrompt) {
-    const prompt = await testPromptConfigService.resolvePrompt(requestedPrompt)
-    const testRequestBody = createClaudeTestPayload(model, { stream: true, prompt })
-
-    try {
-      const { account, accessToken, proxyAgent } = await this._prepareAccountForTest(accountId)
-
-      logger.info(`Testing Claude account connection: ${account.name} (${accountId})`)
-
-      // 设置响应头
-      if (!responseStream.headersSent) {
-        const existingConnection = responseStream.getHeader ? responseStream.getHeader('Connection') : null
-        responseStream.writeHead(200, {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          Connection: existingConnection || 'keep-alive',
-          'X-Accel-Buffering': 'no',
-        })
-      }
-
-      // 创建流转换器，将 Claude API 格式转换为前端测试页面期望的格式
-      const streamTransformer = this._createTestStreamTransformer()
-
-      // 测试走正式身份：注入 billing 并对齐默认 CLI UA
-      const testHeaders = {
-        'user-agent': buildClaudeCliUserAgent(),
-        'x-app': 'cli',
-      }
-      ensureAlignedBillingHeader(testRequestBody, {
-        userAgent: testHeaders['user-agent'],
-      })
-
-      // 直接复用现有的流式请求方法
-      await this._makeClaudeStreamRequestWithUsageCapture(
-        testRequestBody,
-        accessToken,
-        proxyAgent,
-        testHeaders,
-        responseStream,
-        null, // usageCallback - 测试不需要统计
-        accountId,
-        'claude-official', // accountType
-        null, // sessionHash - 测试不需要会话
-        streamTransformer, // 使用转换器将 Claude API 格式转为前端期望格式
-        { isRealClaudeCodeRequest: false }, // 伪装路径，走完整身份
-        false, // isDedicatedOfficialAccount
-      )
-
-      logger.info(`Test request completed for account: ${account.name}`)
-    } catch (error) {
-      logger.error(`Test account connection failed:`, error)
-      // 发送错误事件给前端
-      if (isStreamWritable(responseStream)) {
-        try {
-          const errorMsg = error.message || '测试失败'
-          responseStream.write(`data: ${JSON.stringify({ type: 'error', error: errorMsg })}\n\n`)
-        } catch {
-          // 忽略写入错误
-        }
-      }
-      throw error
-    }
+    return testClaudeAccountConnection(this, accountId, responseStream, model, requestedPrompt)
   }
 
-  // 非流式测试账号连接（供定时任务使用）
-  // 复用流式请求方法，收集结果后返回
+  // 非流式测试账号连接（供定时任务使用，委托至独立连接测试模块）
   async testAccountConnectionSync(accountId, model = 'claude-sonnet-4-5-20250929', requestedPrompt) {
-    const prompt = await testPromptConfigService.resolvePrompt(requestedPrompt)
-    const testRequestBody = createClaudeTestPayload(model, { stream: true, prompt })
-    const startTime = Date.now()
-
-    try {
-      // 使用公共方法准备测试所需的账户信息、token 和代理
-      const { account, accessToken, proxyAgent } = await this._prepareAccountForTest(accountId)
-
-      logger.info(`Testing Claude account connection (sync): ${account.name} (${accountId})`)
-
-      // 创建一个收集器来捕获流式响应
-      let responseText = ''
-      let capturedUsage = null
-      let capturedModel = model
-      let hasError = false
-      let errorMessage = ''
-
-      // 创建模拟的响应流对象
-      const mockResponseStream = {
-        headersSent: true, // 跳过设置响应头
-        write: (data) => {
-          // 解析 SSE 数据
-          if (typeof data === 'string' && data.startsWith('data: ')) {
-            try {
-              const jsonStr = data.replace('data: ', '').trim()
-              if (jsonStr && jsonStr !== '[DONE]') {
-                const parsed = JSON.parse(jsonStr)
-                // 提取文本内容
-                if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
-                  responseText += parsed.delta.text
-                }
-                // 提取 usage 信息
-                if (parsed.type === 'message_delta' && parsed.usage) {
-                  capturedUsage = parsed.usage
-                }
-                // 提取模型信息
-                if (parsed.type === 'message_start' && parsed.message?.model) {
-                  capturedModel = parsed.message.model
-                }
-                // 检测错误
-                if (parsed.type === 'error') {
-                  hasError = true
-                  errorMessage = parsed.error?.message || 'Unknown error'
-                }
-              }
-            } catch {
-              // 忽略解析错误
-            }
-          }
-          return true
-        },
-        end: () => {},
-        on: () => {},
-        once: () => {},
-        emit: () => {},
-        writable: true,
-      }
-
-      // 复用流式请求方法
-      // 同步测试与正式转发一致：billing + CLI UA 伪装身份
-      const testHeaders = {
-        'user-agent': buildClaudeCliUserAgent(),
-        'x-app': 'cli',
-      }
-      ensureAlignedBillingHeader(testRequestBody, {
-        userAgent: testHeaders['user-agent'],
-      })
-
-      await this._makeClaudeStreamRequestWithUsageCapture(
-        testRequestBody,
-        accessToken,
-        proxyAgent,
-        testHeaders,
-        mockResponseStream,
-        null, // usageCallback - 测试不需要统计
-        accountId,
-        'claude-official', // accountType
-        null, // sessionHash - 测试不需要会话
-        null, // streamTransformer - 不需要转换，直接解析原始格式
-        { isRealClaudeCodeRequest: false },
-        false, // isDedicatedOfficialAccount
-      )
-
-      const latencyMs = Date.now() - startTime
-
-      if (hasError) {
-        logger.warn(`Test completed with error for account: ${account.name} - ${errorMessage}`)
-        return {
-          success: false,
-          error: errorMessage,
-          latencyMs,
-          timestamp: new Date().toISOString(),
-        }
-      }
-
-      logger.info(`Test completed for account: ${account.name} (${latencyMs}ms)`)
-
-      return {
-        success: true,
-        message: responseText.substring(0, 200), // 截取前200字符
-        latencyMs,
-        model: capturedModel,
-        usage: capturedUsage,
-        timestamp: new Date().toISOString(),
-      }
-    } catch (error) {
-      const latencyMs = Date.now() - startTime
-      logger.error(`Test account connection (sync) failed:`, error.message)
-
-      // 提取错误详情
-      let errorMessage = error.message
-      if (error.response) {
-        errorMessage = error.response.data?.error?.message || error.response.statusText || error.message
-      }
-
-      return {
-        success: false,
-        error: errorMessage,
-        statusCode: error.response?.status,
-        latencyMs,
-        timestamp: new Date().toISOString(),
-      }
-    }
+    return testClaudeAccountConnectionSync(this, accountId, model, requestedPrompt)
   }
 
   // 判断账户是否应该在 403 错误时进行重试

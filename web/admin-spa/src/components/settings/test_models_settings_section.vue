@@ -116,8 +116,7 @@ import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 
 import { isOk, msgOf } from '@/libs/http_envelope'
 import * as httpApis from '@/libs/http_apis'
-import { showToast } from '@/libs/tools'
-import { useSettingsStore } from '@/stores/settings'
+import { formatDateTime, showToast } from '@/libs/tools'
 import ModelPicker from '@/components/common/model_picker.vue'
 
 const TEST_MODEL_ACCOUNT_PLATFORMS = [
@@ -137,9 +136,6 @@ const TEST_MODEL_APIKEY_SERVICES = [
   { key: 'gemini', label: 'Gemini' },
   { key: 'openai', label: 'OpenAI (Codex)' }
 ]
-
-const settingsStore = useSettingsStore()
-const formatDateTime = settingsStore.formatDateTime
 
 const isMounted = ref(true)
 const abortController = ref(new AbortController())

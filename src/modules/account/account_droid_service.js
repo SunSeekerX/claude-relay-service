@@ -1,11 +1,13 @@
 import { normalizeAccountModelRange } from './account_model_policy.js'
+import { isSubscriptionExpired as checkSubscriptionExpired } from './account_status_helper.js'
 import { badRequest } from '../../common/http_result.js'
 import crypto from 'node:crypto'
 import axios from 'axios'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
-import { createEncryptor, isTruthy } from '../../common/common_helper.js'
+import { isTruthy } from '../../common/common_helper.js'
+import { createEncryptor } from '../../common/account_crypto_vault.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
@@ -27,17 +29,8 @@ class DroidAccountService {
     this.refreshIntervalHours = 6 // 每6小时刷新一次
     this.tokenValidHours = 8 // Token 有效期8小时
 
-    // 使用 commonHelper 的加密器
+    // 使用共享账户加密保险库（自动纳入统一定时清理）
     this._encryptor = createEncryptor('droid-account-salt')
-
-    // 定期清理过期缓存（每10分钟）
-    setInterval(
-      () => {
-        this._encryptor.cleanupCache()
-        logger.info('Droid decrypt cache cleanup completed', this._encryptor.getStats())
-      },
-      10 * 60 * 1000,
-    ).unref?.()
 
     this.supportedEndpointTypes = new Set(['anthropic', 'openai', 'comm'])
   }
@@ -1330,11 +1323,7 @@ class DroidAccountService {
    * @returns {boolean} - true: 已过期, false: 未过期
    */
   isSubscriptionExpired(account) {
-    if (!account.subscriptionExpiresAt) {
-      return false // 未设置视为永不过期
-    }
-    const expiryDate = new Date(account.subscriptionExpiresAt)
-    return expiryDate <= new Date()
+    return checkSubscriptionExpired(account)
   }
 
   /**

@@ -300,7 +300,7 @@ it('captures unmetered speech without estimating a charge', async () => {
   const capture =
     mocks['../src/modules/relay/relay_request_detail_service.js'].requestDetailService.captureUnmeteredRequest
   capture.mockClear()
-  const { recordGrokSpeechUsage } = await import('../src/modules/relay/relay_grok_stt_billing.js')
+  const { recordGrokSpeechUsage } = await import('../src/modules/relay/relay_grok_stt.js')
   await recordGrokSpeechUsage(
     { headers: {}, url: '/grok/v1/stt' },
     key,

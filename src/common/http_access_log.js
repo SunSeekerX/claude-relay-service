@@ -1,6 +1,7 @@
 import chalk from 'chalk'
 import { env } from '../../config/env.js'
 import { config } from '../../config/config.js'
+import { maskSecret as maskSecretBase } from './token_mask.js'
 // HTTP 访问日志：人类可读摘要（对齐 llysc http_logger / request_body_log 思路）
 // - 大数组/大对象不整包 dump
 // - messages/input 等 AI 请求体压成计数摘要
@@ -21,16 +22,7 @@ const SENSITIVE_KEY_RE =
 const SENSITIVE_QUERY_PARAM_RE =
   /^(pass(word)?|secret|token|authorization|key|api[_-]?key|exact[_-]?key|refresh[_-]?token|access[_-]?token|credential)$/i
 
-export const maskSecret = (value) => {
-  const text = String(value ?? '')
-  if (!text) {
-    return ''
-  }
-  if (text.length <= 8) {
-    return '***'
-  }
-  return `${text.slice(0, 4)}***${text.slice(-4)}`
-}
+export const maskSecret = (value) => maskSecretBase(value)
 
 const looksLikeSecretQueryValue = (value) => {
   const trimmed = String(value ?? '').trim()

@@ -1,16 +1,15 @@
 import express from 'express'
 import { apiKeyService } from '../apikey/apikey_service.js'
-import { ccrAccountService } from '../account/account_ccr_service.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
 import { claudeConsoleAccountService } from '../account/account_claude_console_service.js'
 import * as geminiAccountService from '../account/account_gemini_service.js'
 import { geminiApiAccountService } from '../account/account_gemini_api_service.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
 import { openaiResponsesAccountService } from '../account/account_openai_responses_service.js'
-import * as azureOpenaiAccountService from '../account/account_azure_openai_service.js'
 import { droidAccountService } from '../account/account_droid_service.js'
 import { bedrockAccountService } from '../account/account_bedrock_service.js'
 import { grokAccountService } from '../account/account_grok_service.js'
+import { ACCOUNT_TYPE_NAMES, resolveAccountByPlatform } from '../account/account_platform_registry.js'
 import { redis } from '../../infra/redis.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { authenticateAdmin } from '../../infra/middleware_auth.js'
@@ -80,73 +79,7 @@ const slimTrendToTopApiKeys = async (trendData, apiKeyTotals, limit = 10) => {
   return { topApiKeys, totalApiKeys: liveIds.length }
 }
 
-const accountTypeNames = {
-  claude: 'Claude官方',
-  'claude-official': 'Claude官方',
-  'claude-console': 'Claude Console',
-  ccr: 'Claude Console Relay',
-  openai: 'OpenAI',
-  'openai-responses': 'OpenAI Responses',
-  gemini: 'Gemini',
-  'gemini-api': 'Gemini API',
-  'gemini-antigravity': 'Gemini Antigravity',
-  'azure-openai': 'Azure OpenAI',
-  azure_openai: 'Azure OpenAI',
-  droid: 'Droid',
-  grok: 'Grok',
-  bedrock: 'AWS Bedrock',
-  unknown: '未知渠道',
-}
-
-const resolveAccountByPlatform = async (accountId, platform) => {
-  const serviceMap = {
-    claude: claudeAccountService,
-    'claude-console': claudeConsoleAccountService,
-    gemini: geminiAccountService,
-    'gemini-api': geminiApiAccountService,
-    'gemini-antigravity': geminiAccountService,
-    openai: openaiAccountService,
-    'openai-responses': openaiResponsesAccountService,
-    'azure-openai': azureOpenaiAccountService,
-    azure_openai: azureOpenaiAccountService,
-    droid: droidAccountService,
-    grok: grokAccountService,
-    ccr: ccrAccountService,
-    bedrock: bedrockAccountService,
-  }
-
-  // Bedrock 的 getAccount 返回 { success, data } 包装，其余服务返回裸对象
-  const unwrap = (account) => {
-    if (account && typeof account === 'object' && 'success' in account) {
-      return account.success ? account.data : null
-    }
-    return account
-  }
-
-  if (platform && serviceMap[platform]) {
-    try {
-      const account = unwrap(await serviceMap[platform].getAccount(accountId))
-      if (account) {
-        return { ...account, platform }
-      }
-    } catch (error) {
-      logger.debug(`Failed to get account ${accountId} from ${platform}: ${error.message}`)
-    }
-  }
-
-  for (const [platformName, service] of Object.entries(serviceMap)) {
-    try {
-      const account = unwrap(await service.getAccount(accountId))
-      if (account) {
-        return { ...account, platform: platformName }
-      }
-    } catch (error) {
-      logger.debug(`Failed to get account ${accountId} from ${platformName}: ${error.message}`)
-    }
-  }
-
-  return null
-}
+const accountTypeNames = ACCOUNT_TYPE_NAMES
 
 // 账户使用统计
 
@@ -2250,31 +2183,6 @@ router.get(
     const rawRecords = await redis.getUsageRecords(keyId, 5000)
     const resolveCosts = createUsageRecordCostResolver()
 
-    const accountServices = [
-      { type: 'claude', getter: (id) => claudeAccountService.getAccount(id) },
-      { type: 'claude-console', getter: (id) => claudeConsoleAccountService.getAccount(id) },
-      { type: 'ccr', getter: (id) => ccrAccountService.getAccount(id) },
-      { type: 'openai', getter: (id) => openaiAccountService.getAccount(id) },
-      { type: 'openai-responses', getter: (id) => openaiResponsesAccountService.getAccount(id) },
-      { type: 'gemini', getter: (id) => geminiAccountService.getAccount(id) },
-      { type: 'gemini-api', getter: (id) => geminiApiAccountService.getAccount(id) },
-      {
-        type: 'azure-openai',
-        getter: async (id) => {
-          const r = await azureOpenaiAccountService.getAccount(id)
-          return r && 'success' in r ? (r.success ? r.data : null) : r
-        },
-      },
-      {
-        type: 'bedrock',
-        getter: async (id) => {
-          const r = await bedrockAccountService.getAccount(id)
-          return r && 'success' in r ? (r.success ? r.data : null) : r
-        },
-      },
-      { type: 'droid', getter: (id) => droidAccountService.getAccount(id) },
-    ]
-
     const accountCache = new Map()
     const resolveAccountInfo = async (id, type) => {
       if (!id) {
@@ -2286,33 +2194,17 @@ router.get(
         return accountCache.get(cacheKey)
       }
 
-      let servicesToTry = type ? accountServices.filter((svc) => svc.type === type) : accountServices
-
-      // 若渠道改名或传入未知类型，回退尝试全量服务，避免漏解析历史账号
-      if (!servicesToTry.length) {
-        servicesToTry = accountServices
-      }
-
-      for (const service of servicesToTry) {
-        try {
-          const account = await service.getter(id)
-          if (account) {
-            const info = {
-              id,
-              name: account.name || account.email || id,
-              type: service.type,
-              status: account.status || account.isActive,
-            }
-            accountCache.set(cacheKey, info)
-            return info
+      const account = await resolveAccountByPlatform(id, type)
+      const info = account
+        ? {
+            id,
+            name: account.name || account.email || id,
+            type: account.platform,
+            status: account.status || account.isActive,
           }
-        } catch (error) {
-          logger.debug(`Failed to resolve account ${id} via ${service.type}: ${error.message}`)
-        }
-      }
-
-      accountCache.set(cacheKey, null)
-      return null
+        : null
+      accountCache.set(cacheKey, info)
+      return info
     }
 
     const toUsageObject = (record) => {

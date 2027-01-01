@@ -5,28 +5,7 @@ import { claudeSchemaFailure } from './relay_claude_stream_state.js'
 import { responsesTextToClaudeOutputConfig } from './translator/relay_translator_response_format.js'
 import { LIMITS } from '../../infra/redis_key.js'
 import * as thinkingMap from './translator/relay_translator_thinking.js'
-
-const normalizeCacheControl = (cacheControl) => {
-  if (!cacheControl || typeof cacheControl !== 'object') {
-    return null
-  }
-  const normalized = { type: cacheControl.type || 'ephemeral' }
-  if (typeof cacheControl.ttl === 'string' && cacheControl.ttl) {
-    normalized.ttl = cacheControl.ttl
-  }
-  if (typeof cacheControl.scope === 'string' && cacheControl.scope) {
-    normalized.scope = cacheControl.scope
-  }
-  return normalized
-}
-
-const attachCacheControl = (target, cacheControl) => {
-  const normalized = normalizeCacheControl(cacheControl)
-  if (normalized && target && typeof target === 'object') {
-    target.cache_control = normalized
-  }
-  return target
-}
+import { normalizeCacheControl, attachCacheControl } from './relay_cache_control.js'
 /**
  * OpenAI 到 Claude 格式转换服务
  * 处理 OpenAI API 格式与 Claude API 格式之间的转换

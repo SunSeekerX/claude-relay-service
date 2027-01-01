@@ -2515,12 +2515,15 @@
 import SegmentedTabs from '@/components/common/segmented_tabs.vue'
 import { defineAsyncComponent, ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { showToast, copyText, formatNumber, formatDate } from '@/libs/tools'
+import { showToast, copyText, formatNumber, formatDate, formatTokenCount } from '@/libs/tools'
 import { formatLocalDate, formatLocalDateTime, toLocalDateString } from '@/libs/time'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
 import { useIsMobileViewport } from '@/libs/use_viewport'
 import { loadApiKeyAccountLookup } from '@/libs/account_lookup_cache'
+import { useConfirmModal } from '@/libs/use_confirm'
+import { exportApiKeysToExcel } from '@/components/api_keys/export_api_keys_excel'
+import { useCostSortStatus } from '@/components/api_keys/use_cost_sort_status'
 
 import * as httpApis from '@/libs/http_apis'
 import { useAuthStore } from '@/stores/auth'
@@ -2754,7 +2757,8 @@ const apiKeysSortOrder = ref('desc')
 const expandedApiKeys = ref({})
 
 // 费用排序相关状态
-const costSortStatus = ref({}) // 各时间范围的索引状态
+const { costSortStatus, canSortByCost, costSortTooltip, fetchCostSortStatus } =
+  useCostSortStatus(globalDateFilter)
 
 // 后端分页相关状态
 const serverPagination = ref({
@@ -2899,37 +2903,13 @@ const newApiKeyData = ref(null)
 const batchApiKeyData = ref([])
 
 // ConfirmModal 状态
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
-
-const showConfirm = (
-  title,
-  message,
-  confirmText = '确认',
-  cancelText = '取消',
-  type = 'primary'
-) => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-const handleConfirm = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(true)
-}
-const handleCancel = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(false)
-}
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal: handleConfirm,
+  handleCancelModal: handleCancel
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 
 // 计算排序后的API Keys（现在由后端处理，这里直接返回）
 const sortedApiKeys = computed(() => {
@@ -3452,92 +3432,6 @@ const sortApiKeys = (field) => {
 }
 
 // 计算是否可以进行费用排序
-const canSortByCost = computed(() => {
-  // custom 时间范围始终允许（实时计算）
-  if (globalDateFilter.type === 'custom') {
-    return true
-  }
-
-  // 检查对应时间范围的索引状态
-  const timeRange = globalDateFilter.preset
-  const status = costSortStatus.value[timeRange]
-  return status?.status === 'ready'
-})
-
-// 费用排序提示文字
-const costSortTooltip = computed(() => {
-  if (globalDateFilter.type === 'custom') {
-    return '点击按费用排序（实时计算，可能需要几秒钟）'
-  }
-
-  const timeRange = globalDateFilter.preset
-  const status = costSortStatus.value[timeRange]
-
-  if (!status) {
-    return '费用排序索引未初始化'
-  }
-
-  if (status.status === 'updating') {
-    return '费用排序索引正在更新中...'
-  }
-
-  if (status.status === 'ready') {
-    const lastUpdate = status.lastUpdate ? formatLocalDateTime(status.lastUpdate) : '未知'
-    return `点击按费用排序（索引更新于: ${lastUpdate}）`
-  }
-
-  return '费用排序索引状态未知'
-})
-
-// 费用排序索引状态刷新定时器
-let costSortStatusTimer = null
-
-// 获取费用排序索引状态
-const fetchCostSortStatus = async () => {
-  try {
-    const data = await httpApis.getApiKeysCostSortStatusApi()
-    if (isOk(data)) {
-      costSortStatus.value = data.data || {}
-
-      // 根据索引状态动态调整刷新间隔
-      scheduleNextCostSortStatusRefresh()
-    }
-  } catch (error) {
-    console.error('Failed to fetch cost sort status:', error)
-  }
-}
-
-// 智能调度下次状态刷新
-const scheduleNextCostSortStatusRefresh = () => {
-  // 清除旧的定时器
-  if (costSortStatusTimer) {
-    clearTimeout(costSortStatusTimer)
-  }
-
-  // 检查是否有任何索引正在更新中
-  const hasUpdating = Object.values(costSortStatus.value).some(
-    (status) => status?.status === 'updating'
-  )
-
-  // 如果有索引正在更新，使用短间隔（10秒）；否则使用长间隔（60秒）
-  const interval = hasUpdating ? 10000 : 60000
-
-  costSortStatusTimer = setTimeout(fetchCostSortStatus, interval)
-}
-
-// 格式化数字
-
-// 格式化Token数量
-const formatTokenCount = (count) => {
-  if (!count && count !== 0) return '0'
-  if (count >= 1000000) {
-    return (count / 1000000).toFixed(1) + 'M'
-  } else if (count >= 1000) {
-    return (count / 1000).toFixed(1) + 'K'
-  }
-  return count.toString()
-}
-
 // 获取绑定账户名称
 const getBoundAccountName = (accountId) => {
   if (!accountId) return '未知账户'
@@ -4208,6 +4102,8 @@ const handleTimeRangeChange = (value) => {
   }
 }
 
+const formatDayStart = (date) => `${toLocalDateString(date)} 00:00:00`
+
 // 设置全局日期预设
 const setGlobalDateFilterPreset = (preset) => {
   globalDateFilter.preset = preset
@@ -4221,18 +4117,7 @@ const setGlobalDateFilterPreset = (preset) => {
       const startDate = new Date(today)
       startDate.setDate(today.getDate() - 6)
 
-      const formatDate = (date) => {
-        return (
-          date.getFullYear() +
-          '-' +
-          String(date.getMonth() + 1).padStart(2, '0') +
-          '-' +
-          String(date.getDate()).padStart(2, '0') +
-          ' 00:00:00'
-        )
-      }
-
-      globalDateFilter.customRange = [formatDate(startDate), formatDate(today)]
+      globalDateFilter.customRange = [formatDayStart(startDate), formatDayStart(today)]
       globalDateFilter.customStart = toLocalDateString(startDate)
       globalDateFilter.customEnd = toLocalDateString(today)
     }
@@ -4324,18 +4209,7 @@ const setApiKeyDateFilterPreset = (preset, keyId) => {
         const startDate = new Date(today)
         startDate.setDate(today.getDate() - 6)
 
-        const formatDate = (date) => {
-          return (
-            date.getFullYear() +
-            '-' +
-            String(date.getMonth() + 1).padStart(2, '0') +
-            '-' +
-            String(date.getDate()).padStart(2, '0') +
-            ' 00:00:00'
-          )
-        }
-
-        filter.customRange = [formatDate(startDate), formatDate(today)]
+        filter.customRange = [formatDayStart(startDate), formatDayStart(today)]
         filter.customStart = toLocalDateString(startDate)
         filter.customEnd = toLocalDateString(today)
       }
@@ -4347,19 +4221,7 @@ const setApiKeyDateFilterPreset = (preset, keyId) => {
 
       filter.customStart = toLocalDateString(startDate)
       filter.customEnd = toLocalDateString(today)
-
-      const formatDate = (date) => {
-        return (
-          date.getFullYear() +
-          '-' +
-          String(date.getMonth() + 1).padStart(2, '0') +
-          '-' +
-          String(date.getDate()).padStart(2, '0') +
-          ' 00:00:00'
-        )
-      }
-
-      filter.customRange = [formatDate(startDate), formatDate(today)]
+      filter.customRange = [formatDayStart(startDate), formatDayStart(today)]
     }
   }
 
@@ -4685,7 +4547,7 @@ const restoreApiKey = async (keyId) => {
       showToast(msgOf(data, '恢复失败'), 'error')
     }
   } catch (error) {
-    showToast(error.response?.data?.error || '恢复失败', 'error')
+    showToast(error?.message || '恢复失败', 'error')
   }
 }
 
@@ -4713,7 +4575,7 @@ const permanentDeleteApiKey = async (keyId) => {
       showToast(msgOf(data, '彻底删除失败'), 'error')
     }
   } catch (error) {
-    showToast(error.response?.data?.error || '彻底删除失败', 'error')
+    showToast(error?.message || '彻底删除失败', 'error')
   }
 }
 
@@ -4738,22 +4600,21 @@ const clearAllDeletedApiKeys = async () => {
   try {
     const data = await httpApis.clearAllDeletedApiKeysApi()
     if (isOk(data)) {
+      const details = data.data?.details
       showToast(msgOf(data, '已清空所有已删除的 API Keys'), 'success')
 
       // 如果有失败的，显示详细信息
-      if (data.details && data.details.failedCount > 0) {
-        // const errors = data.details.errors
-        // console.error('部分API Keys清空失败:', errors)
-        showToast(`${data.details.failedCount} 个清空失败`, 'warning')
+      if (details && details.failedCount > 0) {
+        showToast(`${details.failedCount} 个清空失败`, 'warning')
       }
 
       // 刷新已删除列表（清空后剩余的即失败条目数，按新总数收敛页码）
-      reloadDeletedToValidPage(data.details?.failedCount || 0)
+      reloadDeletedToValidPage(details?.failedCount || 0)
     } else {
       showToast(msgOf(data, '清空失败'), 'error')
     }
   } catch (error) {
-    showToast(error.response?.data?.error || '清空失败', 'error')
+    showToast(error?.message || '清空失败', 'error')
   }
 }
 
@@ -5035,23 +4896,6 @@ const closeUsageRecordsDialog = () => {
   selectedApiKeyForTimeline.value = null
 }
 
-// 格式化时间（秒转换为可读格式） - 已移到 WindowLimitBar 组件中
-// const formatTime = (seconds) => {
-// if (seconds === null || seconds === undefined) return '--:--'
-//
-// const hours = Math.floor(seconds / 3600)
-// const minutes = Math.floor((seconds % 3600) / 60)
-// const secs = seconds % 60
-//
-// if (hours > 0) {
-// return `${hours}h ${minutes}m`
-// } else if (minutes > 0) {
-// return `${minutes}m ${secs}s`
-// } else {
-// return `${secs}s`
-// }
-// }
-
 // 格式化最后使用时间
 const formatLastUsed = (dateString) => {
   if (!dateString) return '从未使用'
@@ -5245,302 +5089,20 @@ const jumpToDeletedExactKey = () => {
 }
 
 // 导出数据到Excel（按需异步加载 xlsx-js-style，避免首屏加载 3MB+ 导出库）
-const exportToExcel = async () => {
-  try {
-    const XLSX = await import('xlsx-js-style')
-    // 准备导出的数据 - 简化版本
-    const exportData = sortedApiKeys.value.map((key) => {
-      // 获取当前时间段的数据
-      const periodRequests = getPeriodRequests(key)
-      const periodCost = calculatePeriodCost(key)
-      const periodTokens = getPeriodTokens(key)
-      const periodInputTokens = getPeriodInputTokens(key)
-      const periodOutputTokens = getPeriodOutputTokens(key)
-
-      // 基础数据
-      const baseData = {
-        ID: key.id || '',
-        名称: key.name || '',
-        描述: key.description || '',
-        状态: getApiKeyStatusLabel(getApiKeyDisplayStatus(key)),
-        API密钥: key.apiKey || '',
-
-        // 过期配置
-        过期模式:
-          key.expirationMode === 'activation'
-            ? '首次使用后激活'
-            : key.expirationMode === 'fixed'
-              ? '固定时间'
-              : '无',
-        激活期限: key.activationDays || '',
-        激活单位:
-          key.activationUnit === 'hours' ? '小时' : key.activationUnit === 'days' ? '天' : '',
-        已激活: key.isActivated ? '是' : '否',
-        激活时间: key.activatedAt ? formatDate(key.activatedAt) : '',
-        过期时间: key.expiresAt ? formatDate(key.expiresAt) : '',
-
-        // 权限配置
-        服务权限: (() => {
-          const p = key.permissions
-          if (!p || p === 'all') return '全部服务'
-          if (Array.isArray(p)) return p.length === 0 ? '全部服务' : p.join(', ')
-          return p
-        })(),
-
-        // 限制配置
-        令牌限制: key.tokenLimit === '0' || key.tokenLimit === 0 ? '无限制' : key.tokenLimit || '',
-        并发限制:
-          key.concurrencyLimit === '0' || key.concurrencyLimit === 0
-            ? '无限制'
-            : key.concurrencyLimit || '',
-        '速率窗口(分钟)':
-          key.rateLimitWindow === '0' || key.rateLimitWindow === 0
-            ? '无限制'
-            : key.rateLimitWindow || '',
-        速率请求限制:
-          key.rateLimitRequests === '0' || key.rateLimitRequests === 0
-            ? '无限制'
-            : key.rateLimitRequests || '',
-        '日费用限制($)':
-          key.dailyCostLimit === '0' || key.dailyCostLimit === 0
-            ? '无限制'
-            : `$${key.dailyCostLimit}`,
-        '总费用限制($)':
-          key.totalCostLimit === '0' || key.totalCostLimit === 0
-            ? '无限制'
-            : `$${key.totalCostLimit}`,
-
-        // 账户绑定
-        Claude专属账户: key.claudeAccountId || '',
-        Claude控制台账户: key.claudeConsoleAccountId || '',
-        Gemini专属账户: key.geminiAccountId || '',
-        OpenAI专属账户: key.openaiAccountId || '',
-        'Azure OpenAI专属账户': key.azureOpenaiAccountId || '',
-        Bedrock专属账户: key.bedrockAccountId || '',
-        Droid专属账户: key.droidAccountId || '',
-
-        // 模型和客户端限制
-        启用模型限制: key.enableModelRestriction ? '是' : '否',
-        限制的模型:
-          key.restrictedModels && key.restrictedModels.length > 0
-            ? key.restrictedModels.join('; ')
-            : '',
-        启用客户端限制: key.enableClientRestriction ? '是' : '否',
-        允许的客户端:
-          key.allowedClients && key.allowedClients.length > 0 ? key.allowedClients.join('; ') : '',
-
-        // 创建信息
-        创建时间: key.createdAt ? formatDate(key.createdAt) : '',
-        创建者: key.createdBy || '',
-        用户ID: key.userId || '',
-        用户名: key.userUsername || '',
-
-        // 使用统计
-        标签: key.tags && key.tags.length > 0 ? key.tags.join(', ') : '无',
-        请求总数: periodRequests,
-        '总费用($)': periodCost.toFixed(2),
-        Token数: formatTokenCount(periodTokens),
-        输入Token: formatTokenCount(periodInputTokens),
-        输出Token: formatTokenCount(periodOutputTokens),
-        最后使用时间: key.lastUsedAt ? formatDate(key.lastUsedAt) : '从未使用',
-        最后使用账号: getLastUsageFullName(key),
-        最后使用类型: getLastUsageTypeLabel(key)
-      }
-
-      // 添加分模型统计
-      const modelStats = {}
-
-      // 根据当前时间筛选条件获取对应的模型统计
-      let modelsData = null
-
-      if (globalDateFilter.preset === 'today') {
-        modelsData = key.usage?.daily?.models
-      } else if (globalDateFilter.preset === '7days') {
-        modelsData = key.usage?.weekly?.models
-      } else if (globalDateFilter.preset === '30days') {
-        modelsData = key.usage?.monthly?.models
-      } else if (globalDateFilter.preset === 'all') {
-        modelsData = key.usage?.total?.models
-      }
-
-      // 处理模型统计
-      if (modelsData) {
-        Object.entries(modelsData).forEach(([model, stats]) => {
-          // 简化模型名称，去掉前缀
-          let modelName = model
-          if (model.includes(':')) {
-            modelName = model.split(':').pop() // 取最后一部分
-          }
-          modelName = modelName.replace(/[:/]/g, '_')
-
-          modelStats[`${modelName}_请求数`] = stats.requests || 0
-          modelStats[`${modelName}_费用($)`] = (stats.cost || 0).toFixed(2)
-          modelStats[`${modelName}_Token`] = formatTokenCount(stats.totalTokens || 0)
-          modelStats[`${modelName}_输入Token`] = formatTokenCount(stats.inputTokens || 0)
-          modelStats[`${modelName}_输出Token`] = formatTokenCount(stats.outputTokens || 0)
-        })
-      }
-
-      return { ...baseData, ...modelStats }
-    })
-
-    // 创建工作簿
-    const wb = XLSX.utils.book_new()
-    const ws = XLSX.utils.json_to_sheet(exportData)
-
-    // 获取工作表范围
-    const range = XLSX.utils.decode_range(ws['!ref'])
-
-    // 设置列宽
-    const headers = Object.keys(exportData[0] || {})
-    const columnWidths = headers.map((header) => {
-      // 基本信息字段
-      if (header === 'ID') return { wch: 40 }
-      if (header === '名称') return { wch: 25 }
-      if (header === '描述') return { wch: 30 }
-      if (header === 'API密钥') return { wch: 45 }
-      if (header === '标签') return { wch: 20 }
-
-      // 时间字段
-      if (header.includes('时间')) return { wch: 20 }
-
-      // 限制字段
-      if (header.includes('限制')) return { wch: 15 }
-      if (header.includes('费用')) return { wch: 15 }
-      if (header.includes('Token')) return { wch: 15 }
-      if (header.includes('请求')) return { wch: 12 }
-
-      // 账户绑定字段
-      if (header.includes('账户')) return { wch: 30 }
-
-      // 权限配置字段
-      if (header.includes('权限') || header.includes('模型') || header.includes('客户端'))
-        return { wch: 20 }
-
-      // 激活配置字段
-      if (header.includes('激活') || header.includes('过期')) return { wch: 18 }
-
-      // 默认宽度
-      return { wch: 15 }
-    })
-    ws['!cols'] = columnWidths
-
-    // 应用样式到标题行
-    for (let C = range.s.c; C <= range.e.c; ++C) {
-      const cellAddress = XLSX.utils.encode_cell({ r: 0, c: C })
-      if (!ws[cellAddress]) continue
-
-      const header = headers[C]
-      const isModelColumn = header && header.includes('_')
-
-      ws[cellAddress].s = {
-        fill: {
-          fgColor: { rgb: isModelColumn ? '70AD47' : '4472C4' }
-        },
-        font: {
-          color: { rgb: 'FFFFFF' },
-          bold: true,
-          sz: 12
-        },
-        alignment: {
-          horizontal: 'center',
-          vertical: 'center'
-        },
-        border: {
-          top: { style: 'thin', color: { rgb: '2F5597' } },
-          bottom: { style: 'thin', color: { rgb: '2F5597' } },
-          left: { style: 'thin', color: { rgb: '2F5597' } },
-          right: { style: 'thin', color: { rgb: '2F5597' } }
-        }
-      }
-    }
-
-    // 应用样式到数据行
-    for (let R = 1; R <= range.e.r; ++R) {
-      for (let C = range.s.c; C <= range.e.c; ++C) {
-        const cellAddress = XLSX.utils.encode_cell({ r: R, c: C })
-        if (!ws[cellAddress]) continue
-
-        const header = headers[C]
-        const value = ws[cellAddress].v
-
-        // 基础样式
-        const cellStyle = {
-          font: { sz: 11 },
-          border: {
-            top: { style: 'thin', color: { rgb: 'D3D3D3' } },
-            bottom: { style: 'thin', color: { rgb: 'D3D3D3' } },
-            left: { style: 'thin', color: { rgb: 'D3D3D3' } },
-            right: { style: 'thin', color: { rgb: 'D3D3D3' } }
-          }
-        }
-
-        // 偶数行背景色
-        if (R % 2 === 0) {
-          cellStyle.fill = { fgColor: { rgb: 'F2F2F2' } }
-        }
-
-        // 根据列类型设置对齐和特殊样式
-        if (header === '名称') {
-          cellStyle.alignment = { horizontal: 'left', vertical: 'center' }
-        } else if (header === '标签') {
-          cellStyle.alignment = { horizontal: 'left', vertical: 'center' }
-          if (value === '无') {
-            cellStyle.font = { ...cellStyle.font, color: { rgb: '999999' }, italic: true }
-          }
-        } else if (header === '最后使用时间') {
-          cellStyle.alignment = { horizontal: 'right', vertical: 'center' }
-          if (value === '从未使用') {
-            cellStyle.font = { ...cellStyle.font, color: { rgb: '999999' }, italic: true }
-          }
-        } else if (header && header.includes('费用')) {
-          cellStyle.alignment = { horizontal: 'right', vertical: 'center' }
-          cellStyle.font = { ...cellStyle.font, color: { rgb: '0066CC' }, bold: true }
-        } else if (header && (header.includes('Token') || header.includes('请求'))) {
-          cellStyle.alignment = { horizontal: 'right', vertical: 'center' }
-        }
-
-        ws[cellAddress].s = cellStyle
-      }
-    }
-
-    XLSX.utils.book_append_sheet(wb, ws, '用量统计')
-
-    // 生成文件名（包含时间戳和筛选条件）
-    const now = new Date()
-    const timestamp =
-      now.getFullYear() +
-      String(now.getMonth() + 1).padStart(2, '0') +
-      String(now.getDate()).padStart(2, '0') +
-      '_' +
-      String(now.getHours()).padStart(2, '0') +
-      String(now.getMinutes()).padStart(2, '0') +
-      String(now.getSeconds()).padStart(2, '0')
-
-    let timeRangeLabel = ''
-    if (globalDateFilter.type === 'preset') {
-      const presetLabels = {
-        today: '今日',
-        '7days': '最近7天',
-        '30days': '最近30天',
-        all: '全部时间'
-      }
-      timeRangeLabel = presetLabels[globalDateFilter.preset] || globalDateFilter.preset
-    } else {
-      timeRangeLabel = '自定义时间'
-    }
-
-    const filename = `API_Keys_用量统计_${timeRangeLabel}_${timestamp}.xlsx`
-
-    // 导出文件
-    XLSX.writeFile(wb, filename)
-
-    showToast(`成功导出 ${exportData.length} 条API Key用量数据`, 'success')
-  } catch (error) {
-    // console.error('导出失败:', error)
-    showToast('导出失败，请重试', 'error')
-  }
-}
+const exportToExcel = () =>
+  exportApiKeysToExcel({
+    keys: sortedApiKeys.value,
+    globalDateFilter,
+    getPeriodRequests,
+    calculatePeriodCost,
+    getPeriodTokens,
+    getPeriodInputTokens,
+    getPeriodOutputTokens,
+    getApiKeyStatusLabel,
+    getApiKeyDisplayStatus,
+    getLastUsageFullName,
+    getLastUsageTypeLabel
+  })
 
 // 监听筛选条件变化，重置页码和选中状态
 // 监听筛选条件变化（不包括搜索），清空选中状态
@@ -5680,10 +5242,6 @@ onMounted(async () => {
 
 // 组件卸载时清理定时器
 onUnmounted(() => {
-  if (costSortStatusTimer) {
-    clearTimeout(costSortStatusTimer)
-    costSortStatusTimer = null
-  }
   if (searchDebounceTimer) {
     clearTimeout(searchDebounceTimer)
     searchDebounceTimer = null
@@ -5863,19 +5421,8 @@ onUnmounted(() => {
 .loading-spinner {
   width: 24px;
   height: 24px;
-  border: 2px solid #e5e7eb;
-  border-top: 2px solid #3b82f6;
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
+  border-color: #e5e7eb;
+  border-top-color: #3b82f6;
 }
 
 /* 自定义日期范围选择器高度对齐 */

@@ -5,65 +5,25 @@ import { pathToFileURL } from 'node:url'
 import { redis } from '../src/infra/redis.js'
 import { RedisKeys } from '../src/infra/redis_key.js'
 import { importWebBackup } from '../src/modules/admin/admin_backup_import_service.js'
-import { validateWebBackup } from '../src/modules/admin/admin_backup_schema.js'
 import { logger } from '../src/common/logger.js'
-import readline from 'node:readline'
 import { config } from '../config/config.js'
+import {
+  writeHashToPipeline,
+  validateBackupArchive,
+  shouldImportOnConflict,
+  closeReadline,
+  scanKeys,
+  formatFileSize,
+  askConfirmation,
+} from './data-transfer-common.js'
+
+export { validateBackupArchive }
 /**
  * 增强版数据导出/导入工具
  * 支持加密数据的处理
  */
 
 const fs = _fs_ns.promises
-const SCAN_COUNT = 200
-
-const serializeHashValue = (value) => (typeof value === 'object' ? JSON.stringify(value) : String(value))
-
-const writeHashToPipeline = (pipeline, redisKey, obj) => {
-  for (const [field, value] of Object.entries(obj)) {
-    if (value === undefined || value === null) {
-      continue
-    }
-    pipeline.hset(redisKey, field, serializeHashValue(value))
-  }
-}
-
-export const validateBackupArchive = (importDataObj) => {
-  if (!importDataObj || typeof importDataObj !== 'object') {
-    return { valid: false, reason: '备份文件不是有效的 JSON 对象' }
-  }
-  if (!importDataObj.metadata || typeof importDataObj.metadata !== 'object') {
-    return { valid: false, reason: '备份文件格式无效（缺少 metadata 字段）' }
-  }
-  if (!importDataObj.data || typeof importDataObj.data !== 'object') {
-    return { valid: false, reason: '备份文件格式无效（缺少 data 字段）' }
-  }
-  if (importDataObj.metadata.format === 'admin-web-backup') {
-    try {
-      validateWebBackup(importDataObj)
-    } catch (error) {
-      return { valid: false, reason: error.message }
-    }
-  }
-  return { valid: true }
-}
-
-const shouldImportOnConflict = async ({ exists, forceOverwrite, skipConflicts, label, confirmFn, stats }) => {
-  if (!exists || forceOverwrite) {
-    return true
-  }
-  if (skipConflicts) {
-    logger.warn(`跳过已存在的 ${label}`)
-    stats.skipped++
-    return false
-  }
-  const overwrite = await confirmFn(`${label} 已存在，是否覆盖？`)
-  if (!overwrite) {
-    stats.skipped++
-    return false
-  }
-  return true
-}
 
 // 解析布尔标志（正确处理 --decrypt=false / --decrypt=0 / --decrypt=true）
 const parseBooleanFlag = (value, defaultValue) => {
@@ -121,56 +81,6 @@ export const parseTransferArgs = (argv = process.argv.slice(2)) => {
     forceOverwrite: parseBooleanFlag(params.force, false),
     skipConflicts: parseBooleanFlag(params['skip-conflicts'], false),
   }
-}
-
-// 延迟创建 readline 接口，避免 --help 或非交互场景挂住事件循环
-let rl = null
-const getReadline = () => {
-  if (!rl) {
-    rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-    })
-  }
-  return rl
-}
-
-const closeReadline = () => {
-  if (rl) {
-    rl.close()
-    rl = null
-  }
-}
-
-const scanKeys = async (pattern) => {
-  let cursor = '0'
-  const keys = []
-  do {
-    const [nextCursor, batch] = await redis.client.scan(cursor, 'MATCH', pattern, 'COUNT', SCAN_COUNT)
-    cursor = nextCursor
-    if (Array.isArray(batch) && batch.length > 0) {
-      keys.push(...batch)
-    }
-  } while (cursor !== '0')
-  return keys
-}
-
-const formatFileSize = (bytes) => {
-  if (bytes < 1024) {
-    return `${bytes} B`
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(2)} KB`
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-}
-
-async function askConfirmation(question) {
-  return new Promise((resolve) => {
-    getReadline().question(`${question} (yes/no): `, (answer) => {
-      resolve(answer.toLowerCase() === 'yes' || answer.toLowerCase() === 'y')
-    })
-  })
 }
 
 // Claude 账户解密函数

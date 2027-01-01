@@ -680,8 +680,10 @@ import {
   purgeRequestDetailBodyPreviewApi
 } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
+import { downloadCsv } from '@/libs/csv_export'
 import {
   copyText as clipboardCopyText,
+  formatDetailedCost as formatCost,
   showToast,
   formatDate,
   formatNumber,
@@ -1087,19 +1089,10 @@ const exportCsv = async () => {
       '上游尝试次数'
     ]
 
-    const rows = [headers.join(',')]
-    // CSV 公式注入防护：以 = + - @ 开头的单元格前加 '
-    const escapeCsvCell = (value) => {
-      let text = String(value ?? '')
-      if (/^[=+\-@]/.test(text)) {
-        text = `'${text}`
-      }
-      return `"${text.replace(/"/g, '""')}"`
-    }
-    aggregated.forEach((record) => {
+    const rows = aggregated.map((record) => {
       const statusCode = formatStatusCode(record.statusCode)
       const resultLabel = Number(statusCode) >= 400 ? '失败' : '成功'
-      const row = [
+      return [
         formatDate(record.timestamp),
         record.requestId || '',
         record.upstreamRequestId || '',
@@ -1132,16 +1125,9 @@ const exportCsv = async () => {
         ...timingFields.map(({ key }) => record.timings?.[key] ?? ''),
         record.timings?.upstreamAttempts ?? ''
       ]
-      rows.push(row.map((cell) => escapeCsvCell(cell)).join(','))
     })
 
-    const blob = new Blob(['\uFEFF', rows.join('\n')], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = 'request-details.csv'
-    link.click()
-    URL.revokeObjectURL(url)
+    downloadCsv('request-details.csv', headers, rows)
     showToast('导出 CSV 成功', 'success')
   } catch (error) {
     showToast(`导出失败：${error.message || '未知错误'}`, 'error')
@@ -1150,12 +1136,6 @@ const exportCsv = async () => {
   }
 }
 
-const formatCost = (value) => {
-  const num = Number(value || 0)
-  if (num >= 1) return `$${num.toFixed(2)}`
-  if (num >= 0.001) return `$${num.toFixed(4)}`
-  return `$${num.toFixed(6)}`
-}
 const formatCacheCreate = (value, notApplicable = false) =>
   notApplicable ? '-' : formatNumber(value)
 const formatRetentionHours = (value) => {

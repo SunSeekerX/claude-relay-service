@@ -376,7 +376,8 @@ describe('TTL config 派生 fallback', () => {
 
 describe('补漏 builder(各 agent 报告后补充)', () => {
   test('session 补充', () => {
-    expect(RedisKeys.session.adminCredentials).toBe('session:admin_credentials')
+    expect(RedisKeys.session.adminCredentials).toBe('admin:credentials')
+    expect(RedisKeys.session.adminCredentialsLegacy).toBe('session:admin_credentials')
     expect(RedisKeys.session.unifiedGeminiMappingByProvider('gemini-cli', 'h')).toBe(
       'unified_gemini_session_mapping:gemini-cli:h'
     )

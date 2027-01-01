@@ -254,13 +254,13 @@ const loadModels = async () => {
 onMounted(loadModels)
 
 // 格式化时间戳
-function formatTimestamp(timestamp) {
+const formatTimestamp = (timestamp) => {
   if (!timestamp) return '未知'
   return formatLocalDateTime(timestamp, 'MM-DD HH:mm') || '未知'
 }
 
 // 加载配置（仅 claude 平台支持）
-async function loadConfig() {
+const loadConfig = async () => {
   if (!props.account || props.account.platform !== 'claude') return
 
   loading.value = true
@@ -313,7 +313,7 @@ const saveConfig = async (closeAfter = false) => {
 }
 
 // 关闭模态框
-function handleClose() {
+const handleClose = () => {
   if (saving.value) return
   emit('close')
 }

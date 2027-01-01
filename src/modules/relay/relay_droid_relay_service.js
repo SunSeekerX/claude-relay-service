@@ -5,7 +5,7 @@ import { droidScheduler } from './relay_droid_scheduler.js'
 import { droidAccountService } from '../account/account_droid_service.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { redis } from '../../infra/redis.js'
-import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
+import { applyRateLimitTracking as trackRateLimit } from './relay_rate_limit_helper.js'
 import { logger } from '../../common/logger.js'
 import { onClientDisconnect } from '../../common/client_disconnect.js'
 import { runtimeAddon } from '../../common/runtime_addon.js'
@@ -113,29 +113,14 @@ class DroidRelayService {
     keyId = null,
     preCalculatedCost = null,
   ) {
-    if (!rateLimitInfo) {
-      return
-    }
-
-    try {
-      const { totalTokens, totalCost } = await updateRateLimitCounters(
-        rateLimitInfo,
-        usageSummary,
-        model,
-        keyId,
-        'droid',
-        preCalculatedCost,
-      )
-
-      if (totalTokens > 0) {
-        logger.api(`Updated rate limit token count${context}: +${totalTokens}`)
-      }
-      if (typeof totalCost === 'number' && totalCost > 0) {
-        logger.api(`Updated rate limit cost count${context}: +$${totalCost.toFixed(6)}`)
-      }
-    } catch (error) {
-      logger.error(`Failed to update rate limit counters${context}:`, error)
-    }
+    return trackRateLimit(rateLimitInfo, usageSummary, model, {
+      context,
+      keyId,
+      accountType: 'droid',
+      preCalculatedCost,
+      logLevel: 'api',
+      tokenSuffix: '',
+    })
   }
 
   _composeApiKeyStickyKey(accountId, endpointType, sessionHash) {

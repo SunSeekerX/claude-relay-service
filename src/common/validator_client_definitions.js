@@ -96,9 +96,6 @@ export const getAllClientDefinitions = () => Object.values(CLIENT_DEFINITIONS)
 export const getClientDefinitionById = (clientId) =>
   Object.values(CLIENT_DEFINITIONS).find((client) => client.id === clientId)
 
-// 检查客户端ID是否有效
-export const isValidClientId = (clientId) => Object.values(CLIENT_IDS).includes(clientId)
-
 /**
  * 检查路径是否允许指定客户端访问
  * @param {string} clientId - 客户端ID

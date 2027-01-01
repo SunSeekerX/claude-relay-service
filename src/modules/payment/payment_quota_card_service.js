@@ -426,9 +426,16 @@ class QuotaCardService {
           if (time.truncated) {
             warnings.push(`有效期已达上限，本次仅增加 ${time.timeAdded} ${time.timeUnit === 'hours' ? '小时' : '天'}`)
           }
-          if (card.type === 'time' && time.addedMs === 0) {
+        }
+        const timeAddedMs = time?.addedMs ?? 0
+        if (quotaAdded <= 0 && timeAddedMs <= 0) {
+          if (card.type === 'quota') {
+            throw new Error('额度已达上限，额度卡未使用')
+          }
+          if (card.type === 'time') {
             throw new Error('有效期已达上限，时间卡未使用')
           }
+          throw new Error('额度和有效期均已达上限，组合卡未使用')
         }
         // 未激活 Key 兑换时间卡累计时长，首次使用计时，撤销扣回该次实际新增时长。
         const data = {

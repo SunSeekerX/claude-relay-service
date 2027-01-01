@@ -4,18 +4,9 @@
 // - 无 call_id 的命名通知保留,仅在上游明确拒绝后按共享契约转换
 // - 禁止改写 custom 工具；禁止向下游发送内部字段
 
-import { isPlainObject } from '../../common/common_helper.js'
+import { isPlainObject, safeParseJson } from '../../common/common_helper.js'
 
-const safeJsonParse = (text) => {
-  if (typeof text !== 'string' || !text.trim()) {
-    return null
-  }
-  try {
-    return JSON.parse(text)
-  } catch {
-    return null
-  }
-}
+const safeJsonParse = (text) => (typeof text === 'string' && text.trim() ? safeParseJson(text, null) : null)
 
 const normalizeArguments = (args) => {
   if (args === null || args === undefined) {

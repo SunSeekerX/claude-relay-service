@@ -1,5 +1,6 @@
 import { redis } from '../../infra/redis.js'
 import { RedisLua } from '../../infra/redis_lua.js'
+import { logger } from '../../common/logger.js'
 import { pricingService } from '../pricing/pricing_service.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
@@ -138,4 +139,39 @@ export const updateRateLimitCounters = async (
   }
 
   return { totalTokens, totalCost, ratedCost }
+}
+
+// 统一限流计数更新包装（判空 + 异常捕获不阻断响应 + 日志输出）
+export const applyRateLimitTracking = async (
+  rateLimitInfo,
+  usageSummary,
+  model,
+  { context = '', keyId = null, accountType = null, preCalculatedCost = null, logLevel = 'debug', tokenSuffix = ' tokens' } = {},
+) => {
+  if (!rateLimitInfo) {
+    return
+  }
+
+  const label = context ? (context.startsWith(' ') ? context : ` (${context})`) : ''
+  const logFn = typeof logger[logLevel] === 'function' ? logger[logLevel].bind(logger) : logger.debug.bind(logger)
+
+  try {
+    const { totalTokens, totalCost } = await updateRateLimitCounters(
+      rateLimitInfo,
+      usageSummary,
+      model,
+      keyId,
+      accountType,
+      preCalculatedCost,
+    )
+
+    if (totalTokens > 0) {
+      logFn(`Updated rate limit token count${label}: +${totalTokens}${tokenSuffix}`)
+    }
+    if (typeof totalCost === 'number' && totalCost > 0) {
+      logFn(`Updated rate limit cost count${label}: +$${totalCost.toFixed(6)}`)
+    }
+  } catch (error) {
+    logger.error(`Failed to update rate limit counters${label}:`, error)
+  }
 }

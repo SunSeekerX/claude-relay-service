@@ -446,48 +446,82 @@ const selectPlan = (plan) => {
 }
 
 // ========== 下单 + 轮询 ==========
+let pollSessionId = 0
+let pollInFlight = false
+
 const clearTimers = () => {
-  if (pollTimer) clearInterval(pollTimer)
+  pollSessionId += 1
+  if (pollTimer) clearTimeout(pollTimer)
   if (countdownTimer) clearInterval(countdownTimer)
   pollTimer = null
   countdownTimer = null
 }
 
 const startCountdown = (expiresAt) => {
+  if (countdownTimer) {
+    clearInterval(countdownTimer)
+    countdownTimer = null
+  }
   const end = new Date(expiresAt).getTime()
   const tick = () => {
     const left = Math.max(0, Math.floor((end - Date.now()) / 1000))
     const mm = String(Math.floor(left / 60)).padStart(2, '0')
     const ss = String(left % 60).padStart(2, '0')
     countdown.value = `${mm}:${ss}`
-    if (left <= 0) clearInterval(countdownTimer)
+    if (left <= 0 && countdownTimer) {
+      clearInterval(countdownTimer)
+      countdownTimer = null
+    }
   }
   tick()
   countdownTimer = setInterval(tick, 1000)
 }
 
 const startPolling = () => {
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
   pollCount = 0
-  pollTimer = setInterval(async () => {
-    pollCount += 1
-    const res =
-      pollCount >= 4
-        ? await withSession((t) => verifyPaymentOrderApi(order.value.id, t))
-        : await withSession((t) => getPaymentOrderApi(order.value.id, t))
-    const o = isOk(res) ? res.data : null
-    if (!o) return
-    if (o.status === 'completed') {
-      clearTimers()
-      payState.value = 'success'
-      showToast('支付成功', 'success')
-      loadBalance()
-      emit('completed')
-    } else if (['expired', 'cancelled', 'failed'].includes(o.status)) {
-      clearTimers()
-      payState.value = 'select'
-      showToast('支付未完成，请重试', 'error')
+  const sessionId = ++pollSessionId
+  const scheduleNext = () => {
+    if (sessionId !== pollSessionId) return
+    pollTimer = setTimeout(pollOnce, 3000)
+  }
+  const pollOnce = async () => {
+    pollTimer = null
+    if (sessionId !== pollSessionId || pollInFlight) return
+    pollInFlight = true
+    try {
+      pollCount += 1
+      const currentOrderId = order.value?.id
+      if (!currentOrderId) return
+      const res =
+        pollCount >= 4
+          ? await withSession((t) => verifyPaymentOrderApi(currentOrderId, t))
+          : await withSession((t) => getPaymentOrderApi(currentOrderId, t))
+      if (sessionId !== pollSessionId) return
+      const o = isOk(res) ? res.data : null
+      if (o?.status === 'completed') {
+        clearTimers()
+        payState.value = 'success'
+        showToast('支付成功', 'success')
+        loadBalance()
+        emit('completed')
+        return
+      }
+      if (o && ['expired', 'cancelled', 'failed'].includes(o.status)) {
+        clearTimers()
+        payState.value = 'select'
+        showToast('支付未完成，请重试', 'error')
+        return
+      }
+    } finally {
+      pollInFlight = false
     }
-  }, 3000)
+    scheduleNext()
+  }
+  scheduleNext()
 }
 
 const handleCreateOrder = async () => {
@@ -500,6 +534,7 @@ const handleCreateOrder = async () => {
   })
   ordering.value = false
   if (!isOk(res)) return showToast(msgOf(res, '下单失败'), 'error')
+  clearTimers()
   order.value = res.data.order
   pay.value = res.data.pay || {}
   payState.value = 'paying'

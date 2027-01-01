@@ -1,11 +1,8 @@
-import { startRequestTiming, finishRequestTiming, getRequestTimings } from '../common/request_timing.js'
+import { startRequestTiming, finishRequestTiming } from '../common/request_timing.js'
 import { config } from '../../config/config.js'
 import { apiKeyService } from '../modules/apikey/apikey_service.js'
-import { userService } from '../modules/user/user_service.js'
-import { adminSessionActivitySeconds, assertAdminSessionActive } from '../modules/admin/admin_login_settings_service.js'
 import { logger } from '../common/logger.js'
 import * as httpAccessLog from '../common/http_access_log.js'
-import { httpRequestStats } from '../common/http_request_stats.js'
 import { redis } from './redis.js'
 import { ClientValidator } from '../common/validator_client_validator.js'
 import { ClaudeCodeValidator } from '../common/validator_client_claude_code_validator.js'
@@ -14,23 +11,13 @@ import { calculateWaitTimeStats } from '../common/stats_helper.js'
 import { isClaudeFamilyModel } from '../modules/relay/relay_model_helper.js'
 import { assertModelAccess, getRequestModels, modelAccessErrorBody } from '../modules/relay/relay_model_access.js'
 import { rejectResponsesBackground } from '../modules/relay/relay_responses_configuration.js'
-import { modelPromoService, PROMO_SNAPSHOT } from '../modules/pricing/pricing_model_promo_service.js'
 import { checkRelayPricing } from '../modules/relay/relay_pricing_admission.js'
-import { opsBuffer } from '../modules/relay/relay_ops_metrics.js'
-import {
-  buildFailedRequestDetailPayload,
-  shouldCaptureFailedRequestDetail,
-  upstreamTrace,
-} from '../modules/relay/relay_request_detail_helper.js'
-import { hasStreamContent, IncrementalSSEParser } from '../modules/relay/relay_sse_parser.js'
 import { RedisKeys, TTL } from './redis_key.js'
 import { RedisLua } from './redis_lua.js'
 import { balanceLedger } from '../modules/payment/payment_balance_ledger.js'
 import * as groupPolicy from '../modules/account/account_group_policy.js'
 import crypto from 'node:crypto'
 import { env } from '../../config/env.js'
-import { sendAuthFail, sendError, resolveStatusCode } from '../common/http_result.js'
-import { requestResourcesConfig } from '../../config/request_resources.js'
 import { getRequestRouteFormat, getDefaultRouteFormat } from '../modules/relay/relay_routing_contract.js'
 import {
   resolveRequestRoute,
@@ -45,38 +32,23 @@ import { applyRouteModel } from '../modules/relay/relay_route_model.js'
 import { routeErrorBody } from '../modules/relay/relay_routing_errors.js'
 import { buildGatewayClientError, formatApiKeyAuthError } from '../common/client_error_builder.js'
 import { apiKeySelfRenewalSettingsService } from '../modules/apikey/apikey_self_renewal_settings_service.js'
+import { stripQuery, isManagementJsonPath } from './middleware_error_handler.js'
 
-// 管理 JSON 面 vs 中转/运维面划分
-// 用 originalUrl（去 query）匹配前缀，避免子路由 req.path 变成相对路径导致误判
-const stripQuery = (url) => {
-  if (!url || typeof url !== 'string') {
-    return ''
-  }
-  const q = url.indexOf('?')
-  return q === -1 ? url : url.slice(0, q)
-}
-
-// 管理端 SPA / 用户门户 / 支付用户 JSON 等套 { code, msg, data } 的路径
-export const isManagementJsonPath = (req) => {
-  const path = stripQuery(req?.originalUrl || req?.url || '')
-  if (path.startsWith('/admin')) {
-    return true
-  }
-  if (path.startsWith('/users')) {
-    return true
-  }
-  if (path.startsWith('/web')) {
-    return true
-  }
-  if (path.startsWith('/apiStats')) {
-    return true
-  }
-  // /payment/* 管理/用户 JSON；webhook 渠道纯文本除外
-  if (path.startsWith('/payment') && !path.startsWith('/payment/webhook')) {
-    return true
-  }
-  return false
-}
+// 向后兼容重导出：拆分后的独立中间件仍经本入口统一对外暴露
+export {
+  authenticateAdmin,
+  authenticateUser,
+  authenticateUserOrAdmin,
+  requireAdmin,
+} from '../modules/admin/admin_auth_middleware.js'
+export { corsMiddleware } from './middleware_cors.js'
+export { requestLogger } from './middleware_access_log.js'
+export {
+  isManagementJsonPath,
+  securityMiddleware,
+  errorHandler,
+  requestSizeLimit,
+} from './middleware_error_handler.js'
 
 // 工具函数
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -1600,6 +1572,12 @@ export const authenticateApiKey = async (req, res, next) => {
       // 运行时字段：分组 USD hold 占用中的 groupId，由调度器 assert 写入，close/计费释放
       groupCostHoldGroupId: null,
       groupCostHoldMeta: null,
+      groupCostInput: groupPolicy.groupCostInput(
+        req.body,
+        req._crsRequestBodyBytes ?? req.headers['content-length'],
+        req._crsBillingModel,
+        validation.keyData.serviceRates,
+      ),
     }
     if (relayRoute) {
       req.apiKey = applyRouteBinding(req.apiKey, relayRoute)
@@ -1683,806 +1661,25 @@ export const authenticateApiKey = async (req, res, next) => {
   }
 }
 
-// 管理员验证中间件（优化版）
-export const authenticateAdmin = async (req, res, next) => {
-  const startTime = Date.now()
-
-  try {
-    // 安全提取token，支持多种方式
-    const token =
-      req.headers['authorization']?.replace(/^Bearer\s+/i, '') ||
-      req.cookies?.adminToken ||
-      req.headers['x-admin-token']
-
-    if (!token) {
-      logger.security(`Missing admin token attempt from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, 'Please provide an admin token')
-    }
-
-    // 基本token格式验证
-    if (typeof token !== 'string' || token.length < 32 || token.length > 512) {
-      logger.security(`Invalid admin token format from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, 'Admin token format is invalid')
-    }
-
-    // 获取管理员会话（带超时处理）
-    let lookupTimer
-    const adminSession = await Promise.race([
-      redis.getSession(token),
-      new Promise((_, reject) => {
-        lookupTimer = setTimeout(() => reject(new Error('Session lookup timeout')), 5000)
-      }),
-    ]).finally(() => clearTimeout(lookupTimer))
-
-    await assertAdminSessionActive(token, adminSession, true)
-    const now = new Date()
-
-    // 更新最后活动时间（异步，不阻塞请求）
-    redis
-      .setSession(
-        token,
-        {
-          ...adminSession,
-          lastActivity: now.toISOString(),
-        },
-        adminSessionActivitySeconds(adminSession),
-      )
-      .catch((error) => {
-        logger.error('Failed to update admin session activity:', error)
-      })
-
-    // 设置管理员信息（只包含必要信息）
-    req.admin = {
-      username: adminSession.username,
-      sessionId: token,
-      loginTime: adminSession.loginTime,
-    }
-
-    const authDuration = Date.now() - startTime
-    req._authInfo = `${adminSession.username} ${authDuration}ms`
-    logger.debug(`Admin authenticated: ${adminSession.username} in ${authDuration}ms`)
-
-    return next()
-  } catch (error) {
-    if (error.statusCode === 401) {
-      logger.security(`Rejected admin session from ${req.ip ?? 'unknown'}: ${error.message}`)
-      return sendAuthFail(res, 401, error.message)
-    }
-    const authDuration = Date.now() - startTime
-    logger.error(`Admin authentication error (${authDuration}ms):`, {
-      error: error.message,
-      ip: req.ip,
-      userAgent: req.get('User-Agent'),
-      url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
-    })
-
-    return sendAuthFail(res, 500, 'Internal server error during admin authentication')
-  }
-}
-
-// 用户验证中间件
-export const authenticateUser = async (req, res, next) => {
-  const startTime = Date.now()
-
-  try {
-    // 优先读取显式用户令牌 x-user-token / userToken cookie，避免同浏览器登录管理后台时被管理员 Authorization 头覆盖
-    const sessionToken =
-      req.headers['x-user-token'] || req.cookies?.userToken || req.headers['authorization']?.replace(/^Bearer\s+/i, '')
-
-    if (!sessionToken) {
-      logger.security(`Missing user session token attempt from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, '请先登录用户账号 / Please sign in to access this resource.')
-    }
-
-    // 基本token格式验证
-    if (typeof sessionToken !== 'string' || sessionToken.length < 32 || sessionToken.length > 128) {
-      logger.security(`Invalid user session token format from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, '登录会话凭证格式无效 / Session token format is invalid.')
-    }
-
-    // 验证用户会话
-    const sessionValidation = await userService.validateUserSession(sessionToken)
-
-    if (!sessionValidation) {
-      logger.security(`Invalid user session token attempt from ${req.ip || 'unknown'}`)
-      return sendAuthFail(res, 401, '登录会话无效或已过期，请重新登录 / Invalid or expired user session.')
-    }
-
-    const { session, user } = sessionValidation
-
-    // 检查用户是否被禁用
-    if (!user.isActive) {
-      logger.security(`Disabled user login attempt: ${user.username} from ${req.ip || 'unknown'}`)
-      return sendAuthFail(
-        res,
-        403,
-        '您的用户账号已被停用，请联系管理员 / Your account has been disabled. Please contact administrator.',
-      )
-    }
-
-    // 设置用户信息（只包含必要信息）
-    req.user = {
-      id: user.id,
-      username: user.username,
-      email: user.email,
-      displayName: user.displayName,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      role: user.role,
-      sessionToken,
-      sessionCreatedAt: session.createdAt,
-    }
-
-    const authDuration = Date.now() - startTime
-    logger.info(`User authenticated: ${user.username} (${user.id}) in ${authDuration}ms`)
-
-    return next()
-  } catch (error) {
-    const authDuration = Date.now() - startTime
-    logger.error(`User authentication error (${authDuration}ms):`, {
-      error: error.message,
-      ip: req.ip,
-      userAgent: req.get('User-Agent'),
-      url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
-    })
-
-    return sendAuthFail(
-      res,
-      500,
-      '用户认证服务内部错误，请稍后重试 / Internal server error during user authentication.',
-    )
-  }
-}
-
-// 用户或管理员验证中间件（支持两种身份）
-export const authenticateUserOrAdmin = async (req, res, next) => {
-  const startTime = Date.now()
-
-  try {
-    // 检查是否有管理员token
-    const adminToken =
-      req.headers['authorization']?.replace(/^Bearer\s+/i, '') ||
-      req.cookies?.adminToken ||
-      req.headers['x-admin-token']
-
-    // 检查是否有用户session token
-    const userToken =
-      req.headers['x-user-token'] ||
-      req.cookies?.userToken ||
-      (!adminToken ? req.headers['authorization']?.replace(/^Bearer\s+/i, '') : null)
-
-    // 优先尝试管理员认证
-    if (adminToken) {
-      try {
-        const adminSession = await redis.getSession(adminToken)
-        await assertAdminSessionActive(adminToken, adminSession)
-        if (adminSession.sessionTimeoutSeconds !== undefined) {
-          await redis.setSession(
-            adminToken,
-            { ...adminSession, lastActivity: new Date().toISOString() },
-            adminSessionActivitySeconds(adminSession),
-          )
-        }
-        req.admin = {
-          username: adminSession.username,
-          sessionId: adminToken,
-          loginTime: adminSession.loginTime,
-        }
-        req.userType = 'admin'
-
-        const authDuration = Date.now() - startTime
-        req._authInfo = `${adminSession.username} ${authDuration}ms`
-        logger.debug(`Admin authenticated: ${adminSession.username} in ${authDuration}ms`)
-        return next()
-      } catch (error) {
-        logger.debug('Admin authentication failed, trying user authentication:', error.message)
-      }
-    }
-
-    // 尝试用户认证
-    if (userToken) {
-      try {
-        const sessionValidation = await userService.validateUserSession(userToken)
-        if (sessionValidation) {
-          const { session, user } = sessionValidation
-
-          if (user.isActive) {
-            req.user = {
-              id: user.id,
-              username: user.username,
-              email: user.email,
-              displayName: user.displayName,
-              firstName: user.firstName,
-              lastName: user.lastName,
-              role: user.role,
-              sessionToken: userToken,
-              sessionCreatedAt: session.createdAt,
-            }
-            req.userType = 'user'
-
-            const authDuration = Date.now() - startTime
-            logger.info(`User authenticated: ${user.username} (${user.id}) in ${authDuration}ms`)
-            return next()
-          }
-        }
-      } catch (error) {
-        logger.debug('User authentication failed:', error.message)
-      }
-    }
-
-    // 如果都失败了，返回未授权
-    logger.security(`Authentication failed from ${req.ip || 'unknown'}`)
-    return sendAuthFail(res, 401, 'Please login as user or admin to access this resource')
-  } catch (error) {
-    const authDuration = Date.now() - startTime
-    logger.error(`User/Admin authentication error (${authDuration}ms):`, {
-      error: error.message,
-      ip: req.ip,
-      userAgent: req.get('User-Agent'),
-      url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
-    })
-
-    return sendAuthFail(res, 500, 'Internal server error during authentication')
-  }
-}
-
-// 权限检查中间件
-export const requireRole = (allowedRoles) => (req, res, next) => {
-  // 管理员始终有权限
-  if (req.admin) {
-    return next()
-  }
-
-  // 检查用户角色
-  if (req.user) {
-    const userRole = req.user.role
-    const allowed = Array.isArray(allowedRoles) ? allowedRoles : [allowedRoles]
-
-    if (allowed.includes(userRole)) {
-      return next()
-    } else {
-      logger.security(
-        `Access denied for user ${req.user.username} (role: ${userRole}) to ${httpAccessLog.sanitizeUrlForLog(req.originalUrl)}`,
-      )
-      return sendAuthFail(res, 403, `This resource requires one of the following roles: ${allowed.join(', ')}`)
-    }
-  }
-
-  return sendAuthFail(res, 401, 'Please login to access this resource')
-}
-
-// 管理员权限检查中间件
-export const requireAdmin = (req, res, next) => {
-  if (req.admin) {
-    return next()
-  }
-
-  // 检查是否是admin角色的用户
-  if (req.user && req.user.role === 'admin') {
-    return next()
-  }
-
-  logger.security(`Admin access denied for ${req.user?.username || 'unknown'} from ${req.ip || 'unknown'}`)
-  return sendAuthFail(res, 403, 'This resource requires administrator privileges')
-}
-
-// 注意：使用统计现在直接在/api/v1/messages路由中处理，
-// 以便从Claude API响应中提取真实的usage数据
-
-// CORS中间件（优化版，支持Chrome插件）
-export const corsMiddleware = (req, res, next) => {
-  const { origin } = req.headers
-
-  // 允许的源（可以从配置文件读取）
-  const allowedOrigins = [
-    'http://localhost:3000',
-    'https://localhost:3000',
-    'http://127.0.0.1:3000',
-    'https://127.0.0.1:3000',
-  ]
-
-  // 检查是否为Chrome插件请求
-  const isChromeExtension = origin && origin.startsWith('chrome-extension://')
-
-  // 设置CORS头
-  if (allowedOrigins.includes(origin) || !origin || isChromeExtension) {
-    res.header('Access-Control-Allow-Origin', origin || '*')
-  }
-
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-  res.header(
-    'Access-Control-Allow-Headers',
-    [
-      'Origin',
-      'X-Requested-With',
-      'Content-Type',
-      'Accept',
-      'Authorization',
-      'x-api-key',
-      'x-api-key-search',
-      'x-goog-api-key',
-      'api-key',
-      'x-admin-token',
-      'anthropic-version',
-      'anthropic-dangerous-direct-browser-access',
-    ].join(', '),
-  )
-
-  res.header('Access-Control-Expose-Headers', ['X-Request-ID', 'Content-Type'].join(', '))
-
-  res.header('Access-Control-Max-Age', '86400') //24小时预检缓存
-  res.header('Access-Control-Allow-Credentials', 'true')
-
-  if (req.method === 'OPTIONS') {
-    res.status(204).end()
-  } else {
-    next()
-  }
-}
-
-// 请求日志中间件（优化版）
-export const requestLogger = (req, res, next) => {
-  const start = Date.now()
-  const requestId = Math.random().toString(36).substring(2, 15)
-  httpRequestStats.observe(req, res)
-
-  req.requestId = requestId
-  req.requestStartedAt = start
-  if (req.method === 'POST') {
-    req[PROMO_SNAPSHOT] = modelPromoService.capture(start)
-  }
-  // 首包耗时（TTFT）：第一次向客户端写出「像模型内容」的 body 的时刻 - 请求开始
-  // 对齐 new-api FirstResponseTime / sub2api first_token_ms
-  // 跳过纯 SSE 控制帧（message_start / ping / 空 data），避免把协议开场误记为首字
-  req.firstTokenMs = null
-  req.firstTokenAt = null
-  if (!res._firstTokenTimerAttached) {
-    res._firstTokenTimerAttached = true
-    const originalWrite = res.write.bind(res)
-    let firstParser
-    const writesContent = (chunk) => {
-      if (res.statusCode >= 400 || !chunk?.length) {
-        return false
-      }
-      if (req._crsParsedFrame?.frame === chunk) {
-        return hasStreamContent(req._crsParsedFrame.event.data)
-      }
-      if (!String(res.get('Content-Type') ?? '').includes('text/event-stream') && req.body?.stream !== true) {
-        return typeof chunk !== 'string' || Boolean(chunk.trim())
-      }
-      firstParser ??= new IncrementalSSEParser()
-      try {
-        return firstParser.feed(chunk).some((event) => event.type === 'data' && hasStreamContent(event.data))
-      } catch (error) {
-        // 监控解析不能影响转发，超大帧沿用中转解析器自己的错误处理。
-        firstParser = null
-        logger.warn('First content observation failed', { error, requestId })
-        return false
-      }
-    }
-    res.write = (chunk, encoding, callback) => {
-      if (req.firstTokenAt === null && writesContent(chunk)) {
-        req.firstTokenAt = Date.now()
-        req.firstTokenMs = Math.max(0, req.firstTokenAt - start)
-        firstParser = null
-      }
-
-      return originalWrite(chunk, encoding, callback)
-    }
-  }
-  res.setHeader('X-Request-ID', requestId)
-
-  const clientIP = req.ip || req.connection?.remoteAddress || req.socket?.remoteAddress || 'unknown'
-  const userAgent = req.get('User-Agent') || 'unknown'
-  const referer = req.get('Referer') || 'none'
-
-  const isDebugRoute = req.originalUrl.includes('event_logging')
-  const logBody = isManagementJsonPath(req)
-  if (req.originalUrl !== '/health' && logger.isDebugEnabled?.()) {
-    logger.debug(`> [${requestId}] ${req.method} ${httpAccessLog.sanitizeUrlForLog(req.originalUrl)}`, {
-      ip: clientIP,
-      // 入口 debug 也摘要，避免 body 刷屏
-      body:
-        logBody && req.body && Object.keys(req.body).length > 0
-          ? httpAccessLog.summarizeForLog(req.body, 'console')
-          : undefined,
-    })
-  }
-
-  // 请求明细与错误分类共用 JSON 快照。转发访问日志仅写协议终态和追踪标识。
-  const originalJson = res.json.bind(res)
-  res.json = (body) => {
-    req._crsResponseBody = body
-    return originalJson(body)
-  }
-
-  let logged = false
-  let responseEndedAt = null
-  let clientDisconnected = false
-  const logRequest = () => {
-    if (logged || responseEndedAt === null) {
-      return
-    }
-    logged = true
-    if (req.originalUrl === '/health') {
-      return
-    }
-    const duration = responseEndedAt - start
-    finishRequestTiming(req, 'authentication')
-    const contentLength = res.get('Content-Length') || '0'
-    const status = clientDisconnected && !res.headersSent ? 499 : res.statusCode
-
-    const queryIdx = req.originalUrl.indexOf('?')
-    const pathOnly = queryIdx > -1 ? req.originalUrl.substring(0, queryIdx) : req.originalUrl
-    const query = queryIdx > -1 ? req.originalUrl.substring(queryIdx + 1) : undefined
-
-    const responseBody = req._crsResponseBody
-    const payload = httpAccessLog.buildAccessLogPayload({
-      statusCode: status,
-      method: req.method,
-      url: pathOnly,
-      durationMs: duration,
-      contentLength,
-      requestId,
-      apiKey: req.apiKey ? { id: req.apiKey.id, name: req.apiKey.name } : undefined,
-      authInfo: req._authInfo,
-      ip: clientIP,
-      userAgent,
-      referer,
-      requestBody: logBody && req.method !== 'GET' ? req.body : undefined,
-      responseBody: logBody ? responseBody : undefined,
-      query,
-      includeConsoleDetails: (logger.consoleLogFormat ?? 'compact') !== 'compact' || status >= 400,
-    })
-    const usage = req._crsUsageSummary
-    const result = req._crsRelayResult
-    const trace = upstreamTrace(req)
-    const relayMeta = {
-      ...trace,
-      model: usage?.model ?? req._crsRequestedModel ?? req.body?.model,
-      accountId: usage?.accountId ?? req._crsAccountId,
-      accountType: usage?.accountType ?? req._crsAccountType,
-      accountName: req._crsAccountName,
-      protocolTerminal: usage?.protocolTerminal ?? req._crsProtocolTerminal,
-      ...(usage ? { usage } : {}),
-      ...(result ? { relayStatusCode: result.statusCode, errorCode: result.errorCode, hasUsage: result.hasUsage } : {}),
-      ...(result?.unmeteredFailure && { unmeteredFailure: true }),
-      ...(clientDisconnected ? { clientDisconnected: true, drainDurationMs: Date.now() - responseEndedAt } : {}),
-    }
-    Object.assign(payload.consoleMeta, relayMeta)
-    Object.assign(payload.fileMeta, relayMeta)
-    if ((clientDisconnected || result?.statusCode >= 400) && status < 400) {
-      payload.level = 'warn'
-    }
-
-    // consoleMeta 给控制台树；file 侧 winston 同一 meta 用摘要后的 fileMeta 合并
-    // logger 约定：第二参 meta 同时进 console/file；用摘要后的 console 友好结构，避免不可读 dump
-    const meta = {
-      ...payload.consoleMeta,
-      timings: getRequestTimings(req),
-      // 文件诊断字段（logger console 会跳过过长/低价值的，见 CONSOLE_SKIP）
-      _file: payload.fileMeta,
-      // 控制台主行彩色（文件仍用 payload.message 纯文本）
-      _coloredMessage: payload.coloredMessage,
-      _accessMetaLines: () => httpAccessLog.formatAccessConsoleLines(payload),
-    }
-
-    if (isDebugRoute) {
-      logger.debug(payload.message, meta)
-    } else {
-      logger[payload.level](payload.message, meta)
-    }
-
-    const streaming = req.body?.stream === true || String(res.get('Content-Type') ?? '').includes('text/event-stream')
-    if (req._relayOpsKey && (relayMeta.model || req._crsBillingModel || req._relayOpsCode || result || usage)) {
-      opsBuffer.observe({
-        ...trace,
-        requestId,
-        keyId: req._relayOpsKey,
-        model: relayMeta.model ?? req._crsBillingModel,
-        platform: relayMeta.accountType ?? req.apiKey?._relayRoute?.provider,
-        account: relayMeta.accountId,
-        route: req.apiKey?._relayRoute?.code ?? req.params?.routeCode ?? '默认',
-        requested: req._relayRouteModel?.requestedModel ?? req._relayOpsRequested ?? req.body?.model,
-        mapped: req._relayRouteModel?.mappedModel ?? req._crsRequestedModel,
-        selection: req.apiKey?._ops?.reason ?? req._relayOpsSelection,
-        format: req._relayOpsFormat,
-        requestedServiceTier: req._relayOpsRequestedTier ?? usage?.requestedServiceTier ?? req.body?.service_tier,
-        upstreamServiceTier: usage?.upstreamServiceTier ?? req._crsUpstreamServiceTier,
-        serviceTier: usage?.serviceTier,
-        status,
-        relayStatus: result?.statusCode,
-        terminal: relayMeta.protocolTerminal,
-        code: req._relayOpsCode ?? result?.errorCode,
-        errorBody: status >= 400 ? responseBody : null,
-        errorMessage: result?.errorMessage,
-        upstreamHeaders: Boolean(req._crsUpstreamHeaders),
-        disconnected: clientDisconnected,
-        stream: streaming,
-        hasUsage: Boolean(usage || result?.hasUsage || req._opsReportedUsage),
-        tokenCountEstimate: usage?.tokenCountEstimate,
-        durationMs: duration,
-        firstTokenMs: req.firstTokenMs,
-        timings: meta.timings,
-        inputTokens: usage?.inputTokens ?? req._opsReportedUsage?.promptTokenCount,
-        outputTokens: usage?.outputTokens ?? req._opsReportedUsage?.candidatesTokenCount,
-        cost: usage?.cost,
-      })
-    }
-    const waitMs = streaming ? req.firstTokenMs : duration
-    if (waitMs > 5000) {
-      const kind = streaming ? 'Slow first token' : 'Slow request'
-      logger.warn(`${kind}: ${waitMs}ms ${req.method} ${pathOnly}`, { requestId, durationMs: duration })
-    }
-
-    // 失败转发请求写入请求明细（成功路径仍由 recordUsage 采集，这里只补 4xx/5xx）
-    // DEC_20260904_162520 失败也要可见 status/error，避免列表只见成功
-    if (
-      !req._crsUsageDetailHandled &&
-      shouldCaptureFailedRequestDetail({ statusCode: status, path: pathOnly, apiKeyId: req.apiKey?.id })
-    ) {
-      import('../modules/relay/relay_request_detail_service.js')
-        .then(({ requestDetailService }) =>
-          requestDetailService.captureRequestDetail(
-            buildFailedRequestDetailPayload({
-              req,
-              statusCode: status,
-              durationMs: duration,
-              responseBody,
-              path: pathOnly,
-            }),
-          ),
-        )
-        .catch((error) => logger.error('Failed to capture request error', { error, requestId }))
-    }
-  }
-  req._crsFinalizeRequestLog = logRequest
-  let finished = false
-  res.once('finish', () => {
-    finished = true
-    responseEndedAt ??= Date.now()
-    if (!req._crsRequestResourcesActive) {
-      logRequest()
-    }
-  })
-  res.once('close', () => {
-    if (finished) {
-      return
-    }
-    clientDisconnected = true
-    responseEndedAt ??= Date.now()
-    if (!req._crsRequestResourcesActive) {
-      logRequest()
-    }
-  })
-
-  res.on('error', (error) => {
-    const duration = Date.now() - start
-    logger.error(`[${requestId}] Response error after ${duration}ms:`, error)
-  })
-
-  next()
-}
-
-// 安全中间件（增强版）
-export const securityMiddleware = (req, res, next) => {
-  // 设置基础安全头
-  res.setHeader('X-Content-Type-Options', 'nosniff')
-  res.setHeader('X-Frame-Options', 'DENY')
-  res.setHeader('X-XSS-Protection', '1; mode=block')
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
-
-  // 添加更多安全头
-  res.setHeader('X-DNS-Prefetch-Control', 'off')
-  res.setHeader('X-Download-Options', 'noopen')
-  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none')
-
-  // Cross-Origin-Opener-Policy (仅对可信来源设置)
-  const host = req.get('host') || ''
-  const isLocalhost = host.includes('localhost') || host.includes('127.0.0.1') || host.includes('0.0.0.0')
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https'
-
-  if (isLocalhost || isHttps) {
-    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
-    res.setHeader('Origin-Agent-Cluster', '?1')
-  }
-
-  // Content Security Policy (适用于web界面)
-  if (req.path.startsWith('/web') || req.path === '/') {
-    res.setHeader(
-      'Content-Security-Policy',
-      [
-        "default-src 'self'",
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://unpkg.com https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://cdn.bootcdn.net",
-        "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://cdn.bootcdn.net",
-        "font-src 'self' https://cdnjs.cloudflare.com https://cdn.bootcdn.net",
-        "img-src 'self' data:",
-        "connect-src 'self'",
-        "frame-ancestors 'none'",
-        "base-uri 'self'",
-        "form-action 'self'",
-      ].join('; '),
-    )
-  }
-
-  // Strict Transport Security (HTTPS)
-  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
-    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains')
-  }
-
-  // 移除泄露服务器信息的头
-  res.removeHeader('X-Powered-By')
-  res.removeHeader('Server')
-
-  // 防止信息泄露
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
-  res.setHeader('Pragma', 'no-cache')
-  res.setHeader('Expires', '0')
-
-  next()
-}
-
-// 错误处理中间件（增强版）
-export const errorHandler = (error, req, res, _next) => {
-  // 流已开始后禁止二次写头/体（SSE/下载后段异常只记日志）
-  if (res.headersSent) {
-    logger.error('Unhandled error after headers sent:', error)
-    return
-  }
-
-  const requestId = req.requestId || 'unknown'
-  const isDevelopment = env.NODE_ENV === 'development'
-  const management = isManagementJsonPath(req)
-
-  // 解析 HTTP status：statusCode 优先于 status（服务层惯例）
-  let statusCode = resolveStatusCode(error, 500)
-  if (error?.name === 'ValidationError' || error?.name === 'CastError') {
-    statusCode = 400
-  } else if (error?.name === 'MongoError' || error?.name === 'RedisError') {
-    statusCode = 503
-  } else if (error?.name === 'TimeoutError') {
-    statusCode = 408
-  } else if (error?.name === 'SyntaxError' || error?.type === 'entity.parse.failed') {
-    // body-parser / express.json 非法 JSON
-    statusCode = 400
-  } else if (error?.statusCode === 413 || error?.status === 413 || error?.name === 'PayloadTooLargeError') {
-    statusCode = 413
-  }
-
-  const logPayload = {
-    error: error?.message,
-    stack: error?.stack,
-    url: httpAccessLog.sanitizeUrlForLog(req.originalUrl),
-    method: req.method,
-    ip: req.ip || 'unknown',
-    userAgent: req.get('User-Agent') || 'unknown',
-    apiKey: req.apiKey ? req.apiKey.id : 'none',
-    admin: req.admin ? req.admin.username : 'none',
-    surface: management ? 'management' : 'other',
-  }
-  if (statusCode >= 500) {
-    logger.error(`[${requestId}] Unhandled error:`, logPayload)
-    console.error(error)
-  } else {
-    logger.warn(`[${requestId}] Request error ${statusCode}: ${error?.message || error}`)
-  }
-
-  res.setHeader('X-Request-ID', requestId)
-
-  // 管理 JSON 面：统一 { code, msg, requestId }；/admin 与 /web 保持中文，公开与用户面使用中英双语
-  if (management) {
-    const requestPath = stripQuery(req?.originalUrl || req?.url || '')
-    const adminSurface = requestPath.startsWith('/admin') || requestPath.startsWith('/web')
-    let msg
-    if (statusCode === 400 && (error?.name === 'SyntaxError' || error?.type === 'entity.parse.failed')) {
-      msg = adminSurface ? '请求格式错误' : '请求体 JSON 格式错误 / Invalid JSON request body.'
-    } else if (statusCode < 500) {
-      const raw = error?.message || (adminSurface ? '请求失败' : '请求失败 / Request failed.')
-      msg = adminSurface
-        ? raw
-        : buildGatewayClientError({ statusCode, protocol: 'openai', message: raw }).body.error.message
-    } else if (isDevelopment && error?.message) {
-      msg = error.message
-    } else {
-      msg = adminSurface ? '服务器内部错误' : '服务器内部错误，请稍后重试 / Internal server error, please retry later.'
-    }
-    return sendError(res, error, {
-      msg,
-      requestId,
-      fallbackStatus: statusCode,
-      ...(!adminSurface
-        ? { serverMsg: '服务器内部错误，请稍后重试 / Internal server error, please retry later.' }
-        : {}),
-    })
-  }
-
-  // 非管理面（中转协议等）：按入站协议输出标准嵌套 error 信封 + 中英双语文案
-  let code = 'internal_server_error'
-  let userMessage = '服务器内部错误，请稍后重试 / Something went wrong. Please retry later.'
-  if (statusCode === 400) {
-    const isJsonSyntax = error?.name === 'SyntaxError' || error?.type === 'entity.parse.failed'
-    code = isJsonSyntax ? 'invalid_json' : error?.code || 'invalid_request_error'
-    userMessage = isJsonSyntax
-      ? '请求体 JSON 格式无效 / Invalid JSON body.'
-      : error?.message || '请求参数无效 / Invalid request.'
-  } else if (statusCode === 413) {
-    code = 'payload_too_large'
-    userMessage = '请求体大小超出限制 / Request body size exceeds limit.'
-  } else if (statusCode === 408) {
-    code = 'request_timeout'
-    userMessage = '请求处理超时，请稍后重试 / Request took too long to process.'
-  } else if (statusCode === 503) {
-    code = 'service_unavailable'
-    userMessage = '服务暂时不可用，请稍后重试 / Service temporarily unavailable, please retry later.'
-  } else if (isDevelopment && error?.message) {
-    userMessage = error.message
-  }
-
-  const extra = {
-    requestId,
-    timestamp: new Date().toISOString(),
-  }
-  if (isDevelopment) {
-    extra.stack = error?.stack
-    extra.url = httpAccessLog.sanitizeUrlForLog(req.originalUrl)
-    extra.method = req.method
-  }
-  const gatewayError = buildGatewayClientError({
-    req,
-    statusCode,
-    code,
-    message: isDevelopment && error?.message ? error.message : userMessage,
-    extra,
-  })
-  return res.status(gatewayError.statusCode).json(gatewayError.body)
-}
-
-// 请求大小限制中间件
-export const requestSizeLimit = (req, res, next) => {
-  const maxSize = requestResourcesConfig.maxBodyBytes
-  const MAX_SIZE_MB = maxSize / 1024 / 1024
-  const contentLength = parseInt(req.headers['content-length'] || '0')
-
-  if (contentLength > maxSize) {
-    logger.security(`Request too large: ${contentLength} bytes from ${req.ip}`)
-    if (isManagementJsonPath(req)) {
-      const requestPath = stripQuery(req?.originalUrl || req?.url || '')
-      const adminSurface = requestPath.startsWith('/admin') || requestPath.startsWith('/web')
-      return sendAuthFail(
-        res,
-        413,
-        adminSurface
-          ? `请求体大小超出限制（上限 ${MAX_SIZE_MB}MB）`
-          : `请求体大小超出限制（上限 ${MAX_SIZE_MB}MB） / Request body size exceeds limit (${MAX_SIZE_MB}MB).`,
-      )
-    }
-    return res.status(413).json(
-      buildGatewayClientError({
-        req,
-        statusCode: 413,
-        code: 'payload_too_large',
-        message: `请求体大小超出限制（上限 ${MAX_SIZE_MB}MB） / Request body size exceeds limit (${MAX_SIZE_MB}MB).`,
-        extra: { limit: `${MAX_SIZE_MB}MB` },
-      }).body,
-    )
-  }
-
-  return next()
-}
-
 const PRE_BODY_RELAY_PATH_RE =
   /^\/(?:api\/v1|v1|v1beta|claude|openai|azure|gemini|droid|grok|responses|r\/[^/]+)(?:\/|$)/i
 
+// 仅对大包（> 256KB）或未知长度 chunked 写请求在前置门控触发 Redis 全量校验；
+// 占 99% 流量的常规小请求只做 O(1) 头部格式快拒，随后由正式 authenticateApiKey 实时校验 Redis，避免双重全量鉴权。
+export const PRE_BODY_AUTH_REDIS_THRESHOLD_BYTES = 256 * 1024
+
 // 正文解析与在途内存预占前的轻量快拒门控：
-// 1. 仅拒绝已明确无效/禁用/过期/额度耗尽的带体写请求，避免数百 MB 无效大包进入 V8 堆后再 401/402
-// 2. 严禁缓存或复用鉴权快照，放行后正式 authenticateApiKey 仍实时复验 Redis（防上传期间禁用/换 Key/超额）
+// 1. 对全部带体写请求执行零 Redis 的 API Key 存在性/长度格式快拒
+// 2. 仅对大包（content-length > 256KB）或 transfer-encoding: chunked 提前查 Redis 拒绝无效/欠费大包，避免打爆 V8 堆
+// 3. 严禁缓存或复用鉴权快照，放行后正式 authenticateApiKey 仍实时复验 Redis（防上传期间禁用/换 Key/超额）
 export const preBodyRelayAuthGuard = async (req, res, next) => {
   try {
     if (!['POST', 'PUT', 'PATCH'].includes(req.method)) {
       return next()
     }
-    const hasBody = Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'] !== undefined
+    const contentLength = Number(req.headers['content-length'])
+    const hasChunked = req.headers['transfer-encoding'] !== undefined
+    const hasBody = (Number.isFinite(contentLength) && contentLength > 0) || hasChunked
     if (!hasBody) {
       return next()
     }
@@ -2528,6 +1725,14 @@ export const preBodyRelayAuthGuard = async (req, res, next) => {
           message: authError.message,
         }).body,
       )
+    }
+    const thresholdBytes =
+      Number.isFinite(Number(config.security?.preBodyAuthMinBytes)) && Number(config.security.preBodyAuthMinBytes) >= 0
+        ? Number(config.security.preBodyAuthMinBytes)
+        : PRE_BODY_AUTH_REDIS_THRESHOLD_BYTES
+    const needsPreBodyRedisCheck = hasChunked || (Number.isFinite(contentLength) && contentLength > thresholdBytes)
+    if (!needsPreBodyRedisCheck) {
+      return next()
     }
     // 仅只读校验，禁止提前激活首次使用型（first_use）Key
     const validation = await apiKeyService.validateApiKey(apiKey, { skipActivation: true })

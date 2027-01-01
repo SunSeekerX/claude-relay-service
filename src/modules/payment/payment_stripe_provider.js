@@ -6,6 +6,19 @@ import { BasePaymentProvider } from './payment_base_payment_provider.js'
 // config: { secretKey, webhookSecret, successUrl, cancelUrl }
 
 const STRIPE_API = 'https://api.stripe.com/v1'
+const STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300
+
+const timingSafeEqualStr = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) {
+    return false
+  }
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) {
+    return false
+  }
+  return crypto.timingSafeEqual(bufA, bufB)
+}
 
 export class StripeProvider extends BasePaymentProvider {
   get providerKey() {
@@ -52,29 +65,83 @@ export class StripeProvider extends BasePaymentProvider {
     }
   }
 
+  _isSessionPaid(session) {
+    return Boolean(session && session.payment_status === 'paid')
+  }
+
+  _mapRefundStatus(status) {
+    if (status === 'succeeded') {
+      return 'succeeded'
+    }
+    if (status === 'pending' || status === 'requires_action') {
+      return 'processing'
+    }
+    if (status === 'failed' || status === 'canceled') {
+      return 'failed'
+    }
+    return ''
+  }
+
   extractOutTradeNo(rawBody) {
     const obj = (this._parseEvent(rawBody).data || {}).object || {}
     return (obj.metadata && obj.metadata.outTradeNo) || obj.client_reference_id || null
   }
 
   async verifyWebhook(rawBody, headers, config) {
+    if (!config || typeof config.webhookSecret !== 'string' || !config.webhookSecret) {
+      return { success: false }
+    }
     // Stripe-Signature: t=ts,v1=sig；sig = HMAC-SHA256(`${t}.${rawBody}`, webhookSecret)
-    const header = headers['stripe-signature'] || headers['Stripe-Signature'] || ''
-    const parts = {}
+    const header = (headers && (headers['stripe-signature'] || headers['Stripe-Signature'])) || ''
+    if (typeof header !== 'string' || !header) {
+      return { success: false }
+    }
+    let timestampStr = ''
+    const v1Sigs = []
     for (const seg of header.split(',')) {
       const idx = seg.indexOf('=')
       if (idx > 0) {
-        parts[seg.slice(0, idx).trim()] = seg.slice(idx + 1)
+        const key = seg.slice(0, idx).trim()
+        const value = seg.slice(idx + 1).trim()
+        if (key === 't' && !timestampStr) {
+          timestampStr = value
+        } else if (key === 'v1' && value) {
+          v1Sigs.push(value)
+        }
       }
     }
+    if (!/^\d+$/.test(timestampStr) || v1Sigs.length === 0) {
+      return { success: false }
+    }
+    const timestamp = Number(timestampStr)
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    if (!Number.isFinite(timestamp) || Math.abs(nowSeconds - timestamp) > STRIPE_WEBHOOK_TOLERANCE_SECONDS) {
+      return { success: false }
+    }
     const expected = crypto
-      .createHmac('sha256', config.webhookSecret || '')
-      .update(`${parts.t}.${rawBody}`, 'utf8')
+      .createHmac('sha256', config.webhookSecret)
+      .update(`${timestampStr}.${rawBody}`, 'utf8')
       .digest('hex')
-    const signed = Boolean(parts.v1) && expected === parts.v1
+    const signed = v1Sigs.some((sig) => timingSafeEqualStr(expected, sig.toLowerCase()))
     const event = this._parseEvent(rawBody)
     const obj = (event.data || {}).object || {}
-    const paid = event.type === 'checkout.session.completed' && obj.payment_status === 'paid'
+    if (['refund.updated', 'refund.failed', 'charge.refund.updated'].includes(event.type)) {
+      const refundStatus = this._mapRefundStatus(obj.status || (event.type === 'refund.failed' ? 'failed' : ''))
+      return {
+        eventKind: 'refund',
+        outTradeNo: (obj.metadata && obj.metadata.outTradeNo) || '',
+        orderId: (obj.metadata && obj.metadata.orderId) || '',
+        tradeNo: obj.payment_intent || '',
+        refundId: obj.id || '',
+        refundAmount: (obj.amount || 0) / 100,
+        refundStatus,
+        message: obj.failure_reason || obj.status || event.type,
+        success: signed && Boolean(refundStatus),
+      }
+    }
+    const paid =
+      (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') &&
+      this._isSessionPaid(obj)
     return {
       outTradeNo: (obj.metadata && obj.metadata.outTradeNo) || obj.client_reference_id,
       tradeNo: obj.payment_intent || obj.id || '',
@@ -130,8 +197,8 @@ export class StripeProvider extends BasePaymentProvider {
         return null
       }
     }
-    const paid = session.payment_status === 'paid' || session.status === 'complete'
-    if (!paid) {
+    // 与 webhook 口径严格一致：仅 payment_status === 'paid' 才算已付款（会话 complete 但 unpaid 必须保持待确认）
+    if (!this._isSessionPaid(session)) {
       return { success: false }
     }
     return {
@@ -139,6 +206,30 @@ export class StripeProvider extends BasePaymentProvider {
       paidAmount: (session.amount_total || 0) / 100,
       // 优先 payment_intent 供后续退款；否则保留 session id
       tradeNo: session.payment_intent || session.id || sessionId || '',
+    }
+  }
+
+  async queryRefund(order, config) {
+    const refundId = order.channelRefundId || ''
+    if (!refundId) {
+      return null
+    }
+    try {
+      const { data } = await axios.get(`${STRIPE_API}/refunds/${encodeURIComponent(refundId)}`, {
+        timeout: 15000,
+        headers: { Authorization: `Bearer ${config.secretKey}` },
+      })
+      const refundStatus = this._mapRefundStatus(data && data.status)
+      if (!refundStatus) {
+        return null
+      }
+      return {
+        status: refundStatus,
+        refundId: data.id || '',
+        message: data.failure_reason || data.status || '',
+      }
+    } catch (e) {
+      return null
     }
   }
 
@@ -163,6 +254,8 @@ export class StripeProvider extends BasePaymentProvider {
     const form = {
       payment_intent: paymentIntent,
       amount: Math.round(Number(amount) * 100),
+      'metadata[outTradeNo]': order.outTradeNo || '',
+      'metadata[orderId]': order.id || '',
     }
     const { data } = await axios.post(`${STRIPE_API}/refunds`, querystring.stringify(form), {
       timeout: 15000,
@@ -171,9 +264,29 @@ export class StripeProvider extends BasePaymentProvider {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
     })
-    return {
-      success: data.status === 'succeeded' || data.status === 'pending',
-      message: data.status,
+    const refundStatus = this._mapRefundStatus(data && data.status)
+    if (refundStatus === 'succeeded') {
+      return {
+        success: true,
+        refundId: data.id || '',
+        message: data.status,
+      }
     }
+    if (refundStatus === 'processing') {
+      return {
+        success: false,
+        pending: true,
+        refundId: data.id || '',
+        message: data.status,
+      }
+    }
+    if (refundStatus === 'failed') {
+      return {
+        success: false,
+        refundId: data.id || '',
+        message: data.failure_reason || data.status,
+      }
+    }
+    throw new Error(`stripe refund status unknown: ${(data && data.status) || 'empty'}`)
   }
 }

@@ -20,7 +20,11 @@ import {
 } from './relay_model_helper.js'
 import { isSchedulable, isAutoProtectionDisabled, sortAccountsByPriority } from '../../common/common_helper.js'
 import { isAccountModelInRange } from '../account/account_model_policy.js'
+import { buildStickyScope, scopeStickySessionHash, StickyScopeTracker } from './relay_sticky_scope.js'
 class UnifiedClaudeScheduler {
+  constructor() {
+    this._stickyTracker = new StickyScopeTracker()
+  }
   // 检查账户是否支持请求的模型
   _isModelSupportedByAccount(account, accountType, requestedModel, context = '') {
     if (!requestedModel) {
@@ -313,33 +317,38 @@ class UnifiedClaudeScheduler {
 
       // CCR 账户不支持绑定（仅通过 ccr, 前缀进行 CCR 路由）
 
-      // 如果有会话哈希，检查是否有已映射的账户
+      // 如果有会话哈希，检查是否有已映射的账户（按共享池+API Key命名空间严格隔离）
+      const sharedStickyScope = buildStickyScope({ kind: 'shared', apiKeyId: apiKeyData?.id || null })
       if (sessionHash) {
-        const mappedAccount = await this._getSessionMapping(sessionHash)
+        const mappedAccount = await this._getSessionMapping(sessionHash, sharedStickyScope)
         if (mappedAccount) {
           // 当本次请求不是 CCR 前缀时，不允许使用指向 CCR 的粘性会话映射
           if (vendor !== 'ccr' && mappedAccount.accountType === 'ccr') {
             logger.info(
               `ℹ Skipping CCR sticky session mapping for non-CCR request; removing mapping for session ${sessionHash}`,
             )
-            await this._deleteSessionMapping(sessionHash)
+            await this._deleteSessionMapping(sessionHash, sharedStickyScope)
           } else {
-            // 验证映射的账户是否仍然可用
-            const isAvailable = await this._isAccountAvailable(
+            // 粘性命中必须复验共享池准入（非独占分组成员、非 dedicated 专属号）+ 模型与可用性策略
+            const isSharedEligible = await this._isAccountEligibleForSharedPool(
               mappedAccount.accountId,
               mappedAccount.accountType,
-              effectiveModel,
             )
+            const isAvailable =
+              isSharedEligible &&
+              (await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType, effectiveModel))
             if (isAvailable) {
               // 智能会话续期：剩余时间少于14天时自动续期到15天（续期正确的 unified 映射键）
-              await this._extendSessionMappingTTL(sessionHash)
+              await this._extendSessionMappingTTL(sessionHash, sharedStickyScope)
               logger.debug(
                 `Using sticky session account: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`,
               )
               return mappedAccount
             } else {
-              logger.warn(`Mapped account ${mappedAccount.accountId} is no longer available, selecting new account`)
-              await this._deleteSessionMapping(sessionHash)
+              logger.warn(
+                `Mapped account ${mappedAccount.accountId} is no longer eligible/available for shared pool, selecting new account`,
+              )
+              await this._deleteSessionMapping(sessionHash, sharedStickyScope)
             }
           }
         }
@@ -371,9 +380,14 @@ class UnifiedClaudeScheduler {
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]
 
-      // 如果有会话哈希，建立新的映射
+      // 如果有会话哈希，建立新的隔离映射
       if (sessionHash) {
-        await this._setSessionMapping(sessionHash, selectedAccount.accountId, selectedAccount.accountType)
+        await this._setSessionMapping(
+          sessionHash,
+          selectedAccount.accountId,
+          selectedAccount.accountType,
+          sharedStickyScope,
+        )
         logger.info(
           `Created new sticky session mapping: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`,
         )
@@ -596,7 +610,7 @@ class UnifiedClaudeScheduler {
       }
 
       // 主动检查配额超限状态并尝试恢复（在过滤之前执行，确保可以恢复配额超限的账户）
-      if (currentAccount.status === 'quota_exceeded') {
+      if (currentAccount.status === 'quota_exceeded' || currentAccount.quotaStoppedAt) {
         const isStillExceeded = await claudeConsoleAccountService.isAccountQuotaExceeded(
           currentAccount.id,
           currentAccount,
@@ -820,25 +834,38 @@ class UnifiedClaudeScheduler {
         if (exclusiveMemberIds.has(account.id)) {
           continue
         }
+        let currentAccount = account
+        if (currentAccount.status === 'quota_exceeded' || currentAccount.quotaStoppedAt) {
+          const isStillExceeded = await ccrAccountService.isAccountQuotaExceeded(currentAccount.id, currentAccount)
+          if (!isStillExceeded) {
+            const refreshedAccount = await ccrAccountService.getAccount(currentAccount.id)
+            if (refreshedAccount) {
+              currentAccount = refreshedAccount
+              logger.info(`CCR account ${currentAccount.name} recovered from quota_exceeded status`)
+            }
+          }
+        }
         logger.info(
-          `Checking CCR account: ${account.name} - isActive: ${account.isActive}, status: ${account.status}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`,
+          `Checking CCR account: ${currentAccount.name} - isActive: ${currentAccount.isActive}, status: ${currentAccount.status}, accountType: ${currentAccount.accountType}, schedulable: ${currentAccount.schedulable}`,
         )
 
-        const autoOff = isAutoProtectionDisabled(account)
+        const autoOff = isAutoProtectionDisabled(currentAccount)
         if (
-          account.isActive === true &&
-          account.accountType === 'shared' &&
-          isSchedulable(account.schedulable) &&
-          (autoOff || account.status === 'active')
+          currentAccount.isActive === true &&
+          currentAccount.accountType === 'shared' &&
+          isSchedulable(currentAccount.schedulable) &&
+          (autoOff || currentAccount.status === 'active')
         ) {
           // 检查模型支持（始终校验）
-          if (!this._isModelSupportedByAccount(account, 'ccr', requestedModel)) {
+          if (!this._isModelSupportedByAccount(currentAccount, 'ccr', requestedModel)) {
             continue
           }
 
           // 检查订阅是否过期（本地约束，始终校验）
-          if (ccrAccountService.isSubscriptionExpired(account)) {
-            logger.debug(`CCR account ${account.name} (${account.id}) expired at ${account.subscriptionExpiresAt}`)
+          if (ccrAccountService.isSubscriptionExpired(currentAccount)) {
+            logger.debug(
+              `CCR account ${currentAccount.name} (${currentAccount.id}) expired at ${currentAccount.subscriptionExpiresAt || currentAccount.expiresAt}`,
+            )
             continue
           }
 
@@ -846,38 +873,40 @@ class UnifiedClaudeScheduler {
           // 预算(dailyQuota)为独立轴始终校验（方案甲）
           if (!autoOff) {
             // 检查是否临时不可用
-            const isTempUnavailable = await this.isAccountTemporarilyUnavailable(account.id, 'ccr')
+            const isTempUnavailable = await this.isAccountTemporarilyUnavailable(currentAccount.id, 'ccr')
             if (isTempUnavailable) {
-              logger.debug(`Skipping CCR account ${account.name} - temporarily unavailable`)
+              logger.debug(`Skipping CCR account ${currentAccount.name} - temporarily unavailable`)
               continue
             }
           }
 
           // 检查是否被限流（开关 ON 时跳过限流过滤）
-          const isRateLimited = autoOff ? false : await ccrAccountService.isAccountRateLimited(account.id)
+          const isRateLimited = autoOff ? false : await ccrAccountService.isAccountRateLimited(currentAccount.id)
           // 检查是否超额（预算，始终校验——方案甲：开关不覆盖预算）
-          const isQuotaExceeded = await ccrAccountService.isAccountQuotaExceeded(account.id)
+          const isQuotaExceeded = await ccrAccountService.isAccountQuotaExceeded(currentAccount.id)
 
           if (!isRateLimited && !isQuotaExceeded) {
             availableAccounts.push({
-              ...account,
-              accountId: account.id,
+              ...currentAccount,
+              accountId: currentAccount.id,
               accountType: 'ccr',
-              priority: parseInt(account.priority) || 50,
-              lastUsedAt: account.lastUsedAt || '0',
+              priority: parseInt(currentAccount.priority) || 50,
+              lastUsedAt: currentAccount.lastUsedAt || '0',
             })
-            logger.info(`Added CCR account to available pool: ${account.name} (priority: ${account.priority})`)
+            logger.info(
+              `Added CCR account to available pool: ${currentAccount.name} (priority: ${currentAccount.priority})`,
+            )
           } else {
             if (isRateLimited) {
-              logger.warn(`CCR account ${account.name} is rate limited`)
+              logger.warn(`CCR account ${currentAccount.name} is rate limited`)
             }
             if (isQuotaExceeded) {
-              logger.warn(`CCR account ${account.name} quota exceeded`)
+              logger.warn(`CCR account ${currentAccount.name} quota exceeded`)
             }
           }
         } else {
           logger.info(
-            `CCR account ${account.name} not eligible - isActive: ${account.isActive}, status: ${account.status}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`,
+            `CCR account ${currentAccount.name} not eligible - isActive: ${currentAccount.isActive}, status: ${currentAccount.status}, accountType: ${currentAccount.accountType}, schedulable: ${currentAccount.schedulable}`,
           )
         }
       }
@@ -962,9 +991,19 @@ class UnifiedClaudeScheduler {
 
         return true
       } else if (accountType === 'claude-console') {
-        const account = await claudeConsoleAccountService.getAccount(accountId)
+        let account = await claudeConsoleAccountService.getAccount(accountId)
         if (!account || !account.isActive) {
           return false
+        }
+        // 跨日先尝试恢复因日额度自动停用的状态，再校验 schedulable/status
+        if (account.status === 'quota_exceeded' || account.quotaStoppedAt) {
+          const isStillExceeded = await claudeConsoleAccountService.isAccountQuotaExceeded(accountId, account)
+          if (!isStillExceeded) {
+            const refreshedAccount = await claudeConsoleAccountService.getAccount(accountId)
+            if (refreshedAccount) {
+              account = refreshedAccount
+            }
+          }
         }
         // [人工决策-2026-06-02 23:30:05] apikey 类开 disableAutoProtection = 暴力打：忽略上游错误类自动暂停
         // (坏 status、schedulable=false、unauthorized、限流、过载、temp_unavailable)；
@@ -1065,9 +1104,19 @@ class UnifiedClaudeScheduler {
         // Bedrock账户暂不需要限流检查，由 AWS 管理限流
         return true
       } else if (accountType === 'ccr') {
-        const account = await ccrAccountService.getAccount(accountId)
+        let account = await ccrAccountService.getAccount(accountId)
         if (!account || !account.isActive) {
           return false
+        }
+        // 跨日先尝试恢复因日额度自动停用的状态，再校验 schedulable/status
+        if (account.status === 'quota_exceeded' || account.quotaStoppedAt) {
+          const isStillExceeded = await ccrAccountService.isAccountQuotaExceeded(accountId, account)
+          if (!isStillExceeded) {
+            const refreshedAccount = await ccrAccountService.getAccount(accountId)
+            if (refreshedAccount) {
+              account = refreshedAccount
+            }
+          }
         }
         // [人工决策-2026-06-02 23:30:05] apikey 类开 disableAutoProtection = 暴力打：忽略上游错误类自动暂停
         // (坏 status、schedulable=false、unauthorized、限流、过载、temp_unavailable)；
@@ -1133,12 +1182,60 @@ class UnifiedClaudeScheduler {
     }
   }
 
+  // 校验账号是否允许被共享池粘性命中（严禁命中独占分组成员或 dedicated 专属账号）
+  async _isAccountEligibleForSharedPool(accountId, accountType) {
+    try {
+      const exclusiveMemberIds =
+        typeof groupPolicy.collectExclusiveMemberIds === 'function'
+          ? await groupPolicy.collectExclusiveMemberIds(accountGroupService, 'claude')
+          : new Set()
+      if (exclusiveMemberIds.has(accountId)) {
+        logger.warn(`Blocked shared-pool sticky hit on exclusive group account ${accountId} (${accountType})`)
+        return false
+      }
+
+      if (accountType === 'claude-official') {
+        const account = await redis.getClaudeAccount(accountId)
+        return Boolean(account && (account.accountType === 'shared' || !account.accountType))
+      }
+      if (accountType === 'claude-console') {
+        const account = await claudeConsoleAccountService.getAccount(accountId)
+        return Boolean(account && account.accountType === 'shared')
+      }
+      if (accountType === 'bedrock') {
+        const result = await bedrockAccountService.getAccount(accountId)
+        const account = result?.success ? result.data : null
+        return Boolean(account && (account.accountType === 'shared' || !account.accountType))
+      }
+      if (accountType === 'ccr') {
+        const account = await ccrAccountService.getAccount(accountId)
+        return Boolean(account && account.accountType === 'shared')
+      }
+      return false
+    } catch (error) {
+      logger.warn(`Failed to verify shared-pool eligibility for ${accountId} (${accountType}):`, error)
+      return false
+    }
+  }
+
+  _getSessionMappingKey(sessionHash, scope = null) {
+    if (!sessionHash) {
+      return null
+    }
+    return RedisKeys.session.unifiedClaudeMapping(scopeStickySessionHash(sessionHash, scope))
+  }
+
   // 获取会话映射
-  async _getSessionMapping(sessionHash) {
+  async _getSessionMapping(sessionHash, scope = null) {
     const client = redis.getClientSafe()
-    const mappingData = await client.get(RedisKeys.session.unifiedClaudeMapping(sessionHash))
+    const key = this._getSessionMappingKey(sessionHash, scope)
+    if (!key) {
+      return null
+    }
+    const mappingData = await client.get(key)
 
     if (mappingData) {
+      this._stickyTracker.track(sessionHash, key)
       try {
         return JSON.parse(mappingData)
       } catch (error) {
@@ -1151,25 +1248,46 @@ class UnifiedClaudeScheduler {
   }
 
   // 设置会话映射
-  async _setSessionMapping(sessionHash, accountId, accountType) {
+  async _setSessionMapping(sessionHash, accountId, accountType, scope = null) {
     const client = redis.getClientSafe()
+    const key = this._getSessionMappingKey(sessionHash, scope)
+    if (!key) {
+      return
+    }
     const mappingData = JSON.stringify({ accountId, accountType })
     // 依据配置设置TTL（小时）
     const ttlSeconds = Math.max(1, Math.floor(TTL.stickySession()))
-    await client.setex(RedisKeys.session.unifiedClaudeMapping(sessionHash), ttlSeconds, mappingData)
+    await client.setex(key, ttlSeconds, mappingData)
+    this._stickyTracker.track(sessionHash, key)
   }
 
   // 删除会话映射
-  async _deleteSessionMapping(sessionHash) {
+  async _deleteSessionMapping(sessionHash, scope = null) {
     const client = redis.getClientSafe()
-    await client.del(RedisKeys.session.unifiedClaudeMapping(sessionHash))
+    if (!sessionHash) {
+      return
+    }
+    if (scope) {
+      const key = this._getSessionMappingKey(sessionHash, scope)
+      if (key) {
+        await client.del(key)
+      }
+      return
+    }
+    const keys = new Set([this._getSessionMappingKey(sessionHash), ...this._stickyTracker.consumeKeys(sessionHash)])
+    const validKeys = [...keys].filter(Boolean)
+    if (validKeys.length === 1) {
+      await client.del(validKeys[0])
+    } else if (validKeys.length > 1) {
+      await client.del(...validKeys)
+    }
   }
 
   /**
    * 公共方法：清理粘性会话映射（用于并发满额时的降级处理）
    * @param {string} sessionHash - 会话哈希值
    */
-  async clearSessionMapping(sessionHash) {
+  async clearSessionMapping(sessionHash, scope = null) {
     // 防御空会话哈希
     if (!sessionHash || typeof sessionHash !== 'string') {
       logger.debug('Skipping session mapping clear - invalid sessionHash')
@@ -1177,7 +1295,7 @@ class UnifiedClaudeScheduler {
     }
 
     try {
-      await this._deleteSessionMapping(sessionHash)
+      await this._deleteSessionMapping(sessionHash, scope)
       logger.info(`Cleared sticky session mapping for session: ${sessionHash.substring(0, 8)}...`)
     } catch (error) {
       logger.error(`Failed to clear session mapping for ${sessionHash}:`, error)
@@ -1186,7 +1304,7 @@ class UnifiedClaudeScheduler {
   }
 
   // 续期统一调度会话映射TTL（针对 unified_claude_session_mapping:* 键），遵循会话配置
-  async _extendSessionMappingTTL(sessionHash) {
+  async _extendSessionMappingTTL(sessionHash, scope = null) {
     try {
       const ttlHours = appConfig.session.stickyTtlHours
       const { renewalThresholdMinutes } = appConfig.session
@@ -1197,7 +1315,10 @@ class UnifiedClaudeScheduler {
       }
 
       const client = redis.getClientSafe()
-      const key = RedisKeys.session.unifiedClaudeMapping(sessionHash)
+      const key = this._getSessionMappingKey(sessionHash, scope)
+      if (!key) {
+        return false
+      }
       const remainingTTL = await client.ttl(key)
 
       // -2: key 不存在；-1: 无过期时间
@@ -1422,16 +1543,17 @@ class UnifiedClaudeScheduler {
       })
       holdGuard.bindFromResult(admission)
 
-      // 如果有会话哈希，检查是否有已映射的账户
+      // 如果有会话哈希，检查是否有已映射的账户（按分组+API Key命名空间严格隔离）
+      const groupStickyScope = buildStickyScope({ kind: 'group', groupId, apiKeyId: holdTarget?.id || null })
       if (sessionHash) {
-        const mappedAccount = await this._getSessionMapping(sessionHash)
+        const mappedAccount = await this._getSessionMapping(sessionHash, groupStickyScope)
         if (mappedAccount) {
           // 验证映射的账户是否属于这个分组
           const memberIds = await accountGroupService.getGroupMembers(groupId)
           if (memberIds.includes(mappedAccount.accountId)) {
             // 非 CCR 请求时不允许 CCR 粘性映射
             if (!allowCcr && mappedAccount.accountType === 'ccr') {
-              await this._deleteSessionMapping(sessionHash)
+              await this._deleteSessionMapping(sessionHash, groupStickyScope)
             } else {
               const isAvailable = await this._isAccountAvailable(
                 mappedAccount.accountId,
@@ -1440,7 +1562,7 @@ class UnifiedClaudeScheduler {
               )
               if (isAvailable) {
                 // 智能会话续期：续期 unified 映射键
-                await this._extendSessionMappingTTL(sessionHash)
+                await this._extendSessionMappingTTL(sessionHash, groupStickyScope)
                 logger.debug(
                   `Using sticky session account from group: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`,
                 )
@@ -1449,7 +1571,7 @@ class UnifiedClaudeScheduler {
             }
           }
           // 如果映射的账户不可用或不在分组中，删除映射
-          await this._deleteSessionMapping(sessionHash)
+          await this._deleteSessionMapping(sessionHash, groupStickyScope)
         }
       }
 
@@ -1531,9 +1653,14 @@ class UnifiedClaudeScheduler {
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]
 
-      // 如果有会话哈希，建立新的映射
+      // 如果有会话哈希，建立新的分组隔离映射
       if (sessionHash) {
-        await this._setSessionMapping(sessionHash, selectedAccount.accountId, selectedAccount.accountType)
+        await this._setSessionMapping(
+          sessionHash,
+          selectedAccount.accountId,
+          selectedAccount.accountType,
+          groupStickyScope,
+        )
         logger.info(
           `Created new sticky session mapping in group: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`,
         )
@@ -1563,24 +1690,23 @@ class UnifiedClaudeScheduler {
   // 专门选择CCR账户（仅限CCR前缀路由使用）
   async _selectCcrAccount(apiKeyData, sessionHash = null, effectiveModel = null) {
     try {
-      // 1. 检查会话粘性
+      const ccrStickyScope = buildStickyScope({ kind: 'ccr', apiKeyId: apiKeyData?.id || null })
+      // 1. 检查会话粘性（按 CCR 命名空间隔离 + 共享池准入复验）
       if (sessionHash) {
-        const mappedAccount = await this._getSessionMapping(sessionHash)
+        const mappedAccount = await this._getSessionMapping(sessionHash, ccrStickyScope)
         if (mappedAccount && mappedAccount.accountType === 'ccr') {
-          // 验证映射的CCR账户是否仍然可用
-          const isAvailable = await this._isAccountAvailable(
-            mappedAccount.accountId,
-            mappedAccount.accountType,
-            effectiveModel,
-          )
+          const isSharedEligible = await this._isAccountEligibleForSharedPool(mappedAccount.accountId, 'ccr')
+          const isAvailable =
+            isSharedEligible &&
+            (await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType, effectiveModel))
           if (isAvailable) {
             // 智能会话续期：续期 unified 映射键
-            await this._extendSessionMappingTTL(sessionHash)
+            await this._extendSessionMappingTTL(sessionHash, ccrStickyScope)
             logger.debug(`Using sticky CCR session account: ${mappedAccount.accountId} for session ${sessionHash}`)
             return mappedAccount
           } else {
             logger.warn(`Mapped CCR account ${mappedAccount.accountId} is no longer available, selecting new account`)
-            await this._deleteSessionMapping(sessionHash)
+            await this._deleteSessionMapping(sessionHash, ccrStickyScope)
           }
         }
       }
@@ -1604,7 +1730,12 @@ class UnifiedClaudeScheduler {
 
       // 4. 建立会话映射
       if (sessionHash) {
-        await this._setSessionMapping(sessionHash, selectedAccount.accountId, selectedAccount.accountType)
+        await this._setSessionMapping(
+          sessionHash,
+          selectedAccount.accountId,
+          selectedAccount.accountType,
+          ccrStickyScope,
+        )
         logger.info(
           `Created new sticky CCR session mapping: ${selectedAccount.name} (${selectedAccount.accountId}) for session ${sessionHash}`,
         )
@@ -1633,50 +1764,63 @@ class UnifiedClaudeScheduler {
       logger.info(`Found ${ccrAccounts.length} total CCR accounts for CCR-only selection`)
 
       for (const account of ccrAccounts) {
+        let currentAccount = account
+        if (currentAccount.status === 'quota_exceeded' || currentAccount.quotaStoppedAt) {
+          const isStillExceeded = await ccrAccountService.isAccountQuotaExceeded(currentAccount.id, currentAccount)
+          if (!isStillExceeded) {
+            const refreshedAccount = await ccrAccountService.getAccount(currentAccount.id)
+            if (refreshedAccount) {
+              currentAccount = refreshedAccount
+              logger.info(`CCR account ${currentAccount.name} recovered from quota_exceeded status`)
+            }
+          }
+        }
         logger.debug(
-          `Checking CCR account: ${account.name} - isActive: ${account.isActive}, status: ${account.status}, accountType: ${account.accountType}, schedulable: ${account.schedulable}`,
+          `Checking CCR account: ${currentAccount.name} - isActive: ${currentAccount.isActive}, status: ${currentAccount.status}, accountType: ${currentAccount.accountType}, schedulable: ${currentAccount.schedulable}`,
         )
 
-        const autoOff = isAutoProtectionDisabled(account)
+        const autoOff = isAutoProtectionDisabled(currentAccount)
         // [人工决策-2026-06-02 23:30:05] apikey 开关 ON：暴力打，跳过 status/schedulable/temp/限流/过载；
         // 预算(quota)始终校验(方案甲)，模型/订阅硬约束保留
         if (
-          account.isActive === true &&
-          account.accountType === 'shared' &&
-          isSchedulable(account.schedulable) &&
-          (autoOff || account.status === 'active')
+          currentAccount.isActive === true &&
+          currentAccount.accountType === 'shared' &&
+          isSchedulable(currentAccount.schedulable) &&
+          (autoOff || currentAccount.status === 'active')
         ) {
           // 检查模型支持
-          if (!this._isModelSupportedByAccount(account, 'ccr', requestedModel)) {
-            logger.debug(`CCR account ${account.name} does not support model ${requestedModel}`)
+          if (!this._isModelSupportedByAccount(currentAccount, 'ccr', requestedModel)) {
+            logger.debug(`CCR account ${currentAccount.name} does not support model ${requestedModel}`)
             continue
           }
 
           // 检查订阅是否过期
-          if (ccrAccountService.isSubscriptionExpired(account)) {
-            logger.debug(`CCR account ${account.name} (${account.id}) expired at ${account.subscriptionExpiresAt}`)
+          if (ccrAccountService.isSubscriptionExpired(currentAccount)) {
+            logger.debug(
+              `CCR account ${currentAccount.name} (${currentAccount.id}) expired at ${currentAccount.subscriptionExpiresAt || currentAccount.expiresAt}`,
+            )
             continue
           }
 
           // 检查是否临时不可用（开关 ON 时跳过）
-          if (!autoOff && (await this.isAccountTemporarilyUnavailable(account.id, 'ccr'))) {
+          if (!autoOff && (await this.isAccountTemporarilyUnavailable(currentAccount.id, 'ccr'))) {
             continue
           }
 
           // 检查是否被限流/过载（开关 ON 时跳过）与超额（预算始终校验——方案甲）
-          const isRateLimited = autoOff ? false : await ccrAccountService.isAccountRateLimited(account.id)
-          const isQuotaExceeded = await ccrAccountService.isAccountQuotaExceeded(account.id)
-          const isOverloaded = autoOff ? false : await ccrAccountService.isAccountOverloaded(account.id)
+          const isRateLimited = autoOff ? false : await ccrAccountService.isAccountRateLimited(currentAccount.id)
+          const isQuotaExceeded = await ccrAccountService.isAccountQuotaExceeded(currentAccount.id)
+          const isOverloaded = autoOff ? false : await ccrAccountService.isAccountOverloaded(currentAccount.id)
 
           if (!isRateLimited && !isQuotaExceeded && !isOverloaded) {
             availableAccounts.push({
-              ...account,
-              accountId: account.id,
+              ...currentAccount,
+              accountId: currentAccount.id,
               accountType: 'ccr',
-              priority: parseInt(account.priority) || 50,
-              lastUsedAt: account.lastUsedAt || '0',
+              priority: parseInt(currentAccount.priority) || 50,
+              lastUsedAt: currentAccount.lastUsedAt || '0',
             })
-            logger.debug(`Added CCR account to available pool: ${account.name}`)
+            logger.debug(`Added CCR account to available pool: ${currentAccount.name}`)
           } else {
             logger.debug(
               `CCR account ${account.name} not available - rateLimited: ${isRateLimited}, quotaExceeded: ${isQuotaExceeded}, overloaded: ${isOverloaded}`,

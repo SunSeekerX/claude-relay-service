@@ -273,7 +273,7 @@ router.get(
   '/oem-settings',
   asyncRoute('Failed to get OEM settings', async () => {
     const client = redis.getClient()
-    const oemSettings = await client.get('oem:settings')
+    const oemSettings = await client.get(RedisKeys.oemSettings)
 
     // 默认设置
     const defaultSettings = {
@@ -355,7 +355,7 @@ router.put(
     }
 
     const client = redis.getClient()
-    await client.set('oem:settings', JSON.stringify(settings))
+    await client.set(RedisKeys.oemSettings, JSON.stringify(settings))
 
     logger.info(`OEM settings updated: ${normalizedSiteName}`)
 

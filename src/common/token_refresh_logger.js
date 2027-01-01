@@ -135,31 +135,3 @@ export const logTokenUsage = (accountId, accountName, platform = 'claude', expir
     timestamp: new Date().toISOString(),
   })
 }
-
-/**
- * 记录批量刷新任务
- */
-export const logBatchRefreshStart = (totalAccounts, platform = 'all') => {
-  tokenRefreshLogger.info({
-    event: 'batch_refresh_start',
-    totalAccounts,
-    platform,
-    timestamp: new Date().toISOString(),
-  })
-}
-
-/**
- * 记录批量刷新结果
- */
-export const logBatchRefreshComplete = (results) => {
-  tokenRefreshLogger.info({
-    event: 'batch_refresh_complete',
-    results: {
-      total: results.total || 0,
-      success: results.success || 0,
-      failed: results.failed || 0,
-      skipped: results.skipped || 0,
-    },
-    timestamp: new Date().toISOString(),
-  })
-}

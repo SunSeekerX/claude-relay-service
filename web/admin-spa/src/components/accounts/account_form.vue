@@ -3441,14 +3441,14 @@
     :account-id="props.account?.id"
     :account-name="props.account?.name"
     @close="showApiKeyManagement = false"
-    @refresh="handleApiKeyRefresh"
   />
 </template>
 
 <script setup>
 import { ref, computed, watch, onMounted } from 'vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
-import { showToast } from '@/libs/tools'
+import { copyText, showToast } from '@/libs/tools'
+import { useConfirmModal } from '@/libs/use_confirm'
 import { PLATFORM_ICONS, CLIENT_ICONS } from '@/libs/platform_icons'
 import {
   formatLocalDateTime,
@@ -3459,7 +3459,11 @@ import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 
 import * as httpApis from '@/libs/http_apis'
-import { useAccountsStore } from '@/stores/accounts'
+import {
+  createAccountByPlatform,
+  updateAccountByPlatform,
+  unwrapAccountApiData
+} from './account_api_dispatch'
 import ProxyBinding from './proxy_binding.vue'
 import OpenAIResponsesFields from './openai_responses_fields.vue'
 import AccountModelCatalog from './account_model_catalog.vue'
@@ -3482,8 +3486,6 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['close', 'success', 'platform-changed'])
-
-const accountsStore = useAccountsStore()
 
 const completeCreate = (result, closeAfter = false) => {
   if (!isOk(result)) {
@@ -3597,26 +3599,13 @@ const authMethodOptions = [
 ]
 
 // 确认弹窗状态
-const showConfirmModal = ref(false)
-const confirmOptions = ref({ title: '', message: '', confirmText: '继续', cancelText: '取消' })
-let confirmResolve = null
-const showConfirm = (title, message, confirmText = '继续', cancelText = '取消') => {
-  return new Promise((resolve) => {
-    confirmOptions.value = { title, message, confirmText, cancelText }
-    confirmResolve = resolve
-    showConfirmModal.value = true
-  })
-}
-const handleConfirm = () => {
-  showConfirmModal.value = false
-  confirmResolve?.(true)
-  confirmResolve = null
-}
-const handleCancel = () => {
-  showConfirmModal.value = false
-  confirmResolve?.(false)
-  confirmResolve = null
-}
+const {
+  showConfirmModal,
+  confirmModalConfig: confirmOptions,
+  showConfirm,
+  handleConfirmModal: handleConfirm,
+  handleCancelModal: handleCancel
+} = useConfirmModal({ confirmText: '继续', cancelText: '取消' })
 
 // 是否为编辑模式
 const isEdit = computed(() => !!props.account)
@@ -4468,7 +4457,10 @@ const generateSetupTokenAuthUrl = async () => {
       proxy: proxyPayload
     }
 
-    const result = await accountsStore.generateClaudeSetupTokenUrl(proxyConfig)
+    const result = await unwrapAccountApiData(
+      httpApis.generateClaudeSetupTokenUrlApi(proxyConfig),
+      '生成Setup Token授权链接失败'
+    )
     setupTokenAuthUrl.value = result.authUrl
     setupTokenSessionId.value = result.sessionId
   } catch (error) {
@@ -4487,36 +4479,9 @@ const regenerateSetupTokenAuthUrl = () => {
 
 // 复制Setup Token授权URL
 const copySetupTokenAuthUrl = async () => {
-  try {
-    await navigator.clipboard.writeText(setupTokenAuthUrl.value)
+  const ok = await copyText(setupTokenAuthUrl.value, '链接已复制')
+  if (ok) {
     setupTokenCopied.value = true
-    showToast('链接已复制', 'success')
-    setTimeout(() => {
-      setupTokenCopied.value = false
-    }, 2000)
-  } catch (error) {
-    // 降级方案 - 使用 textarea 替代 input，禁用 ESLint 警告
-    const textarea = document.createElement('textarea')
-    textarea.value = setupTokenAuthUrl.value
-    textarea.style.position = 'fixed'
-    textarea.style.opacity = '0'
-    document.body.appendChild(textarea)
-    textarea.select()
-
-    try {
-       
-      const successful = document.execCommand('copy')
-      if (successful) {
-        setupTokenCopied.value = true
-        showToast('链接已复制', 'success')
-      } else {
-        showToast('复制失败，请手动复制', 'error')
-      }
-    } catch (err) {
-      showToast('复制失败，请手动复制', 'error')
-    }
-
-    document.body.removeChild(textarea)
     setTimeout(() => {
       setupTokenCopied.value = false
     }, 2000)
@@ -4535,7 +4500,10 @@ const exchangeSetupTokenCode = async () => {
     }
 
     // 交换阶段不再带静态 proxy：授权代理已在生成 URL 时解析并存入 session，统一从 session 取（绑池则走池）
-    const tokenInfo = await accountsStore.exchangeClaudeSetupTokenCode(data)
+    const tokenInfo = await unwrapAccountApiData(
+      httpApis.exchangeClaudeSetupTokenApi(data),
+      'Setup Token授权失败，请检查授权码是否正确'
+    )
 
     // Setup Token模式也需要确保生成客户端ID
     if (form.value.useUnifiedClientId && !form.value.unifiedClientId) {
@@ -4588,12 +4556,12 @@ const handleCookieAuth = async () => {
         ...(proxyPayload && { proxy: proxyPayload })
       }
 
-      let result
-      if (isSetupToken) {
-        result = await accountsStore.oauthSetupTokenWithCookie(payload)
-      } else {
-        result = await accountsStore.oauthWithCookie(payload)
-      }
+      const result = await unwrapAccountApiData(
+        isSetupToken
+          ? httpApis.claudeSetupTokenWithCookieApi(payload)
+          : httpApis.claudeOAuthWithCookieApi(payload),
+        'Cookie 授权失败'
+      )
       results.push(result)
     } catch (error) {
       errors.push({
@@ -4727,7 +4695,7 @@ const handleOAuthSuccess = async (tokenInfoOrList) => {
         const data = buildClaudeAccountData(tokenInfo, accountName, clientId)
 
         try {
-          const result = await accountsStore.createClaudeAccount(data)
+          const result = await httpApis.createClaudeAccountApi(data)
           if (isOk(result)) results.push(result)
           else errors.push({ name: accountName, error: msgOf(result) })
         } catch (error) {
@@ -4937,45 +4905,16 @@ const handleOAuthSuccess = async (tokenInfoOrList) => {
       }
     }
 
-    let result
-    if (currentPlatform === 'claude') {
-      result = await accountsStore.createClaudeAccount(data)
-    } else if (currentPlatform === 'gemini') {
-      result = await accountsStore.createGeminiAccount(data)
-    } else if (currentPlatform === 'openai') {
-      result = await accountsStore.createOpenAIAccount(data)
-    } else if (currentPlatform === 'droid') {
-      result = await accountsStore.createDroidAccount(data)
-    } else if (currentPlatform === 'grok') {
-      result = await accountsStore.createGrokAccount(data)
-    } else {
-      result = await accountsStore.createGeminiAccount(data)
-    }
+    const result = await createAccountByPlatform(
+      ['claude', 'gemini', 'openai', 'droid', 'grok'].includes(currentPlatform)
+        ? currentPlatform
+        : 'gemini',
+      data
+    )
 
     completeCreate(result)
   } catch (error) {
-    // 显示详细的错误信息
-    const errorMessage = error.response?.data?.error || error.message || '账户创建失败'
-    const suggestion = error.response?.data?.suggestion || ''
-    const errorDetails = error.response?.data?.errorDetails || null
-
-    // 构建完整的错误提示
-    let fullMessage = errorMessage
-    if (suggestion) {
-      fullMessage += `\n${suggestion}`
-    }
-
-    // 如果有详细的 OAuth 错误信息，也显示出来
-    if (errorDetails && errorDetails.error_description) {
-      fullMessage += `\n详细信息: ${errorDetails.error_description}`
-    } else if (errorDetails && errorDetails.error && errorDetails.error.message) {
-      // 处理 OpenAI 格式的错误
-      fullMessage += `\n详细信息: ${errorDetails.error.message}`
-    }
-
-    showToast(fullMessage, 'error', '', 8000)
-
-    // 错误已通过 toast 显示给用户
+    showToast(error.message || '账户创建失败', 'error', '', 8000)
   } finally {
     loading.value = false
     // 重置 OAuthFlow 组件的加载状态（如果是通过 OAuth 模式调用）
@@ -5374,56 +5313,10 @@ const createAccount = async (closeAfter = false) => {
       data.disableAutoProtection = !!form.value.disableAutoProtection
     }
 
-    let result
-    if (form.value.platform === 'claude') {
-      result = await accountsStore.createClaudeAccount(data)
-    } else if (form.value.platform === 'claude-console' || form.value.platform === 'ccr') {
-      // CCR 使用 Claude Console 的后端 API
-      result = await accountsStore.createClaudeConsoleAccount(data)
-    } else if (form.value.platform === 'droid') {
-      result = await accountsStore.createDroidAccount(data)
-    } else if (form.value.platform === 'grok') {
-      result = await accountsStore.createGrokAccount(data)
-    } else if (form.value.platform === 'openai-responses') {
-      result = await accountsStore.createOpenAIResponsesAccount(data)
-    } else if (form.value.platform === 'bedrock') {
-      result = await accountsStore.createBedrockAccount(data)
-    } else if (form.value.platform === 'openai') {
-      result = await accountsStore.createOpenAIAccount(data)
-    } else if (form.value.platform === 'azure_openai') {
-      result = await accountsStore.createAzureOpenAIAccount(data)
-    } else if (form.value.platform === 'gemini' || form.value.platform === 'gemini-antigravity') {
-      result = await accountsStore.createGeminiAccount(data)
-    } else if (form.value.platform === 'gemini-api') {
-      result = await accountsStore.createGeminiApiAccount(data)
-    } else {
-      throw new Error(`不支持的平台: ${form.value.platform}`)
-    }
-
+    const result = await createAccountByPlatform(form.value.platform, data)
     completeCreate(result, closeAfter)
   } catch (error) {
-    // 显示详细的错误信息
-    const errorMessage = error.response?.data?.error || error.message || '账户创建失败'
-    const suggestion = error.response?.data?.suggestion || ''
-    const errorDetails = error.response?.data?.errorDetails || null
-
-    // 构建完整的错误提示
-    let fullMessage = errorMessage
-    if (suggestion) {
-      fullMessage += `\n${suggestion}`
-    }
-
-    // 如果有详细的 OAuth 错误信息，也显示出来
-    if (errorDetails && errorDetails.error_description) {
-      fullMessage += `\n详细信息: ${errorDetails.error_description}`
-    } else if (errorDetails && errorDetails.error && errorDetails.error.message) {
-      // 处理 OpenAI 格式的错误
-      fullMessage += `\n详细信息: ${errorDetails.error.message}`
-    }
-
-    showToast(fullMessage, 'error', '', 8000)
-
-    // 错误已通过 toast 显示给用户
+    showToast(error.message || '账户创建失败', 'error', '', 8000)
   } finally {
     loading.value = false
   }
@@ -5778,30 +5671,7 @@ const updateAccount = async (closeAfter = false) => {
       data.disableAutoProtection = !!form.value.disableAutoProtection
     }
 
-    let result
-    if (props.account.platform === 'claude') {
-      result = await accountsStore.updateClaudeAccount(props.account.id, data)
-    } else if (props.account.platform === 'claude-console') {
-      result = await accountsStore.updateClaudeConsoleAccount(props.account.id, data)
-    } else if (props.account.platform === 'openai-responses') {
-      result = await accountsStore.updateOpenAIResponsesAccount(props.account.id, data)
-    } else if (props.account.platform === 'bedrock') {
-      result = await accountsStore.updateBedrockAccount(props.account.id, data)
-    } else if (props.account.platform === 'openai') {
-      result = await accountsStore.updateOpenAIAccount(props.account.id, data)
-    } else if (props.account.platform === 'azure_openai') {
-      result = await accountsStore.updateAzureOpenAIAccount(props.account.id, data)
-    } else if (props.account.platform === 'gemini') {
-      result = await accountsStore.updateGeminiAccount(props.account.id, data)
-    } else if (props.account.platform === 'gemini-api') {
-      result = await accountsStore.updateGeminiApiAccount(props.account.id, data)
-    } else if (props.account.platform === 'droid') {
-      result = await accountsStore.updateDroidAccount(props.account.id, data)
-    } else if (props.account.platform === 'grok') {
-      result = await accountsStore.updateGrokAccount(props.account.id, data)
-    } else {
-      throw new Error(`不支持的平台: ${props.account.platform}`)
-    }
+    const result = await updateAccountByPlatform(props.account.platform, props.account.id, data)
 
     if (!isOk(result)) {
       showToast(msgOf(result, '账户保存失败'), 'error')
@@ -5811,28 +5681,7 @@ const updateAccount = async (closeAfter = false) => {
     apiKeyReplacement.value = false
     emit('success', undefined, closeAfter)
   } catch (error) {
-    // 显示详细的错误信息
-    const errorMessage = error.response?.data?.error || error.message || '账户更新失败'
-    const suggestion = error.response?.data?.suggestion || ''
-    const errorDetails = error.response?.data?.errorDetails || null
-
-    // 构建完整的错误提示
-    let fullMessage = errorMessage
-    if (suggestion) {
-      fullMessage += `\n${suggestion}`
-    }
-
-    // 如果有详细的 OAuth 错误信息，也显示出来
-    if (errorDetails && errorDetails.error_description) {
-      fullMessage += `\n详细信息: ${errorDetails.error_description}`
-    } else if (errorDetails && errorDetails.error && errorDetails.error.message) {
-      // 处理 OpenAI 格式的错误
-      fullMessage += `\n详细信息: ${errorDetails.error.message}`
-    }
-
-    showToast(fullMessage, 'error', '', 8000)
-
-    // 错误已通过 toast 显示给用户
+    showToast(error.message || '账户更新失败', 'error', '', 8000)
   } finally {
     loading.value = false
   }
@@ -5966,30 +5815,6 @@ const handleNewGroup = () => {
 // 处理分组管理模态框刷新
 const handleGroupRefresh = async () => {
   await loadGroups()
-}
-
-// 处理 API Key 管理模态框刷新
-const handleApiKeyRefresh = async () => {
-  // 刷新账户信息以更新 API Key 数量
-  if (!props.account?.id) {
-    return
-  }
-
-  const refreshers = [
-    typeof accountsStore.fetchDroidAccounts === 'function'
-      ? accountsStore.fetchDroidAccounts
-      : null,
-    typeof accountsStore.fetchAllAccounts === 'function' ? accountsStore.fetchAllAccounts : null
-  ].filter(Boolean)
-
-  for (const refresher of refreshers) {
-    try {
-      await refresher()
-      return
-    } catch (error) {
-      console.error('刷新账户列表失败:', error)
-    }
-  }
 }
 
 // 监听平台变化，重置表单

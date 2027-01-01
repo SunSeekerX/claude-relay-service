@@ -504,7 +504,12 @@ import ModalTransition from '@/components/common/modal_transition.vue'
 import { getRequestDetailApi } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { registerModalEscape } from '@/libs/modal_escape'
-import { showToast, formatNumber, copyText } from '@/libs/tools'
+import {
+  formatDetailedCost as formatCost,
+  showToast,
+  formatNumber,
+  copyText
+} from '@/libs/tools'
 import { formatLocalDateTime } from '@/libs/time'
 
 const props = defineProps({
@@ -834,12 +839,6 @@ const formatPercent = (value) => `${Number(value || 0).toFixed(2)}%`
 const formatCacheCreate = (value, notApplicable = false) =>
   notApplicable ? '-' : formatNumber(value)
 const formatReasoning = (value) => value || '-'
-const formatCost = (value) => {
-  const num = Number(value || 0)
-  if (num >= 1) return `$${num.toFixed(2)}`
-  if (num >= 0.001) return `$${num.toFixed(4)}`
-  return `$${num.toFixed(6)}`
-}
 const formatCacheCreateCost = (value, notApplicable = false) =>
   notApplicable ? '-' : formatCost(value)
 

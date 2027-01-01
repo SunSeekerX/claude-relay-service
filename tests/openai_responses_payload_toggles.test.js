@@ -33,7 +33,10 @@ const mocks = {
   '../src/modules/proxy/proxy_resolver.js': {
     proxyResolver: { resolveAgent: () => ({ agent: null }), report: jest.fn() },
   },
-  '../src/modules/relay/relay_rate_limit_helper.js': { updateRateLimitCounters: jest.fn() },
+  '../src/modules/relay/relay_rate_limit_helper.js': {
+    updateRateLimitCounters: jest.fn(),
+    applyRateLimitTracking: jest.fn(),
+  },
 }
 for (const [name, exports] of Object.entries(mocks)) {
   jest.unstable_mockModule(name, () => exports)

@@ -307,10 +307,9 @@ describe('v2.0.43 audit fixes & enhancements', () => {
   })
 
   it('P0 #2: groupPolicy Lua scripts forbid empty expectedHoldId from deleting an owned hold', () => {
-    expect(RedisLua.groupPolicy.settle).toContain(
-      "if storedHoldId == '' or (expectedHoldId ~= '' and storedHoldId == expectedHoldId) then",
-    )
-    expect(RedisLua.groupPolicy.release).toContain("if storedHoldId ~= '' and storedHoldId ~= expectedHoldId then")
+    expect(RedisLua.groupPolicy.settle).toContain("if expectedHoldId ~= '' and redis.call('TYPE', holdKey).ok == 'hash' then")
+    expect(RedisLua.groupPolicy.release).toContain("if expectedHoldId == '' then")
+    expect(RedisLua.groupPolicy.acquire).not.toContain("if redis.call('EXISTS', holdKey) == 1 then")
   })
 
   it('P0 #3: request resource budget refuses to reserve capacity if client already disconnected', () => {

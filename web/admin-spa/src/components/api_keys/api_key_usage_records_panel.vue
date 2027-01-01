@@ -293,7 +293,13 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
-import { showToast, formatNumber, formatDate } from '@/libs/tools'
+import { downloadCsv } from '@/libs/csv_export'
+import {
+  formatDetailedCost as formatCost,
+  showToast,
+  formatNumber,
+  formatDate
+} from '@/libs/tools'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { buildDateRangePreset } from '@/libs/time.js'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
@@ -445,13 +451,6 @@ const summaryCards = computed(() => [
     valueClass: 'text-gray-900 dark:text-gray-100'
   }
 ])
-
-const formatCost = (value) => {
-  const num = typeof value === 'number' ? value : 0
-  if (num >= 1) return `$${num.toFixed(2)}`
-  if (num >= 0.001) return `$${num.toFixed(4)}`
-  return `$${num.toFixed(6)}`
-}
 
 const buildParams = (page) => {
   const params = {
@@ -613,8 +612,7 @@ const exportCsv = async () => {
       '用量估算'
     )
 
-    const csvRows = [headers.join(',')]
-    aggregated.forEach((record) => {
+    const csvRows = aggregated.map((record) => {
       const row = [formatDate(record.timestamp)]
       if (props.showAccountColumn) {
         row.push(record.accountName || '', record.accountTypeName || '')
@@ -629,18 +627,10 @@ const exportCsv = async () => {
         record.costFormatted || formatCost(record.cost),
         record.tokenCountEstimate ? '是' : ''
       )
-      csvRows.push(row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+      return row
     })
 
-    const blob = new Blob([`\uFEFF${csvRows.join('\n')}`], {
-      type: 'text/csv;charset=utf-8;'
-    })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `api-key-${props.keyId}-usage-records.csv`
-    link.click()
-    URL.revokeObjectURL(url)
+    downloadCsv(`api-key-${props.keyId}-usage-records.csv`, headers, csvRows)
     showToast('导出 CSV 成功', 'success')
   } catch (error) {
     showToast(`导出失败：${error.message || '未知错误'}`, 'error')

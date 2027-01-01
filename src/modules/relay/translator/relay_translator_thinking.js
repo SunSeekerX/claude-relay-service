@@ -320,27 +320,6 @@ export const isThinkingEnabled = (thinking) => {
   return type === 'enabled' || type === 'adaptive' || type === 'auto' || type === 'between_tools'
 }
 
-// 从 assistant content blocks 提取可公开的 reasoning 文本；忽略 redacted_thinking
-export const extractAssistantReasoningText = (content) => {
-  if (!Array.isArray(content)) {
-    return ''
-  }
-  const parts = []
-  for (const block of content) {
-    if (!block || typeof block !== 'object') {
-      continue
-    }
-    if (block.type === 'thinking') {
-      const text = typeof block.thinking === 'string' ? block.thinking : ''
-      if (text.trim()) {
-        parts.push(text)
-      }
-    }
-    // redacted_thinking 显式忽略，禁止映射明文
-  }
-  return parts.join('\n\n')
-}
-
 // 模型名后缀解析：-thinking / -nothinking / -high / -medium / -low / -thinking-128
 export const parseThinkingModelSuffix = (modelName) => {
   if (!modelName || typeof modelName !== 'string') {

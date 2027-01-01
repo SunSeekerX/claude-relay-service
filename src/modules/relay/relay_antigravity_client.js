@@ -6,7 +6,7 @@ import { ProxyHelper } from '../proxy/proxy_helper.js'
 import { logger } from '../../common/logger.js'
 import { convertAntigravityToolSchema } from './relay_gemini_schema_cleaner.js'
 import { supportsGeminiThinkingLevel } from './translator/relay_translator_thinking.js'
-import { dumpAntigravityUpstreamRequest } from './relay_antigravity_upstream_dump.js'
+import { dumpAntigravityUpstreamRequest } from './relay_debug_dump.js'
 import {
   mapAntigravityUpstreamModel,
   normalizeAntigravityModelInput,

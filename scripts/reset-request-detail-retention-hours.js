@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-import readline from 'node:readline'
 import { parseArgs } from 'node:util'
 import { pathToFileURL } from 'node:url'
 import Redis from 'ioredis'
 import { env } from '../config/env.js'
 import { getCliArgs } from '../src/common/cli_args.js'
+import { askConfirmationOnce as askConfirmation, scanClientKeys } from './lib/script_helpers.js'
 
 // .env 由 config/env.js 在 import 时加载
 const CONFIG_KEY = 'claude_relay_config'
@@ -61,29 +61,7 @@ export const parseRetentionArgs = (argv = process.argv.slice(2)) => {
   }
 }
 
-const askConfirmation = (question) =>
-  new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-    rl.question(`${question} (yes/no): `, (answer) => {
-      rl.close()
-      resolve(answer.trim().toLowerCase() === 'yes' || answer.trim().toLowerCase() === 'y')
-    })
-  })
-
-async function scanRequestDetailKeys(client) {
-  let cursor = '0'
-  const keys = []
-
-  do {
-    const [nextCursor, batch] = await client.scan(cursor, 'MATCH', REQUEST_DETAIL_KEY_PATTERN, 'COUNT', SCAN_COUNT)
-    cursor = nextCursor
-    if (Array.isArray(batch) && batch.length > 0) {
-      keys.push(...batch)
-    }
-  } while (cursor !== '0')
-
-  return keys
-}
+const scanRequestDetailKeys = (client) => scanClientKeys(client, REQUEST_DETAIL_KEY_PATTERN, SCAN_COUNT)
 
 export async function resetRequestDetailRetentionHours(argv = process.argv.slice(2)) {
   let options

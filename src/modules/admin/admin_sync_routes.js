@@ -7,6 +7,7 @@ import { claudeConsoleAccountService } from '../account/account_claude_console_s
 import * as openaiAccountService from '../account/account_openai_service.js'
 import { openaiResponsesAccountService } from '../account/account_openai_responses_service.js'
 import { asyncRoute } from '../../common/route_handler.js'
+import { safeParseJson } from '../../common/common_helper.js'
 import { badRequest } from '../../common/http_result.js'
 /**
  * Admin Routes - Sync / Export (for migration)
@@ -76,17 +77,6 @@ const buildModelMappingFromSupportedModels = (supportedModels) => {
   }
 
   return null
-}
-
-const safeParseJson = (raw, fallback = null) => {
-  if (!raw || typeof raw !== 'string') {
-    return fallback
-  }
-  try {
-    return JSON.parse(raw)
-  } catch (_) {
-    return fallback
-  }
 }
 
 // Export accounts for migration (includes secrets).

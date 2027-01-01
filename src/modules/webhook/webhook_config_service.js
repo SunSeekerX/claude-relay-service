@@ -1,4 +1,5 @@
 import { redis } from '../../infra/redis.js'
+import { RedisKeys } from '../../infra/redis_key.js'
 import { logger } from '../../common/logger.js'
 import { badRequest } from '../../common/http_result.js'
 import crypto from 'node:crypto'
@@ -14,8 +15,8 @@ const MAX_EXPIRY_DAYS = 90
 
 class WebhookConfigService {
   constructor() {
-    this.KEY_PREFIX = 'webhook_config'
-    this.DEFAULT_CONFIG_KEY = `${this.KEY_PREFIX}:default`
+    this.KEY_PREFIX = RedisKeys.webhook.configPrefix
+    this.DEFAULT_CONFIG_KEY = RedisKeys.webhook.configDefault
     // 单实例内串行化配置读改写，避免开关保存与渠道 CRUD 交错覆盖 platforms
     this._mutateChain = Promise.resolve()
     this._configVersion = 0

@@ -82,6 +82,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { formatTokenCount } from '@/libs/tools'
 
 const props = defineProps({
   label: {
@@ -186,15 +187,6 @@ const formatDetailedTime = (seconds) => {
   } else {
     return `${minutes}分钟`
   }
-}
-
-const formatTokenCount = (count) => {
-  if (count >= 1000000) {
-    return (count / 1000000).toFixed(1) + 'M'
-  } else if (count >= 1000) {
-    return (count / 1000).toFixed(1) + 'K'
-  }
-  return count.toString()
 }
 
 const getRequestProgress = () => {

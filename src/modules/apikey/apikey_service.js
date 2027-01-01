@@ -33,6 +33,13 @@ import {
 import { checkAndNotifyKeyQuota } from '../webhook/webhook_alert_service.js'
 import { isApiKeyExpired, getApiKeyStatus } from './apikey_status.js'
 import { computeApiKeyCandidateHashes, resolveApiKeyBySecret } from './apikey_lookup.js'
+import {
+  getAllApiKeyTags,
+  createApiKeyTag,
+  getApiKeyTagsWithCount,
+  removeTagFromAllApiKeys,
+  renameApiKeyTag,
+} from './apikey_tag_service.js'
 import { getActivationDurationMs, isPendingApiKeyActivation } from './apikey_expiry.js'
 import { withRedisTransaction } from '../../infra/redis_transaction.js'
 import { costRankService } from '../pricing/pricing_cost_rank_service.js'
@@ -789,165 +796,24 @@ class ApiKeyService {
     }
   }
 
-  // 获取所有标签 = 未删除 key 的标签（scanAllApiKeyTags 已 scard 过滤死标签）∪ 手工创建的标签（0 引用也保留）
   async getAllTags() {
-    // 不并回未过滤的 getGlobalTags（tags:all 残留死标签 scard=0，会抵消读侧过滤）；
-    // 改并回 getManualTags：手工创建但未挂 key 的标签（Model 2，标签管理里可预创建）持久可见，而死标签仍隐藏。
-    const [indexTags, manualTags] = await Promise.all([redis.scanAllApiKeyTags(), redis.getManualTags()])
-    return [...new Set([...indexTags, ...manualTags].map((t) => (t ? t.trim() : '')).filter((t) => t))].sort()
+    return getAllApiKeyTags()
   }
 
-  // 创建新标签
   async createTag(tagName) {
-    const existingTags = await this.getAllTags()
-    if (existingTags.includes(tagName)) {
-      return { success: false, error: '标签已存在' }
-    }
-    // 登记到手工标签集合（而非 tags:all）：tags:all 由 key 派生 + 重建重造，会被清掉；手工集合持久保留，0 引用也可见
-    await redis.addManualTag(tagName)
-    return { success: true }
+    return createApiKeyTag(tagName)
   }
 
-  // 获取标签详情（含使用数量）
   async getTagsWithCount() {
-    const apiKeys = await redis.getAllApiKeys()
-    const tagCounts = new Map()
-
-    // 统计 API Key 上的标签（trim 后统计）
-    for (const key of apiKeys) {
-      if (key.isDeleted === 'true') {
-        continue
-      }
-      let tags
-      try {
-        const parsed = key.tags ? JSON.parse(key.tags) : []
-        tags = Array.isArray(parsed) ? parsed : []
-      } catch {
-        tags = []
-      }
-      for (const tag of tags) {
-        if (typeof tag === 'string') {
-          const trimmed = tag.trim()
-          if (trimmed) {
-            tagCounts.set(trimmed, (tagCounts.get(trimmed) || 0) + 1)
-          }
-        }
-      }
-    }
-
-    // 手工创建但未挂 key 的标签以 count=0 并入（与 getAllTags 语义一致，标签管理里可见）；
-    // 不并回 getGlobalTags（tags:all 残留的死标签会以 count=0 带回，抵消读侧过滤）。
-    const manualTags = await redis.getManualTags()
-    for (const tag of manualTags) {
-      const trimmed = tag ? tag.trim() : ''
-      if (trimmed && !tagCounts.has(trimmed)) {
-        tagCounts.set(trimmed, 0)
-      }
-    }
-
-    return Array.from(tagCounts.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count)
+    return getApiKeyTagsWithCount()
   }
 
-  // 从所有 API Key 中移除指定标签
   async removeTagFromAllKeys(tagName) {
-    const normalizedName = (tagName || '').trim()
-    if (!normalizedName) {
-      return { affectedCount: 0 }
-    }
-
-    const apiKeys = await redis.getAllApiKeys()
-    let affectedCount = 0
-
-    for (const key of apiKeys) {
-      if (key.isDeleted === 'true') {
-        continue
-      }
-      let tags
-      try {
-        const parsed = key.tags ? JSON.parse(key.tags) : []
-        tags = Array.isArray(parsed) ? parsed : []
-      } catch {
-        tags = []
-      }
-
-      // 匹配时 trim 比较，过滤非字符串
-      const strTags = tags.filter((t) => typeof t === 'string')
-      if (strTags.some((t) => t.trim() === normalizedName)) {
-        const newTags = strTags.filter((t) => t.trim() !== normalizedName)
-        await this.updateApiKey(key.id, { tags: newTags })
-        affectedCount++
-      }
-    }
-
-    // 同时从全局标签集合 + 手工标签集合删除（删除标签是显式意图，手工登记一并清掉）
-    await redis.removeTag(normalizedName)
-    await redis.removeTag(tagName) // 也删除原始值（可能带空格）
-    await redis.removeManualTag(normalizedName)
-    await redis.removeManualTag(tagName)
-
-    return { affectedCount }
+    return removeTagFromAllApiKeys(tagName, (id, updates) => this.updateApiKey(id, updates))
   }
 
-  // 重命名标签
   async renameTag(oldName, newName) {
-    if (!newName || !newName.trim()) {
-      return { affectedCount: 0, error: '新标签名不能为空' }
-    }
-
-    const normalizedOld = (oldName || '').trim()
-    const normalizedNew = newName.trim()
-
-    if (!normalizedOld) {
-      return { affectedCount: 0, error: '旧标签名不能为空' }
-    }
-
-    const apiKeys = await redis.getAllApiKeys()
-    let affectedCount = 0
-    let foundInKeys = false
-
-    for (const key of apiKeys) {
-      if (key.isDeleted === 'true') {
-        continue
-      }
-      let tags
-      try {
-        const parsed = key.tags ? JSON.parse(key.tags) : []
-        tags = Array.isArray(parsed) ? parsed : []
-      } catch {
-        tags = []
-      }
-
-      // 匹配时 trim 比较，过滤非字符串
-      const strTags = tags.filter((t) => typeof t === 'string')
-      if (strTags.some((t) => t.trim() === normalizedOld)) {
-        foundInKeys = true
-        const newTags = [...new Set(strTags.map((t) => (t.trim() === normalizedOld ? normalizedNew : t)))]
-        await this.updateApiKey(key.id, { tags: newTags })
-        affectedCount++
-      }
-    }
-
-    // 存在性以"手工标签集合"为准（tags:all 可能残留死标签、不可信）：挂在 key 上 或 手工登记过 即存在
-    const manualTags = await redis.getManualTags()
-    const foundInManual = manualTags.some((t) => typeof t === 'string' && t.trim() === normalizedOld)
-
-    if (!foundInKeys && !foundInManual) {
-      return { affectedCount: 0, error: '标签不存在' }
-    }
-
-    // 清掉旧标签在 tags:all 的残留（新标签若挂在 key 上，由 updateApiKey 的 updateIndex 维护 tags:all）
-    await redis.removeTag(normalizedOld)
-    await redis.removeTag(oldName) // 也删除原始值
-    // 手工标签随之改名：旧的若是手工登记，删旧登新，保证重命名后仍持久可见
-    if (foundInManual) {
-      await redis.removeManualTag(normalizedOld)
-      await redis.removeManualTag(oldName)
-      await redis.addManualTag(normalizedNew)
-    }
-
-    return { affectedCount }
+    return renameApiKeyTag(oldName, newName, (id, updates) => this.updateApiKey(id, updates))
   }
 
   // 获取所有API Keys
@@ -2257,176 +2123,87 @@ class ApiKeyService {
         )
       }
 
-      // 预付费余额为派生（净充值 − usage:cost:total 基线后增量），消费由计费落账反映，不再实时扣减。
-      // 计费关键写先于一切统计写：incrementDailyCost 内部幂等+重试落 usage:cost:total，
-      // 统计写失败不再连带计费丢失（见 payment/balanceLedger 与 redis.incrementDailyCost）
-      if (ratedCost > 0 || realCost > 0 || finalizedRequestMeta?.billingDedupId) {
-        const applied = await redis.incrementDailyCost(keyId, ratedCost, realCost, {
-          dedupId: finalizedRequestMeta?.billingDedupId ?? null,
-          dedupTtl: finalizedRequestMeta?.billingDedupTtl ?? null,
-        })
-        if (applied === false) {
-          reportBilling(keyId, requestMeta, { model, accountId, accountType }, '重复结算已拦截，未重复扣费')
-          return { realCost, ratedCost, duplicate: true }
-        }
-        costRecorded = true
-        void checkAndNotifyKeyQuota(keyId).catch(() => {})
-        logger.database(
-          `Recorded cost for ${keyId}: rated=$${ratedCost.toFixed(6)}, real=$${realCost.toFixed(6)}, model: ${model}`,
-        )
-      } else {
-        logger.debug(`No cost recorded for ${keyId} - zero cost for model: ${model}`)
-      }
-
-      // 记录API Key级别的使用统计（包含费用）
-      await redis.incrementTokenUsage(
+      // 统一落账、统计与明细持久化（幂等去重 + 统计 + Opus + 账户 + 分组）
+      const persisted = await this._persistUsageAndBilling({
         keyId,
+        model,
+        accountId,
+        accountType,
+        requestMeta,
+        finalizedRequestMeta,
         totalTokens,
         inputTokens,
         outputTokens,
         cacheCreateTokens,
         cacheReadTokens,
-        model,
-        0, // ephemeral5mTokens - 暂时为0，后续处理
-        0, // ephemeral1hTokens - 暂时为0，后续处理
+        ephemeral5mTokens: 0,
+        ephemeral1hTokens: 0,
+        thinkingTokens,
+        thinkingAlreadyInOutput,
+        cacheWriteDetails,
         isLongContextRequest,
         realCost,
         ratedCost,
-        thinkingTokens,
-        !thinkingAlreadyInOutput, // thinking 是否计入 allTokens（OpenAI 子集则 false）
-        cacheWriteDetails,
-      )
-
-      // 一次性加载 API Key 数据，供 recordOpusCost、touchApiKeyLastUsed 与 _recordBoundGroupCost 复用（3 次 HGETALL -> 1 次）
-      const keyData = await redis.getApiKey(keyId)
-
-      // 记录 Opus 周费用（如果适用）
-      if (realCost > 0) {
-        await this.recordOpusCost(keyId, ratedCost, realCost, model, accountType, keyData)
-      }
-
-      if (keyData && Object.keys(keyData).length > 0) {
-        // 仅更新时间和排序索引，避免完整旧快照覆盖并发的管理配置。
-        keyData.lastUsedAt = new Date().toISOString()
-        try {
-          await redis.touchApiKeyLastUsed(keyId, keyData.lastUsedAt)
-        } catch (err) {
-          logger.warn(`更新 lastUsedAt 失败（不影响用量记录）: ${keyId}`, err)
-        }
-
-        // 记录账户级别的使用统计（只统计实际处理请求的账户）
-        if (accountId) {
-          await redis.incrementAccountUsage(
-            accountId,
-            totalTokens,
-            inputTokens,
-            outputTokens,
-            cacheCreateTokens,
-            cacheReadTokens,
-            0, // ephemeral5mTokens - recordUsage 不含详细缓存数据
-            0, // ephemeral1hTokens - recordUsage 不含详细缓存数据
-            model,
-            isLongContextRequest,
-            // 传真实成本(未乘服务倍率)：账户日成本直读它，不再按聚合 token 反推档位价
-            realCost,
-            pendingPrice ? 'pending' : Number.isFinite(realCost),
-            cacheWriteDetails,
-          )
-          logger.database(`Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`)
-        } else {
-          logger.debug('No accountId provided for usage recording, skipping account-level statistics')
-        }
-      }
-
-      // 记录单次请求的使用详情（同时保存真实成本和倍率成本）
-      const usageRecord = {
-        timestamp: new Date().toISOString(),
-        model,
-        accountId: accountId || null,
-        accountType: accountType || null,
-        requestId: finalizedRequestMeta?.requestId || null,
-        endpoint: finalizedRequestMeta?.endpoint || null,
-        method: finalizedRequestMeta?.method || null,
-        statusCode: finalizedRequestMeta?.statusCode || null,
-        stream: finalizedRequestMeta?.stream === true,
-        durationMs: finalizedRequestMeta?.durationMs ?? null,
-        // 实际生效的 OpenAI service_tier（fast/priority/flex 等），供明细展示与回放计费
-        serviceTier: serviceTier || null,
-        inputTokens,
-        outputTokens,
-        cacheCreateTokens,
-        cacheReadTokens,
-        thinkingTokens,
-        speed: usageExtras?.speed ?? null,
-        requestSpeed: usageExtras?.request_speed ?? null,
-        requestAnthropicBeta: usageExtras?.request_anthropic_beta ?? null,
-        totalTokens,
-        cost: Number(ratedCost.toFixed(6)),
-        realCost: upstreamCost ? realCost : Number(realCost.toFixed(6)),
-        baseCost: Number(baseCost.toFixed(6)),
-        toolUsage: toolCost?.counts ?? null,
-        toolCost: toolCost?.total ?? 0,
-        upstreamCostTicks: upstreamCost?.ticks ?? null,
-        realCostSource: upstreamCost ? 'upstream' : pendingPrice ? 'unpriced' : 'price_table',
-        ...(finalizedRequestMeta?.tokenCountEstimate && { tokenCountEstimate: true }),
-        ...(cacheWriteDetails
-          ? {
-              cacheWrite30mTokens: cacheWriteDetails.ttl_30m_tokens,
-              cacheWrite12hTokens: cacheWriteDetails.ttl_12h_tokens,
-            }
-          : {}),
-        costBreakdown: costInfo?.costs || undefined,
-        realCostBreakdown: upstreamCost ? { total: realCost } : costInfo?.costs,
-        isLongContext: isLongContextRequest,
-      }
-
-      const billingAudit = buildBillingAudit({
-        model,
-        serviceTier,
-        usage: usageExtras,
-        tokenCountEstimateMethod: finalizedRequestMeta?.tokenCountEstimateMethod,
-        pricing: pendingPrice ? null : costInfo.pricing,
-        toolPricing: auditToolPricing,
-        pricingSource: costInfo.debug?.pricingSource,
-        baseCost,
-        ratedCost,
-        realCost,
-        protocolTerminal: finalizedRequestMeta?.protocolTerminal,
+        accountCostAuthoritative: pendingPrice ? 'pending' : Number.isFinite(realCost),
+        warnZeroCostOnTokens: false,
+        usageRecord: {
+          timestamp: new Date().toISOString(),
+          model,
+          accountId: accountId || null,
+          accountType: accountType || null,
+          requestId: finalizedRequestMeta?.requestId || null,
+          endpoint: finalizedRequestMeta?.endpoint || null,
+          method: finalizedRequestMeta?.method || null,
+          statusCode: finalizedRequestMeta?.statusCode || null,
+          stream: finalizedRequestMeta?.stream === true,
+          durationMs: finalizedRequestMeta?.durationMs ?? null,
+          // 实际生效的 OpenAI service_tier（fast/priority/flex 等），供明细展示与回放计费
+          serviceTier: serviceTier || null,
+          inputTokens,
+          outputTokens,
+          cacheCreateTokens,
+          cacheReadTokens,
+          thinkingTokens,
+          speed: usageExtras?.speed ?? null,
+          requestSpeed: usageExtras?.request_speed ?? null,
+          requestAnthropicBeta: usageExtras?.request_anthropic_beta ?? null,
+          totalTokens,
+          cost: Number(ratedCost.toFixed(6)),
+          realCost: upstreamCost ? realCost : Number(realCost.toFixed(6)),
+          baseCost: Number(baseCost.toFixed(6)),
+          toolUsage: toolCost?.counts ?? null,
+          toolCost: toolCost?.total ?? 0,
+          upstreamCostTicks: upstreamCost?.ticks ?? null,
+          realCostSource: upstreamCost ? 'upstream' : pendingPrice ? 'unpriced' : 'price_table',
+          ...(finalizedRequestMeta?.tokenCountEstimate && { tokenCountEstimate: true }),
+          ...(cacheWriteDetails
+            ? {
+                cacheWrite30mTokens: cacheWriteDetails.ttl_30m_tokens,
+                cacheWrite12hTokens: cacheWriteDetails.ttl_12h_tokens,
+              }
+            : {}),
+          costBreakdown: costInfo?.costs || undefined,
+          realCostBreakdown: upstreamCost ? { total: realCost } : costInfo?.costs,
+          isLongContext: isLongContextRequest,
+        },
+        billingAudit: buildBillingAudit({
+          model,
+          serviceTier,
+          usage: usageExtras,
+          tokenCountEstimateMethod: finalizedRequestMeta?.tokenCountEstimateMethod,
+          pricing: pendingPrice ? null : costInfo.pricing,
+          toolPricing: auditToolPricing,
+          pricingSource: costInfo.debug?.pricingSource,
+          baseCost,
+          ratedCost,
+          realCost,
+          protocolTerminal: finalizedRequestMeta?.protocolTerminal,
+        }),
+        onCostRecorded: () => {
+          costRecorded = true
+        },
       })
-      // DEC_20261026_201526 小体积账务证据随用量记录保留，不受请求明细采集开关影响。
-      usageRecord.billingAudit = billingAudit
-      reportBilling(keyId, finalizedRequestMeta, usageRecord)
-      await redis.addUsageRecord(keyId, usageRecord)
-      recordRequestUsageSummary(requestMeta, usageRecord)
-      this._captureRequestDetail(keyId, usageRecord, finalizedRequestMeta).catch((captureError) => {
-        logger.warn(`Failed to schedule request detail capture: ${captureError.message}`)
-      })
-      await this._recordBoundGroupCost(
-        keyId,
-        ratedCost,
-        accountType,
-        finalizedRequestMeta?.groupCostHoldGroupId || null,
-        finalizedRequestMeta?.routeBilling,
-        keyData,
-        finalizedRequestMeta?.groupCostHoldMeta?.holdId || null,
-      )
-
-      const logParts = [
-        `Model: ${model}`,
-        `Input: ${inputTokens}`,
-        `Output: ${outputTokens}`,
-        ...(thinkingTokens > 0 ? [`Thinking: ${thinkingTokens}`] : []),
-      ]
-      if (cacheCreateTokens > 0) {
-        logParts.push(`Cache Create: ${cacheCreateTokens}`)
-      }
-      if (cacheReadTokens > 0) {
-        logParts.push(`Cache Read: ${cacheReadTokens}`)
-      }
-      logParts.push(`Total: ${totalTokens} tokens`)
-
-      logger.database(`Recorded usage: ${keyId} - ${logParts.join(', ')}`)
-      return { realCost, ratedCost }
+      return persisted
     } catch (error) {
       // 计费关键写已在 incrementDailyCost 内幂等化+重试；至此失败二分：
       reportBilling(
@@ -2447,6 +2224,165 @@ class ApiKeyService {
       // 计费已落时如实返回成本（调用方据此更新限流计数），未落才返回 0
       return costRecorded ? { realCost, ratedCost } : { realCost: 0, ratedCost: 0 }
     }
+  }
+
+  // 共享落账与统计持久化（由 recordUsage 与 recordUsageWithDetails 共同调用，消除双实现漂移与 billingDedupId 漏传）
+  async _persistUsageAndBilling({
+    keyId,
+    model,
+    accountId,
+    accountType,
+    requestMeta,
+    finalizedRequestMeta,
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    cacheCreateTokens,
+    cacheReadTokens,
+    ephemeral5mTokens = 0,
+    ephemeral1hTokens = 0,
+    thinkingTokens = 0,
+    thinkingAlreadyInOutput = false,
+    cacheWriteDetails = null,
+    isLongContextRequest = false,
+    realCost = 0,
+    ratedCost = 0,
+    accountCostAuthoritative = true,
+    ephemeral5mCost = 0,
+    ephemeral1hCost = 0,
+    warnZeroCostOnTokens = false,
+    usageRecord,
+    billingAudit,
+    onCostRecorded = null,
+  }) {
+    // 预付费余额为派生（净充值 − usage:cost:total 基线后增量），消费由计费落账反映，不再实时扣减。
+    // 计费关键写先于一切统计写：incrementDailyCost 内部幂等+重试落 usage:cost:total，
+    // 统计写失败不再连带计费丢失（见 payment/balanceLedger 与 redis.incrementDailyCost）
+    if (ratedCost > 0 || realCost > 0 || finalizedRequestMeta?.billingDedupId) {
+      const applied = await redis.incrementDailyCost(keyId, ratedCost, realCost, {
+        dedupId: finalizedRequestMeta?.billingDedupId ?? null,
+        dedupTtl: finalizedRequestMeta?.billingDedupTtl ?? null,
+      })
+      if (applied === false) {
+        reportBilling(keyId, requestMeta, { model, accountId, accountType }, '重复结算已拦截，未重复扣费')
+        return { realCost, ratedCost, duplicate: true }
+      }
+      onCostRecorded?.()
+      void checkAndNotifyKeyQuota(keyId).catch(() => {})
+      logger.database(
+        `Recorded cost for ${keyId}: rated=$${ratedCost.toFixed(6)}, real=$${realCost.toFixed(6)}, model: ${model}`,
+      )
+    } else if (warnZeroCostOnTokens && totalTokens > 0) {
+      logger.warn(`No cost recorded for ${keyId} - zero cost for model: ${model} (tokens: ${totalTokens})`)
+      logger.warn(`This may indicate a pricing issue or model not found in pricing data`)
+    } else {
+      logger.debug(`No cost recorded for ${keyId} - zero cost for model: ${model}`)
+    }
+
+    // 记录API Key级别的使用统计（包含费用）
+    await redis.incrementTokenUsage(
+      keyId,
+      totalTokens,
+      inputTokens,
+      outputTokens,
+      cacheCreateTokens,
+      cacheReadTokens,
+      model,
+      ephemeral5mTokens,
+      ephemeral1hTokens,
+      isLongContextRequest,
+      realCost,
+      ratedCost,
+      thinkingTokens,
+      !thinkingAlreadyInOutput,
+      cacheWriteDetails,
+    )
+
+    // 一次性加载 API Key 数据，供 recordOpusCost、touchApiKeyLastUsed 与 _recordBoundGroupCost 复用（3 次 HGETALL -> 1 次）
+    const keyData = await redis.getApiKey(keyId)
+
+    // 记录 Opus 周费用（如果适用）
+    if (realCost > 0) {
+      await this.recordOpusCost(keyId, ratedCost, realCost, model, accountType, keyData)
+
+      if (ephemeral5mCost > 0 || ephemeral1hCost > 0) {
+        logger.database(`Cache costs - 5m: $${ephemeral5mCost.toFixed(6)}, 1h: $${ephemeral1hCost.toFixed(6)}`)
+      }
+    }
+
+    if (keyData && Object.keys(keyData).length > 0) {
+      // 仅更新时间和排序索引，避免完整旧快照覆盖并发的管理配置。
+      keyData.lastUsedAt = new Date().toISOString()
+      try {
+        await redis.touchApiKeyLastUsed(keyId, keyData.lastUsedAt)
+      } catch (err) {
+        logger.warn(`更新 lastUsedAt 失败（不影响用量记录）: ${keyId}`, err)
+      }
+
+      // 记录账户级别的使用统计（只统计实际处理请求的账户）
+      if (accountId) {
+        await redis.incrementAccountUsage(
+          accountId,
+          totalTokens,
+          inputTokens,
+          outputTokens,
+          cacheCreateTokens,
+          cacheReadTokens,
+          ephemeral5mTokens,
+          ephemeral1hTokens,
+          model,
+          isLongContextRequest,
+          // 传真实成本(未乘服务倍率)：账户日成本直读它，不再按聚合 token 反推档位价
+          realCost,
+          accountCostAuthoritative,
+          cacheWriteDetails,
+        )
+        logger.database(`Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`)
+      } else {
+        logger.debug('No accountId provided for usage recording, skipping account-level statistics')
+      }
+    }
+
+    // DEC_20261026_201526 小体积账务证据随用量记录保留，不受请求明细采集开关影响。
+    usageRecord.billingAudit = billingAudit
+    reportBilling(keyId, finalizedRequestMeta, usageRecord)
+    await redis.addUsageRecord(keyId, usageRecord)
+    recordRequestUsageSummary(requestMeta, usageRecord)
+    this._captureRequestDetail(keyId, usageRecord, finalizedRequestMeta).catch((captureError) => {
+      logger.warn(`Failed to schedule request detail capture: ${captureError.message}`)
+    })
+    await this._recordBoundGroupCost(
+      keyId,
+      ratedCost,
+      accountType,
+      finalizedRequestMeta?.groupCostHoldGroupId || null,
+      finalizedRequestMeta?.routeBilling,
+      keyData,
+      finalizedRequestMeta?.groupCostHoldMeta?.holdId || null,
+    )
+
+    const logParts = [
+      `Model: ${model}`,
+      `Input: ${inputTokens}`,
+      `Output: ${outputTokens}`,
+      ...(thinkingTokens > 0 ? [`Thinking: ${thinkingTokens}`] : []),
+    ]
+    if (cacheCreateTokens > 0) {
+      logParts.push(`Cache Create: ${cacheCreateTokens}`)
+      if (ephemeral5mTokens > 0) {
+        logParts.push(`5m: ${ephemeral5mTokens}`)
+      }
+      if (ephemeral1hTokens > 0) {
+        logParts.push(`1h: ${ephemeral1hTokens}`)
+      }
+    }
+    if (cacheReadTokens > 0) {
+      logParts.push(`Cache Read: ${cacheReadTokens}`)
+    }
+    logParts.push(`Total: ${totalTokens} tokens`)
+
+    logger.database(`Recorded usage: ${keyId} - ${logParts.join(', ')}`)
+    return { realCost, ratedCost }
   }
 
   // 记录 Opus 模型费用（仅限 claude 和 claude-console 账户，支持自定义重置周期）
@@ -2613,212 +2549,100 @@ class ApiKeyService {
         )
       }
 
-      // 计费关键写先于一切统计写（幂等+重试，见 redis.incrementDailyCost）；落账失败由 catch 记含金额 ERROR
-      if (realCostWithDetails > 0) {
-        // 记录倍率成本和真实成本
-        await redis.incrementDailyCost(keyId, ratedCostWithDetails, realCostWithDetails)
-        costRecordedWithDetails = true
-        void checkAndNotifyKeyQuota(keyId).catch(() => {})
-        logger.database(
-          `Recorded cost for ${keyId}: rated=$${ratedCostWithDetails.toFixed(6)}, real=$${realCostWithDetails.toFixed(6)}, model: ${model}`,
-        )
-      } else {
-        // 如果有 token 使用但费用为 0，记录警告
-        if (totalTokens > 0) {
-          logger.warn(`No cost recorded for ${keyId} - zero cost for model: ${model} (tokens: ${totalTokens})`)
-          logger.warn(`This may indicate a pricing issue or model not found in pricing data`)
-        } else {
-          logger.debug(`No cost recorded for ${keyId} - zero tokens for model: ${model}`)
-        }
-      }
-
-      // 记录API Key级别的使用统计（包含费用）
-      await redis.incrementTokenUsage(
-        keyId,
-        totalTokens,
-        inputTokens,
-        outputTokens,
-        cacheCreateTokens,
-        cacheReadTokens,
-        model,
-        ephemeral5mTokens,
-        ephemeral1hTokens,
-        costInfo.isLongContextRequest || false,
-        realCostWithDetails,
-        ratedCostWithDetails,
-        thinkingTokens,
-        !thinkingAlreadyInOutput,
-        cacheWriteDetails,
-      )
-
-      // 一次性加载 API Key 数据，供 recordOpusCost、touchApiKeyLastUsed 与 _recordBoundGroupCost 复用
-      const keyData = await redis.getApiKey(keyId)
-
-      if (realCostWithDetails > 0) {
-        // 记录 Opus 周费用（如果适用，也应用倍率）
-        await this.recordOpusCost(keyId, ratedCostWithDetails, realCostWithDetails, model, accountType, keyData)
-
-        // 记录详细的缓存费用（如果有）
-        if (costInfo.ephemeral5mCost > 0 || costInfo.ephemeral1hCost > 0) {
-          logger.database(
-            `Cache costs - 5m: $${costInfo.ephemeral5mCost.toFixed(6)}, 1h: $${costInfo.ephemeral1hCost.toFixed(6)}`,
-          )
-        }
-      }
-
-      if (keyData && Object.keys(keyData).length > 0) {
-        // 仅更新时间和排序索引，避免完整旧快照覆盖并发的管理配置。
-        keyData.lastUsedAt = new Date().toISOString()
-        try {
-          await redis.touchApiKeyLastUsed(keyId, keyData.lastUsedAt)
-        } catch (err) {
-          logger.warn(`更新 lastUsedAt 失败（不影响用量记录）: ${keyId}`, err)
-        }
-
-        // 记录账户级别的使用统计（只统计实际处理请求的账户）
-        if (accountId) {
-          await redis.incrementAccountUsage(
-            accountId,
-            totalTokens,
-            inputTokens,
-            outputTokens,
-            cacheCreateTokens,
-            cacheReadTokens,
-            ephemeral5mTokens,
-            ephemeral1hTokens,
-            model,
-            costInfo.isLongContextRequest || false,
-            // 传真实成本(未乘服务倍率)：账户日成本直读它，不再按聚合 token 反推档位价
-            realCostWithDetails,
-            // 仅在定价确实算成功时才标记为权威（零价模型算出 0 也算成功）；
-            // 算失败时传 false，让读取侧按 token 反推，而不是把失败固化成 $0
-            pendingPrice ? 'pending' : costCalculated,
-            cacheWriteDetails,
-          )
-          logger.database(`Recorded account usage: ${accountId} - ${totalTokens} tokens (API Key: ${keyId})`)
-        } else {
-          logger.debug('No accountId provided for usage recording, skipping account-level statistics')
-        }
-      }
-
-      const usageRecord = {
-        timestamp: new Date().toISOString(),
-        model,
-        accountId: accountId || null,
-        accountType: accountType || null,
-        requestId: finalizedRequestMeta?.requestId || null,
-        endpoint: finalizedRequestMeta?.endpoint || null,
-        method: finalizedRequestMeta?.method || null,
-        statusCode: finalizedRequestMeta?.statusCode || null,
-        stream: finalizedRequestMeta?.stream === true,
-        durationMs: finalizedRequestMeta?.durationMs ?? null,
-        // 实际生效的 OpenAI service_tier（fast/priority/flex 等），供明细展示与回放计费
-        serviceTier: serviceTier || null,
-        inputTokens,
-        outputTokens,
-        cacheCreateTokens,
-        cacheReadTokens,
-        ephemeral5mTokens,
-        ephemeral1hTokens,
-        thinkingTokens,
-        speed: usageObject.speed ?? null,
-        requestSpeed: usageObject.request_speed ?? null,
-        requestAnthropicBeta: usageObject.request_anthropic_beta ?? null,
+      const breakdown = {
+        input: costInfo.inputCost || 0,
+        output: costInfo.outputCost || 0,
+        cacheCreate: costInfo.cacheCreateCost || 0,
         ...(cacheWriteDetails
-          ? {
-              cacheWrite30mTokens: cacheWriteDetails.ttl_30m_tokens,
-              cacheWrite12hTokens: cacheWriteDetails.ttl_12h_tokens,
-            }
+          ? { cacheWrite30m: costInfo.cacheWrite30mCost, cacheWrite12h: costInfo.cacheWrite12hCost }
           : {}),
+        cacheRead: costInfo.cacheReadCost || 0,
+        ephemeral5m: costInfo.ephemeral5mCost || 0,
+        ephemeral1h: costInfo.ephemeral1hCost || 0,
+        total: realCostWithDetails,
+      }
+
+      // 统一落账（透传 billingDedupId + 幂等拦截 + 统计 + 账户 + 分组）
+      return await this._persistUsageAndBilling({
+        keyId,
+        model,
+        accountId,
+        accountType,
+        requestMeta,
+        finalizedRequestMeta,
         totalTokens,
-        cost: Number(ratedCostWithDetails.toFixed(6)),
-        realCost: Number(realCostWithDetails.toFixed(6)),
-        ...(pendingPrice ? { realCostSource: 'unpriced' } : {}),
-        ...(finalizedRequestMeta?.tokenCountEstimate && { tokenCountEstimate: true }),
-        costBreakdown: {
-          input: costInfo.inputCost || 0,
-          output: costInfo.outputCost || 0,
-          cacheCreate: costInfo.cacheCreateCost || 0,
-          ...(cacheWriteDetails
-            ? { cacheWrite30m: costInfo.cacheWrite30mCost, cacheWrite12h: costInfo.cacheWrite12hCost }
-            : {}),
-          cacheRead: costInfo.cacheReadCost || 0,
-          ephemeral5m: costInfo.ephemeral5mCost || 0,
-          ephemeral1h: costInfo.ephemeral1hCost || 0,
-          total: realCostWithDetails,
-        },
-        realCostBreakdown: {
-          input: costInfo.inputCost || 0,
-          output: costInfo.outputCost || 0,
-          cacheCreate: costInfo.cacheCreateCost || 0,
+        inputTokens,
+        outputTokens,
+        cacheCreateTokens,
+        cacheReadTokens,
+        ephemeral5mTokens,
+        ephemeral1hTokens,
+        thinkingTokens,
+        thinkingAlreadyInOutput,
+        cacheWriteDetails,
+        isLongContextRequest: costInfo.isLongContextRequest || false,
+        realCost: realCostWithDetails,
+        ratedCost: ratedCostWithDetails,
+        accountCostAuthoritative: pendingPrice ? 'pending' : costCalculated,
+        ephemeral5mCost: costInfo.ephemeral5mCost || 0,
+        ephemeral1hCost: costInfo.ephemeral1hCost || 0,
+        warnZeroCostOnTokens: true,
+        usageRecord: {
+          timestamp: new Date().toISOString(),
+          model,
+          accountId: accountId || null,
+          accountType: accountType || null,
+          requestId: finalizedRequestMeta?.requestId || null,
+          endpoint: finalizedRequestMeta?.endpoint || null,
+          method: finalizedRequestMeta?.method || null,
+          statusCode: finalizedRequestMeta?.statusCode || null,
+          stream: finalizedRequestMeta?.stream === true,
+          durationMs: finalizedRequestMeta?.durationMs ?? null,
+          // 实际生效的 OpenAI service_tier（fast/priority/flex 等），供明细展示与回放计费
+          serviceTier: serviceTier || null,
+          inputTokens,
+          outputTokens,
+          cacheCreateTokens,
+          cacheReadTokens,
+          ephemeral5mTokens,
+          ephemeral1hTokens,
+          thinkingTokens,
+          speed: usageObject.speed ?? null,
+          requestSpeed: usageObject.request_speed ?? null,
+          requestAnthropicBeta: usageObject.request_anthropic_beta ?? null,
           ...(cacheWriteDetails
             ? {
-                cacheWrite30m: costInfo.cacheWrite30mCost,
-                cacheWrite12h: costInfo.cacheWrite12hCost,
+                cacheWrite30mTokens: cacheWriteDetails.ttl_30m_tokens,
+                cacheWrite12hTokens: cacheWriteDetails.ttl_12h_tokens,
               }
             : {}),
-          cacheRead: costInfo.cacheReadCost || 0,
-          ephemeral5m: costInfo.ephemeral5mCost || 0,
-          ephemeral1h: costInfo.ephemeral1hCost || 0,
-          total: realCostWithDetails,
+          totalTokens,
+          cost: Number(ratedCostWithDetails.toFixed(6)),
+          realCost: Number(realCostWithDetails.toFixed(6)),
+          ...(pendingPrice ? { realCostSource: 'unpriced' } : {}),
+          ...(finalizedRequestMeta?.tokenCountEstimate && { tokenCountEstimate: true }),
+          costBreakdown: breakdown,
+          realCostBreakdown: { ...breakdown },
+          pricingSource: costInfo.pricingSource || null,
+          usedFallbackPricing: costInfo.usedFallbackPricing === true,
+          isLongContext: costInfo.isLongContextRequest || false,
         },
-        pricingSource: costInfo.pricingSource || null,
-        usedFallbackPricing: costInfo.usedFallbackPricing === true,
-        isLongContext: costInfo.isLongContextRequest || false,
-      }
-
-      const billingAudit = buildBillingAudit({
-        model,
-        serviceTier,
-        usage: usageObject,
-        tokenCountEstimateMethod: finalizedRequestMeta?.tokenCountEstimateMethod,
-        pricing: pendingPrice ? null : pricingSnapshot,
-        pricingSource: costInfo.pricingSource,
-        baseCost: realCostWithDetails,
-        ratedCost: ratedCostWithDetails,
-        realCost: realCostWithDetails,
-        protocolTerminal: finalizedRequestMeta?.protocolTerminal,
+        billingAudit: buildBillingAudit({
+          model,
+          serviceTier,
+          usage: usageObject,
+          tokenCountEstimateMethod: finalizedRequestMeta?.tokenCountEstimateMethod,
+          pricing: pendingPrice ? null : pricingSnapshot,
+          pricingSource: costInfo.pricingSource,
+          baseCost: realCostWithDetails,
+          ratedCost: ratedCostWithDetails,
+          realCost: realCostWithDetails,
+          protocolTerminal: finalizedRequestMeta?.protocolTerminal,
+        }),
+        onCostRecorded: () => {
+          costRecordedWithDetails = true
+        },
       })
-      usageRecord.billingAudit = billingAudit
-      reportBilling(keyId, finalizedRequestMeta, usageRecord)
-      await redis.addUsageRecord(keyId, usageRecord)
-      recordRequestUsageSummary(requestMeta, usageRecord)
-      this._captureRequestDetail(keyId, usageRecord, finalizedRequestMeta).catch((captureError) => {
-        logger.warn(`Failed to schedule request detail capture: ${captureError.message}`)
-      })
-      await this._recordBoundGroupCost(
-        keyId,
-        ratedCostWithDetails,
-        accountType,
-        finalizedRequestMeta?.groupCostHoldGroupId || null,
-        finalizedRequestMeta?.routeBilling,
-        keyData,
-        finalizedRequestMeta?.groupCostHoldMeta?.holdId || null,
-      )
-
-      const logParts = [`Model: ${model}`, `Input: ${inputTokens}`, `Output: ${outputTokens}`]
-      if (cacheCreateTokens > 0) {
-        logParts.push(`Cache Create: ${cacheCreateTokens}`)
-
-        // 如果有详细的缓存创建数据，也记录它们
-        if (usageObject.cache_creation) {
-          const { ephemeral_5m_input_tokens, ephemeral_1h_input_tokens } = usageObject.cache_creation
-          if (ephemeral_5m_input_tokens > 0) {
-            logParts.push(`5m: ${ephemeral_5m_input_tokens}`)
-          }
-          if (ephemeral_1h_input_tokens > 0) {
-            logParts.push(`1h: ${ephemeral_1h_input_tokens}`)
-          }
-        }
-      }
-      if (cacheReadTokens > 0) {
-        logParts.push(`Cache Read: ${cacheReadTokens}`)
-      }
-      logParts.push(`Total: ${totalTokens} tokens`)
-
-      logger.database(`Recorded usage: ${keyId} - ${logParts.join(', ')}`)
-
-      return { realCost: realCostWithDetails, ratedCost: ratedCostWithDetails }
     } catch (error) {
       reportBilling(
         keyId,
@@ -2831,6 +2655,9 @@ class ApiKeyService {
         `Failed to record usage (billing-critical): key=${keyId} model=${model} realCost=${realCostWithDetails} ratedCost=${ratedCostWithDetails} costRecorded=${costRecordedWithDetails}`,
         error,
       )
+      if (requestMeta?.throwOnBillingFailure === true && !costRecordedWithDetails) {
+        throw error
+      }
       // 计费已落时如实返回成本（调用方据此更新限流计数），未落才返回 0
       return costRecordedWithDetails
         ? { realCost: realCostWithDetails, ratedCost: ratedCostWithDetails }

@@ -1,13 +1,11 @@
 import crypto from 'node:crypto'
 
-import { config } from '../../../config/config.js'
 import { logger } from '../../common/logger.js'
-import * as timezone from '../../common/timezone.js'
 import { redis } from '../../infra/redis.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 
 import * as groupConstants from './account_group_constants.js'
-import { invalidateExclusiveMemberCache } from './account_group_policy.js'
+import { getBusinessParts, groupCostKeys, groupUsageCost, invalidateExclusiveMemberCache } from './account_group_policy.js'
 
 class AccountGroupService {
   /**
@@ -252,25 +250,16 @@ class AccountGroupService {
   async getGroup(groupId) {
     try {
       const client = redis.getClientSafe()
-      const offset = config.system.timezoneOffset
-      const now = new Date()
-      const day = timezone.getDateStringInTimezone(now, offset)
-      const week = timezone.getWeekStringInTimezone(now, offset)
-      const month = day.slice(0, 7)
-
+      const keys = groupCostKeys(groupId, getBusinessParts())
       let groupData
       let memberCount = 0
-      let dailyRaw = null
-      let weeklyRaw = null
-      let monthlyRaw = null
+      let costs
 
       if (typeof client.pipeline === 'function') {
         const pipeline = client.pipeline()
         pipeline.hgetall(RedisKeys.accountGroup.group(groupId))
         pipeline.scard(RedisKeys.accountGroup.members(groupId))
-        pipeline.get(RedisKeys.accountGroup.costDaily(groupId, day))
-        pipeline.get(RedisKeys.accountGroup.costWeekly(groupId, week))
-        pipeline.get(RedisKeys.accountGroup.costMonthly(groupId, month))
+        pipeline.mget(...keys)
         const results = await pipeline.exec()
         if (results?.[0]?.[0]) {
           throw results[0][0]
@@ -284,13 +273,7 @@ class AccountGroupService {
         }
         memberCount = results?.[1]?.[1] || 0
         if (!results?.[2]?.[0]) {
-          dailyRaw = results?.[2]?.[1]
-        }
-        if (!results?.[3]?.[0]) {
-          weeklyRaw = results?.[3]?.[1]
-        }
-        if (!results?.[4]?.[0]) {
-          monthlyRaw = results?.[4]?.[1]
+          costs = results?.[2]?.[1]
         }
       } else {
         groupData = await client.hgetall(RedisKeys.accountGroup.group(groupId))
@@ -299,29 +282,15 @@ class AccountGroupService {
         }
         memberCount = await client.scard(RedisKeys.accountGroup.members(groupId))
         try {
-          ;[dailyRaw, weeklyRaw, monthlyRaw] = await Promise.all([
-            client.get(RedisKeys.accountGroup.costDaily(groupId, day)),
-            client.get(RedisKeys.accountGroup.costWeekly(groupId, week)),
-            client.get(RedisKeys.accountGroup.costMonthly(groupId, month)),
-          ])
+          costs = await Promise.all(keys.map((key) => client.get(key)))
         } catch (usageError) {
           logger.debug(`[account-group] usage cost read skip groupId=${groupId}: ${usageError.message}`)
         }
       }
 
-      const toNumber = (raw) => {
-        const value = Number(raw)
-        return Number.isFinite(value) ? value : 0
-      }
-      const usageCost = {
-        daily: toNumber(dailyRaw),
-        weekly: toNumber(weeklyRaw),
-        monthly: toNumber(monthlyRaw),
-      }
-
       return groupConstants.presentGroup(groupData, {
         memberCount: memberCount || 0,
-        usageCost,
+        usageCost: groupUsageCost(costs),
       })
     } catch (error) {
       logger.error('获取分组详情失败:', error)
@@ -344,28 +313,18 @@ class AccountGroupService {
 
       const groups = []
       if (typeof client.pipeline === 'function') {
-        const offset = config.system.timezoneOffset
-        const now = new Date()
-        const day = timezone.getDateStringInTimezone(now, offset)
-        const week = timezone.getWeekStringInTimezone(now, offset)
-        const month = day.slice(0, 7)
-
+        const parts = getBusinessParts()
+        const stride = 3
         const pipeline = client.pipeline()
         for (const groupId of groupIds) {
           pipeline.hgetall(RedisKeys.accountGroup.group(groupId))
           pipeline.scard(RedisKeys.accountGroup.members(groupId))
-          pipeline.get(RedisKeys.accountGroup.costDaily(groupId, day))
-          pipeline.get(RedisKeys.accountGroup.costWeekly(groupId, week))
-          pipeline.get(RedisKeys.accountGroup.costMonthly(groupId, month))
+          pipeline.mget(...groupCostKeys(groupId, parts))
         }
         const results = await pipeline.exec()
-        const toNumber = (raw) => {
-          const value = Number(raw)
-          return Number.isFinite(value) ? value : 0
-        }
 
         for (let i = 0; i < groupIds.length; i++) {
-          const base = i * 5
+          const base = i * stride
           const [errData, groupData] = results[base] || []
           if (errData || !groupData || Object.keys(groupData).length === 0) {
             continue
@@ -374,11 +333,7 @@ class AccountGroupService {
             continue
           }
           const memberCount = results[base + 1]?.[0] ? 0 : results[base + 1]?.[1] || 0
-          const usageCost = {
-            daily: results[base + 2]?.[0] ? 0 : toNumber(results[base + 2]?.[1]),
-            weekly: results[base + 3]?.[0] ? 0 : toNumber(results[base + 3]?.[1]),
-            monthly: results[base + 4]?.[0] ? 0 : toNumber(results[base + 4]?.[1]),
-          }
+          const usageCost = groupUsageCost(results[base + 2]?.[0] ? undefined : results[base + 2]?.[1])
           const group = groupConstants.presentGroup(groupData, { memberCount, usageCost })
           if (!platform || group.platform === platform) {
             groups.push(group)

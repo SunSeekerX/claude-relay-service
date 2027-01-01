@@ -1,8 +1,83 @@
+import crypto from 'node:crypto'
+import { createEncryptor } from '../../common/common_helper.js'
+import { logger } from '../../common/logger.js'
 import { redis } from '../../infra/redis.js'
-import { RedisKeys, TTL } from '../../infra/redis_key.js'
+import { RedisKeys, TTL, LIMITS } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
+import { round2 as round2Amount } from './payment_rules.js'
 // 订单仓储：订单读写 + 索引 + 状态机原子转移（Lua CAS）。
 // 列表：按 created 索引分页；status 过滤走 orderIdxStatus（save/casStatus 同步维护，启动可 rebuild）。
+
+const SNAPSHOT_ENC_PREFIX = 'enc:v1:'
+const SNAPSHOT_GCM_IV_BYTES = 12
+const SNAPSHOT_GCM_TAG_BYTES = 16
+const snapshotEncryptor = createEncryptor('payment-order-snapshot-v1')
+
+export const encryptConfigSnapshot = (value) => {
+  if (value === null || value === undefined || value === '') {
+    return ''
+  }
+  if (typeof value === 'string' && value.startsWith(SNAPSHOT_ENC_PREFIX)) {
+    return value
+  }
+  const plaintext = typeof value === 'string' ? value : JSON.stringify(value)
+  const key = snapshotEncryptor.getKey()
+  const iv = crypto.randomBytes(SNAPSHOT_GCM_IV_BYTES)
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()])
+  const authTag = cipher.getAuthTag()
+  return `${SNAPSHOT_ENC_PREFIX}${iv.toString('hex')}:${authTag.toString('hex')}:${encrypted.toString('hex')}`
+}
+
+export const decryptConfigSnapshot = (raw) => {
+  if (raw === null || raw === undefined || raw === '') {
+    return null
+  }
+  if (typeof raw === 'object') {
+    return raw
+  }
+  if (typeof raw !== 'string') {
+    return null
+  }
+  if (raw.startsWith(SNAPSHOT_ENC_PREFIX)) {
+    try {
+      const parts = raw.slice(SNAPSHOT_ENC_PREFIX.length).split(':')
+      if (parts.length !== 3) {
+        return null
+      }
+      const [ivHex, tagHex, dataHex] = parts
+      const iv = Buffer.from(ivHex, 'hex')
+      const authTag = Buffer.from(tagHex, 'hex')
+      const ciphertext = Buffer.from(dataHex, 'hex')
+      if (iv.length !== SNAPSHOT_GCM_IV_BYTES || authTag.length !== SNAPSHOT_GCM_TAG_BYTES) {
+        return null
+      }
+      const key = snapshotEncryptor.getKey()
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv)
+      decipher.setAuthTag(authTag)
+      const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8')
+      return JSON.parse(plaintext)
+    } catch (error) {
+      logger.error('[payment] decrypt providerConfigSnapshot failed:', error)
+      return null
+    }
+  }
+  // 平滑兼容历史明文 JSON 快照，确保老订单退款/查单不中断
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+export const sanitizePublicOrder = (order) => {
+  if (!order || typeof order !== 'object') {
+    return order
+  }
+  const sanitized = { ...order }
+  delete sanitized.providerConfigSnapshot
+  return sanitized
+}
 
 const ORDER_KEY = (id) => RedisKeys.payment.order(id)
 const IDX_CREATED = RedisKeys.payment.orderIdxCreated // 全部订单（按创建时间）
@@ -40,7 +115,7 @@ const SEARCH_FIELDS = [
   'manualCompletedBy',
 ]
 
-const round2 = (value) => Math.round((Number(value) || 0) * 100) / 100
+const round2 = (value) => round2Amount(Number(value) || 0)
 
 const createEmptySummary = () => ({
   totalCount: 0,
@@ -354,17 +429,9 @@ class OrderRepository {
     if (order.refundEnabledSnapshot !== undefined && order.refundEnabledSnapshot !== '') {
       order.refundEnabledSnapshot = order.refundEnabledSnapshot === 'true'
     }
-    // 下单时固化的渠道配置快照（含密钥，JSON 字符串）。默认剥离避免经公开接口泄露；退款/查单链路显式取用。
+    // 下单时固化的渠道配置快照（含密钥，AES-256-GCM 加密存储并兼容历史明文）。默认剥离避免经公开接口泄露；退款/查单链路显式取用。
     if (withConfigSnapshot) {
-      if (order.providerConfigSnapshot !== undefined && order.providerConfigSnapshot !== '') {
-        try {
-          order.providerConfigSnapshot = JSON.parse(order.providerConfigSnapshot)
-        } catch (e) {
-          order.providerConfigSnapshot = null
-        }
-      } else {
-        order.providerConfigSnapshot = null
-      }
+      order.providerConfigSnapshot = decryptConfigSnapshot(order.providerConfigSnapshot)
     } else {
       delete order.providerConfigSnapshot
     }
@@ -376,9 +443,9 @@ class OrderRepository {
     for (const [k, v] of Object.entries(obj)) {
       if (v === null || v === undefined) {
         hash[k] = ''
-      } else if (k === 'providerConfigSnapshot' && typeof v === 'object') {
-        // 渠道配置快照是对象，Redis hash 仅存字符串，序列化存储（取用时 JSON.parse）
-        hash[k] = JSON.stringify(v)
+      } else if (k === 'providerConfigSnapshot') {
+        // 渠道配置快照含商户私钥/密钥，使用 AES-256-GCM 加密落盘（带 enc:v1: 前缀）
+        hash[k] = encryptConfigSnapshot(v)
       } else {
         hash[k] = String(v)
       }
@@ -960,3 +1027,35 @@ class OrderRepository {
 }
 
 export const orderRepository = new OrderRepository()
+
+// 支付审计日志：仅追加，记录订单关键动作（创建/支付/退款/补单）。审计失败不影响主流程。
+// [人工决策-2026-08-11 09:33:17] Redis 硬化：审计与订单同属支付证据，key 不设 TTL（条数仍 LTRIM 有界）。
+const AUDIT_KEY = (orderId) => RedisKeys.payment.audit(orderId)
+const AUDIT_MAX = LIMITS.paymentAudit
+
+class PaymentAudit {
+  async record(orderId, action, detail = {}, operator = 'system') {
+    try {
+      const entry = JSON.stringify({ action, detail, operator, at: new Date().toISOString() })
+      await redis.client.rpush(AUDIT_KEY(orderId), entry)
+      await redis.client.ltrim(AUDIT_KEY(orderId), -AUDIT_MAX, -1)
+    } catch (error) {
+      logger.error(`[payment] audit record failed order=${orderId} action=${action}:`, error)
+    }
+  }
+
+  async list(orderId) {
+    const items = await redis.client.lrange(AUDIT_KEY(orderId), 0, -1)
+    return items
+      .map((item) => {
+        try {
+          return JSON.parse(item)
+        } catch {
+          return null
+        }
+      })
+      .filter(Boolean)
+  }
+}
+
+export const paymentAudit = new PaymentAudit()

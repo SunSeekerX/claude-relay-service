@@ -556,7 +556,8 @@ watch(apiKey, (newValue) => {
   z-index: 0;
 }
 
-.glass-strong {
+.glass-strong,
+:deep(.glass-strong) {
   background: var(--glass-strong-color);
   backdrop-filter: blur(25px);
   border: 1px solid var(--border-color);
@@ -568,11 +569,39 @@ watch(apiKey, (newValue) => {
   z-index: 1;
 }
 
-.dark .glass-strong {
+.dark .glass-strong,
+.dark :deep(.glass-strong) {
   box-shadow:
     0 25px 50px -12px rgba(0, 0, 0, 0.7),
     0 0 0 1px rgba(55, 65, 81, 0.3),
     inset 0 1px 0 rgba(75, 85, 99, 0.2);
+}
+
+:deep(.tab-content) {
+  animation: tabFadeIn 0.4s ease-out;
+}
+
+@keyframes tabFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+:deep(.is-embedded.tab-content) {
+  animation: none;
+}
+
+:deep(.is-embedded > .glass-strong) {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
 }
 
 .user-login-button {

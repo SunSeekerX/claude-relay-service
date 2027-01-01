@@ -244,7 +244,29 @@
               title="启用渠道"
               @change="() => togglePlatform(platform.id)"
             />
-            <ActionDropdown :actions="platformActions(platform)" />
+            <div class="flex shrink-0 flex-wrap items-center gap-1">
+              <button
+                class="btn btn-secondary h-8 px-2.5 text-sm"
+                type="button"
+                @click="editPlatform(platform)"
+              >
+                编辑
+              </button>
+              <button
+                class="btn btn-secondary h-8 px-2.5 text-sm text-blue-600 dark:text-blue-400"
+                type="button"
+                @click="testPlatform(platform)"
+              >
+                测试
+              </button>
+              <button
+                class="btn btn-secondary h-8 px-2.5 text-sm text-red-600 dark:text-red-400"
+                type="button"
+                @click="deletePlatform(platform.id)"
+              >
+                删除
+              </button>
+            </div>
           </div>
         </div>
 
@@ -693,11 +715,11 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 
 import { showToast } from '@/libs/tools'
+import { useConfirmModal } from '@/libs/use_confirm'
 import { NOTIFICATION_ICONS } from '@/libs/platform_icons'
 import { isOk, dataOf, msgOf } from '@/libs/http_envelope'
 import * as httpApis from '@/libs/http_apis'
 import AppSwitch from '@/components/common/app_switch.vue'
-import ActionDropdown from '@/components/common/action_dropdown.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import ModalTransition from '@/components/common/modal_transition.vue'
 
@@ -896,15 +918,13 @@ const webhookConfig = ref({
   }
 })
 
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal,
+  handleCancelModal
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 
 const platforms = computed(() => webhookConfig.value.platforms || [])
 
@@ -946,28 +966,6 @@ const isPlatformFormValid = computed(() => {
   return !!platformForm.value.url && !urlError.value
 })
 
-const showConfirm = (title, message, confirmText = '确认', cancelText = '取消', type = 'primary') => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-
-const handleConfirmModal = () => {
-  showConfirmModal.value = false
-  const resolve = confirmResolve.value
-  confirmResolve.value = null
-  resolve?.(true)
-}
-
-const handleCancelModal = () => {
-  showConfirmModal.value = false
-  const resolve = confirmResolve.value
-  confirmResolve.value = null
-  resolve?.(false)
-}
-
 const getNotificationTypeName = (type) => NOTIFICATION_TYPE_META[type]?.name || type
 const getNotificationTypeDescription = (type) => NOTIFICATION_TYPE_META[type]?.description || ''
 const getPlatformName = (type) => PLATFORM_NAMES[type] || type
@@ -1004,30 +1002,6 @@ const getPlatformSummary = (platform) => {
   }
   return platform.url || '未配置'
 }
-
-const platformActions = (platform) => [
-  {
-    key: 'edit',
-    label: '编辑',
-    icon: 'i-lucide-pen-line',
-    color: 'gray',
-    handler: () => editPlatform(platform)
-  },
-  {
-    key: 'test',
-    label: '测试',
-    icon: 'i-lucide-flask-conical',
-    color: 'blue',
-    handler: () => testPlatform(platform)
-  },
-  {
-    key: 'delete',
-    label: '删除',
-    icon: 'i-lucide-trash-2',
-    color: 'red',
-    handler: () => deletePlatform(platform.id)
-  }
-]
 
 const loadWebhookConfig = async () => {
   if (!isMounted.value) return

@@ -1,49 +1,31 @@
 import crypto from 'node:crypto'
-import { config as appConfig } from '../../../config/config.js'
 import { logger } from '../../common/logger.js'
 import { HttpError, badRequest } from '../../common/http_result.js'
-import { recordAuthFailureAlert } from './relay_auth_failure_alert.js'
 import { normalizeTempUnavailablePolicyFromAccountData } from './relay_temp_unavailable_policy.js'
 import { RedisKeys, TTL, LIMITS } from '../../infra/redis_key.js'
 import { RedisLua } from '../../infra/redis_lua.js'
 import { RATE_LIMITED_MODEL_FAMILIES } from './relay_model_helper.js'
+import {
+  ACCOUNT_REDIS_KEY_BUILDERS,
+  JSON_ACCOUNT_REDIS_KEY_BUILDERS,
+} from '../account/account_platform_registry.js'
+import {
+  getHistoryLimits,
+  resolveAccountTtlOverride,
+  classifyError,
+  parseRetryAfter,
+  buildErrorContext,
+  sanitizeAndStringifyBody,
+  truncateUtf8Bytes,
+} from './relay_upstream_error_classifier.js'
 import { createRequire } from 'node:module'
-import { parseRetryAfterMilliseconds } from '../../common/retry_after.js'
 
 const require = createRequire(import.meta.url)
 
+export { classifyError, parseRetryAfter, buildErrorContext }
+
 export const TEMP_UNAVAILABLE_PREFIX = RedisKeys.upstream.tempUnavailablePrefix
 export const ERROR_HISTORY_PREFIX = RedisKeys.upstream.errorHistoryPrefix
-
-// 需要脱敏的请求/响应头（小写匹配）
-const SENSITIVE_HEADER_KEYS = new Set([
-  'authorization',
-  'x-api-key',
-  'api-key',
-  'apikey',
-  'x-goog-api-key',
-  'x-api-token',
-  'x-auth-token',
-  'proxy-authorization',
-  'cookie',
-  'set-cookie',
-  'openai-api-key',
-  'anthropic-api-key',
-  'x-amz-security-token',
-])
-
-// DEC_20261217_123148 错误历史默认单账户 500 条/全局 1000 条/TTL 3 天，正文截断 4KB/头 2KB
-const getHistoryLimits = () => {
-  const eh = appConfig.upstreamError || {}
-  const positiveInt = (value, fallback) => (Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback)
-  return {
-    maxEntries: positiveInt(eh.errorHistoryMaxEntries, 500),
-    ttlSeconds: TTL.errorHistory(),
-    requestBodyMax: positiveInt(eh.errorHistoryRequestBodyMaxBytes, 4096),
-    responseBodyMax: positiveInt(eh.errorHistoryResponseBodyMaxBytes, 4096),
-    headersMax: positiveInt(eh.errorHistoryHeadersMaxBytes, 2048),
-  }
-}
 
 // TTL 收口到 RedisKeys 的 TTL 表(逐字保留 config ?? env ?? 默认 的兜底链)
 const getTtlConfig = () => ({
@@ -74,26 +56,54 @@ const getRelayConfigService = () => {
   return _relayConfigService
 }
 
-// 账号类型 -> 主数据 key builder（收口到 RedisKeys.accounts，hash 存储，hgetall 可读）
-const ACCOUNT_KEY_BUILDER_BY_TYPE = {
-  'claude-official': RedisKeys.accounts.claude,
-  'claude-oauth': RedisKeys.accounts.claude,
-  claude: RedisKeys.accounts.claude,
-  'claude-console': RedisKeys.accounts.claudeConsole,
-  ccr: RedisKeys.accounts.ccr,
-  openai: RedisKeys.accounts.openai,
-  'openai-responses': RedisKeys.accounts.openaiResponses,
-  gemini: RedisKeys.accounts.gemini,
-  'gemini-api': RedisKeys.accounts.geminiApi,
-  'azure-openai': RedisKeys.accounts.azureOpenai,
-  azure_openai: RedisKeys.accounts.azureOpenai,
-  droid: RedisKeys.accounts.droid,
-  grok: RedisKeys.accounts.grok,
-}
+// 账号类型 -> 主数据 key builder（收口到 account_platform_registry.js）
+const ACCOUNT_KEY_BUILDER_BY_TYPE = ACCOUNT_REDIS_KEY_BUILDERS
+const JSON_ACCOUNT_KEY_BUILDER_BY_TYPE = JSON_ACCOUNT_REDIS_KEY_BUILDERS
 
-// JSON 字符串存储（client.get + JSON.parse）的账号类型 key builder
-const JSON_ACCOUNT_KEY_BUILDER_BY_TYPE = {
-  bedrock: RedisKeys.accounts.bedrock,
+// DEC_20261026_194257 关闭自动保护时每账户五分钟五次认证失败聚合告警，十五分钟去重，不暂停调度。
+export const recordAuthFailureAlert = async (accountId, accountType) => {
+  const { redis } = await import('../../infra/redis.js')
+  const client = redis.getClientSafe()
+  const notify = await client.eval(
+    RedisLua.upstreamAuthAlert,
+    2,
+    RedisKeys.upstream.authFailureWindow(accountType, accountId),
+    RedisKeys.upstream.authFailureCooldown(accountType, accountId),
+    Date.now(),
+    TTL.upstreamAuthWindow * 1000,
+    crypto.randomUUID(),
+    5,
+    TTL.upstreamAuthWindow,
+    TTL.upstreamAuthAlertCooldown,
+  )
+  if (Number(notify) !== 1) {
+    return
+  }
+  let name = null
+  const jsonBuilder = JSON_ACCOUNT_KEY_BUILDER_BY_TYPE[accountType]
+  if (jsonBuilder && typeof client.get === 'function') {
+    const raw = await client.get(jsonBuilder(accountId))
+    if (raw) {
+      try {
+        name = JSON.parse(raw)?.name ?? null
+      } catch {
+        name = null
+      }
+    }
+  } else {
+    const builder = ACCOUNT_KEY_BUILDER_BY_TYPE[accountType]
+    name = builder ? await client.hget(builder(accountId), 'name') : null
+  }
+  const { webhookNotifier } = await import('../webhook/webhook_notifier.js')
+  await webhookNotifier.sendAccountAnomalyNotification({
+    accountId,
+    accountName: name ?? accountId,
+    platform: accountType,
+    status: 'error',
+    errorCode: 'UPSTREAM_AUTH_FAILURE_BURST',
+    reason: '同一账户五分钟内至少发生五次上游 401；自动保护已关闭，账户仍按原配置调度。请检查上游凭据。',
+    timestamp: new Date().toISOString(),
+  })
 }
 
 const EMPTY_TEMP_UNAVAILABLE_POLICY = {
@@ -143,376 +153,6 @@ const getAccountTempUnavailablePolicy = async (accountId, accountType) => {
       ` [UpstreamError] Failed to load account temp-unavailable policy for ${accountType}:${accountId}: ${error.message}`,
     )
     return EMPTY_TEMP_UNAVAILABLE_POLICY
-  }
-}
-
-const resolveAccountTtlOverride = ({ policy, statusCode, errorType }) => {
-  if (!policy) {
-    return { skip: false, ttlOverrideSeconds: null, reason: '' }
-  }
-
-  // 关闭自动防护：任何上游错误都不自动标记临时不可用
-  if (policy.disableAutoProtection) {
-    return {
-      skip: true,
-      ttlOverrideSeconds: null,
-      reason: 'account_auto_protection_disabled',
-    }
-  }
-
-  if (policy.disableTempUnavailable) {
-    return {
-      skip: true,
-      ttlOverrideSeconds: null,
-      reason: 'account_temp_unavailable_disabled',
-    }
-  }
-
-  if (statusCode === 503 && policy.ttl503Seconds !== null) {
-    if (policy.ttl503Seconds <= 0) {
-      return {
-        skip: true,
-        ttlOverrideSeconds: null,
-        reason: 'account_503_ttl_disabled',
-      }
-    }
-    return {
-      skip: false,
-      ttlOverrideSeconds: policy.ttl503Seconds,
-      reason: 'account_503_ttl_override',
-    }
-  }
-
-  if (errorType === 'server_error' && policy.ttl5xxSeconds !== null) {
-    if (policy.ttl5xxSeconds <= 0) {
-      return {
-        skip: true,
-        ttlOverrideSeconds: null,
-        reason: 'account_5xx_ttl_disabled',
-      }
-    }
-    return {
-      skip: false,
-      ttlOverrideSeconds: policy.ttl5xxSeconds,
-      reason: 'account_5xx_ttl_override',
-    }
-  }
-
-  return { skip: false, ttlOverrideSeconds: null, reason: '' }
-}
-
-// 根据 HTTP 状态码分类错误类型
-export const classifyError = (statusCode) => {
-  if (statusCode === 529) {
-    return 'overload'
-  }
-  if (statusCode === 503) {
-    return 'service_unavailable'
-  }
-  if (statusCode === 504) {
-    return 'timeout'
-  }
-  // 402 Payment Required：与 401 同属账号鉴权/额度类，需可暂停且必须能写错误历史
-  if (statusCode === 401 || statusCode === 402 || statusCode === 403) {
-    return 'auth_error'
-  }
-  if (statusCode === 429) {
-    return 'rate_limit'
-  }
-  if (statusCode >= 500) {
-    return 'server_error'
-  }
-  return null
-}
-
-// 解析 429 响应头中的重置时间（返回秒数）
-export const parseRetryAfter = (headers) => {
-  if (!headers) {
-    return null
-  }
-
-  // 标准 Retry-After 头（秒数或 HTTP 日期）
-  const retryAfterMs = parseRetryAfterMilliseconds(headers['retry-after'])
-  if (retryAfterMs > 0) {
-    return Math.ceil(retryAfterMs / 1000)
-  }
-
-  // Anthropic 限流重置头（ISO 时间）
-  const anthropicReset = headers['anthropic-ratelimit-unified-reset']
-  if (anthropicReset) {
-    const date = new Date(anthropicReset)
-    if (!isNaN(date.getTime())) {
-      const diff = Math.ceil((date.getTime() - Date.now()) / 1000)
-      if (diff > 0) {
-        return diff
-      }
-    }
-  }
-
-  // OpenAI/Codex 限流重置头
-  const xReset = headers['x-ratelimit-reset-requests'] || headers['x-codex-ratelimit-reset']
-  if (xReset) {
-    const seconds = parseInt(xReset, 10)
-    if (!isNaN(seconds) && seconds > 0) {
-      return seconds
-    }
-  }
-
-  return null
-}
-
-// 安全脱敏：仅保留前缀辨识，尾部不泄露
-// （不复用 tokenMask.maskToken：它在中短串上 backLength 可能为 0，slice(-0) 会回退为整串而泄露）
-const maskSecret = (str) => {
-  const text = String(str ?? '')
-  if (text.length <= 8) {
-    return '***'
-  }
-  return `${text.slice(0, 6)}***`
-}
-
-// 脱敏单个敏感头值
-const maskSensitiveValue = (value) => {
-  const str = Array.isArray(value) ? value.join(', ') : String(value ?? '')
-  return str ? maskSecret(str) : str
-}
-
-// 脱敏 headers，返回新对象（不修改原对象）
-const sanitizeHeaders = (headers) => {
-  if (!headers || typeof headers !== 'object') {
-    return null
-  }
-  const result = {}
-  for (const [key, value] of Object.entries(headers)) {
-    if (SENSITIVE_HEADER_KEYS.has(key.toLowerCase())) {
-      result[key] = maskSensitiveValue(value)
-    } else {
-      result[key] = Array.isArray(value) ? value.join(', ') : value
-    }
-  }
-  return result
-}
-
-// 脱敏 URL query 中的凭证（如 ?key=xxx、?access_token=xxx）
-const sanitizeUrl = (url) => {
-  if (typeof url !== 'string' || !url) {
-    return url
-  }
-  return url.replace(
-    /([?&](?:key|api_key|apikey|access_token|token|password)=)([^&#]+)/gi,
-    (_match, prefix, secret) => prefix + maskSecret(secret),
-  )
-}
-
-// 按 UTF-8 字节安全切分，回退至字符起始字节避免切裂多字节字符或代理对
-const sliceUtf8Bytes = (buf, maxBytes) => {
-  let end = Math.min(buf.length, Math.max(0, maxBytes))
-  while (end > 0 && end < buf.length && (buf[end] & 0xc0) === 0x80) {
-    end -= 1
-  }
-  return buf.subarray(0, end).toString('utf8')
-}
-
-// 按 UTF-8 字节截断，含提示后缀在内的总字节数严格不超过 maxBytes
-const truncateUtf8Bytes = (str, maxBytes) => {
-  const totalBytes = Buffer.byteLength(str, 'utf8')
-  if (totalBytes <= maxBytes) {
-    return str
-  }
-  const buf = Buffer.from(str, 'utf8')
-  const maxSuffixBytes = Buffer.byteLength(`... [truncated ${totalBytes} bytes]`, 'utf8')
-  const budget = maxBytes - maxSuffixBytes
-  if (budget <= 0) {
-    return sliceUtf8Bytes(buf, maxBytes)
-  }
-  const prefix = sliceUtf8Bytes(buf, budget)
-  const omittedBytes = totalBytes - Buffer.byteLength(prefix, 'utf8')
-  return `${prefix}... [truncated ${omittedBytes} bytes]`
-}
-
-// 任意值转字符串并按 UTF-8 字节截断到上限
-const stringifyAndTruncate = (value, maxBytes) => {
-  if (value === undefined || value === null) {
-    return undefined
-  }
-  let str
-  if (typeof value === 'string') {
-    str = value
-  } else {
-    try {
-      str = JSON.stringify(value)
-    } catch {
-      str = String(value)
-    }
-  }
-  return truncateUtf8Bytes(str, maxBytes)
-}
-
-// 字段名归一化：小写 + 去除 _ 和 -，使一条规则同时匹配 snake_case / kebab-case / camelCase
-const normalizeBodyKey = (key) => String(key).toLowerCase().replace(/[_-]/g, '')
-
-// 请求/响应体里需脱敏的“专指凭证”字段名（已归一化形态，命中即整值脱敏）
-// 一条即覆盖多写法：apikey 匹配 api_key/api-key/apiKey；awssecretaccesskey 匹配 aws_secret_access_key/awsSecretAccessKey
-const SENSITIVE_BODY_KEYS = new Set([
-  'authorization',
-  'apikey',
-  'accesstoken',
-  'refreshtoken',
-  'idtoken',
-  'clientsecret',
-  'password',
-  'passwd',
-  'cookie',
-  'setcookie',
-  'sessiontoken',
-  'xapikey',
-  'xgoogapikey',
-  'anthropicapikey',
-  'openaiapikey',
-  'awssecretaccesskey',
-  'awssessiontoken',
-  'privatekey',
-])
-
-// 自由文本里的凭证正则（不论字段名，按值形态脱敏；覆盖 sk-/AIza/ya29/Bearer/JWT）
-const SECRET_VALUE_PATTERNS = [
-  /sk-ant-[a-zA-Z0-9_-]{8,}/g,
-  /sk-[a-zA-Z0-9_-]{16,}/g,
-  /AIza[a-zA-Z0-9_-]{10,}/g,
-  /ya29\.[a-zA-Z0-9._-]{10,}/g,
-  /Bearer\s+[a-zA-Z0-9._-]{12,}/gi,
-  /eyJ[a-zA-Z0-9_=-]{8,}\.eyJ[a-zA-Z0-9_=-]{8,}\.[a-zA-Z0-9_=-]+/g,
-]
-
-// 对字符串里的已知凭证形态脱敏
-const maskSecretsInText = (text) => {
-  let result = text
-  for (const pattern of SECRET_VALUE_PATTERNS) {
-    result = result.replace(pattern, (matched) => maskSecret(matched))
-  }
-  return result
-}
-
-// 字段名“疑似凭证、但也可能是业务字段”（token/secret 等宽泛词）：
-// 不无脑整值脱敏，先按值形态判断——既避免误伤业务字段，也不放过不透明凭证
-const AMBIGUOUS_SECRET_KEYS = new Set(['token', 'secret', 'credentials', 'key', 'auth'])
-
-// 值是否“像凭证”：含 16+ 连续字母数字段（不含分隔符）即判为不透明 token 形态。
-// 仅此一条——opaque token 是无分隔的长串；UUID/长 ID/code/slug 被 - . _ 分隔成更短段，不会命中而得以保留。
-// 含空白的描述性文本一律保留（已知凭证形态另由 SECRET_VALUE_PATTERNS 正则兜底）。
-// 不再用“总长度/字符类”兜底——那会把 36 位 UUID 这类结构化业务标识误判为凭证。
-const looksLikeSecretValue = (value) => {
-  if (typeof value !== 'string' || /\s/.test(value)) {
-    return false
-  }
-  return /[A-Za-z0-9]{16,}/.test(value)
-}
-
-// 递归脱敏请求/响应体：敏感字段名整值脱敏，其余字符串值再过凭证正则；不修改原对象
-const sanitizeBodyValue = (value, depth = 0) => {
-  if (depth > 6) {
-    return '[too deep]'
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeBodyValue(item, depth + 1))
-  }
-  if (value && typeof value === 'object') {
-    const result = {}
-    for (const [key, val] of Object.entries(value)) {
-      const normKey = normalizeBodyKey(key)
-      if (SENSITIVE_BODY_KEYS.has(normKey)) {
-        // 专指凭证的字段：整值脱敏
-        result[key] = typeof val === 'string' ? maskSecret(val) : '***'
-      } else if (AMBIGUOUS_SECRET_KEYS.has(normKey) && looksLikeSecretValue(val)) {
-        // 宽泛字段且值像凭证：脱敏（值不像凭证则落入 else 保留，字符串仍过正则兜底）
-        result[key] = maskSecret(val)
-      } else {
-        result[key] = sanitizeBodyValue(val, depth + 1)
-      }
-    }
-    return result
-  }
-  if (typeof value === 'string') {
-    return maskSecretsInText(value)
-  }
-  return value
-}
-
-// 脱敏 + 序列化 + 截断请求/响应体：先按字段名与凭证形态脱敏，再截断
-const sanitizeAndStringifyBody = (value, max) => {
-  if (value === undefined || value === null) {
-    return undefined
-  }
-  let str
-  if (typeof value === 'string') {
-    try {
-      str = JSON.stringify(sanitizeBodyValue(JSON.parse(value)))
-    } catch {
-      str = maskSecretsInText(value)
-    }
-  } else {
-    try {
-      str = JSON.stringify(sanitizeBodyValue(value))
-    } catch {
-      str = maskSecretsInText(String(value))
-    }
-  }
-  return truncateUtf8Bytes(str, max)
-}
-
-// 构造错误上下文：脱敏 + 截断 + 打包，采集不到的字段忽略，前端按存在性渲染
-// 响应体复用 errorBody 字段名，兼容前端既有展示
-export const buildErrorContext = (raw) => {
-  if (!raw || typeof raw !== 'object') {
-    return null
-  }
-  try {
-    const limits = getHistoryLimits()
-    const context = {}
-    if (raw.model) {
-      context.model = String(raw.model)
-    }
-    if (raw.apiKeyName) {
-      context.apiKeyName = String(raw.apiKeyName)
-    }
-    if (raw.sessionId) {
-      context.sessionId = String(raw.sessionId)
-    }
-    if (raw.path) {
-      context.path = String(raw.path)
-    }
-    if (raw.reason) {
-      context.reason = String(raw.reason)
-    }
-    if (raw.url) {
-      context.url = sanitizeUrl(String(raw.url))
-    }
-    if (raw.method) {
-      context.method = String(raw.method).toUpperCase()
-    }
-    const requestHeaders = sanitizeHeaders(raw.requestHeaders)
-    if (requestHeaders) {
-      context.requestHeaders = stringifyAndTruncate(requestHeaders, limits.headersMax)
-    }
-    const requestBody = sanitizeAndStringifyBody(raw.requestBody, limits.requestBodyMax)
-    if (requestBody) {
-      context.requestBody = requestBody
-    }
-    const responseHeaders = sanitizeHeaders(raw.responseHeaders)
-    if (responseHeaders) {
-      context.responseHeaders = stringifyAndTruncate(responseHeaders, limits.headersMax)
-    }
-    const errorBody = sanitizeAndStringifyBody(raw.responseBody ?? raw.errorBody, limits.responseBodyMax)
-    if (errorBody) {
-      context.errorBody = errorBody
-    }
-    if (raw.message) {
-      context.message = sanitizeAndStringifyBody(raw.message, limits.responseBodyMax)
-    }
-    return Object.keys(context).length > 0 ? context : null
-  } catch (error) {
-    logger.warn(`[ErrorHistory] Failed to build error context: ${error.message}`)
-    return null
   }
 }
 
@@ -794,9 +434,8 @@ const batchFetchAccountInfoMap = async (client, items) => {
   return map
 }
 
-const GLOBAL_ERROR_HISTORY_KEY_PREFIX = RedisKeys.upstream.errorHistoryAllIndex.replace(/:index$/, '')
-const GLOBAL_ERROR_HISTORY_MIGRATED_KEY = `${GLOBAL_ERROR_HISTORY_KEY_PREFIX}:migrated:v1`
-const GLOBAL_ERROR_HISTORY_CLEARED_AT_KEY = `${GLOBAL_ERROR_HISTORY_KEY_PREFIX}:cleared_at`
+const GLOBAL_ERROR_HISTORY_MIGRATED_KEY = RedisKeys.upstream.errorHistoryAllMigrated
+const GLOBAL_ERROR_HISTORY_CLEARED_AT_KEY = RedisKeys.upstream.errorHistoryAllClearedAt
 
 let globalBackfillDone = false
 let pendingGlobalBackfill = null
@@ -1742,19 +1381,5 @@ export const clearAutoProtectionCooldowns = async (accountId, accountType) => {
     } catch (error) {
       logger.warn(`[UpstreamError] Failed to clear overload key for ${accountId}: ${error.message}`)
     }
-  }
-}
-
-// 清洗上游错误数据，去除内部路由标识（如 [codex/codex]）
-export const sanitizeErrorForClient = (errorData) => {
-  if (!errorData || typeof errorData !== 'object') {
-    return errorData
-  }
-  try {
-    const str = JSON.stringify(errorData)
-    const cleaned = str.replace(/ \[[^\]/]+\/[^\]]+\]/g, '')
-    return JSON.parse(cleaned)
-  } catch {
-    return errorData
   }
 }

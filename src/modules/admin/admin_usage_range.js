@@ -1,9 +1,9 @@
 import { config } from '../../../config/config.js'
 import { redis } from '../../infra/redis.js'
 import { parseDateTimeQuery } from '../../common/date_time.js'
+import { DAY_MS } from '../../common/timezone.js'
 import { badRequest } from '../../common/http_result.js'
 
-const DAY_MS = 24 * 60 * 60 * 1000
 const HOUR_MS = 60 * 60 * 1000
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 

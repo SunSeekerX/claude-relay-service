@@ -1,8 +1,5 @@
 <template>
-  <div
-    class="flex min-h-0 flex-col overflow-hidden"
-    :class="embedded ? 'h-full' : 'h-full'"
-  >
+  <div class="flex h-full min-h-0 flex-col overflow-hidden">
     <!-- 顶栏：可选返回 + 账户信息 + 汇总 -->
     <div class="mb-2 flex shrink-0 flex-col gap-2">
       <div v-if="showHeader" class="flex flex-wrap items-center justify-between gap-2">
@@ -330,7 +327,15 @@ import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
 import { getAccountUsageRecordsByIdApi } from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { showToast, formatNumber, formatDate } from '@/libs/tools'
+import { downloadCsv } from '@/libs/csv_export'
+import { ACCOUNT_PLATFORM_LABELS } from '@/libs/platform_icons'
+import { formatServiceTier, serviceTierClass } from '@/libs/relay_observation'
+import {
+  formatDetailedCost as formatCost,
+  showToast,
+  formatNumber,
+  formatDate
+} from '@/libs/tools'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 import AppPagination from '@/components/common/app_pagination.vue'
 
@@ -424,59 +429,14 @@ const accountDisplayName = computed(
   () => accountInfo.name || props.accountName || accountInfo.id || props.accountId
 )
 const platformDisplayName = computed(() => {
-  const map = {
-    claude: 'Claude官方',
-    'claude-console': 'Claude Console',
-    ccr: 'Claude Console Relay',
-    openai: 'OpenAI',
-    'openai-responses': 'OpenAI Responses',
-    'azure-openai': 'Azure OpenAI',
-    azure_openai: 'Azure OpenAI',
-    gemini: 'Gemini',
-    'gemini-api': 'Gemini API',
-    'gemini-antigravity': 'Gemini Antigravity',
-    droid: 'Droid',
-    bedrock: 'AWS Bedrock',
-    grok: 'Grok',
-    unknown: '未知渠道'
-  }
   const key = accountInfo.platform || props.platform || 'unknown'
-  return map[key] || '未知渠道'
+  return ACCOUNT_PLATFORM_LABELS[key] || '未知渠道'
 })
 
 const dateRangeHint = computed(() => {
   if (!filters.dateRange || filters.dateRange.length !== 2) return ''
   return `${formatDate(filters.dateRange[0])} ~ ${formatDate(filters.dateRange[1])}`
 })
-
-const formatCost = (value) => {
-  const num = typeof value === 'number' ? value : 0
-  if (num >= 1) return `$${num.toFixed(2)}`
-  if (num >= 0.001) return `$${num.toFixed(4)}`
-  return `$${num.toFixed(6)}`
-}
-
-// OpenAI service_tier 展示：fast/priority 同属溢价档，ultrafast/flex 单独标
-const formatServiceTier = (tier) => {
-  if (typeof tier !== 'string' || !tier.trim()) return ''
-  const normalized = tier.trim().toLowerCase()
-  if (normalized === 'fast' || normalized === 'priority') return 'Fast'
-  if (normalized === 'ultrafast') return 'Ultrafast'
-  if (normalized === 'flex') return 'Flex'
-  if (normalized === 'default' || normalized === 'auto') return 'Default'
-  return tier
-}
-
-const serviceTierClass = (tier) => {
-  const normalized = typeof tier === 'string' ? tier.trim().toLowerCase() : ''
-  if (normalized === 'fast' || normalized === 'priority' || normalized === 'ultrafast') {
-    return 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-  }
-  if (normalized === 'flex') {
-    return 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300'
-  }
-  return 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300'
-}
 
 // 缓存命中率：cacheRead / (input + cacheRead + cacheCreate)，与请求明细一致
 const formatCacheHitRate = (record) => {
@@ -638,34 +598,22 @@ const exportCsv = async () => {
       '用量估算'
     ]
 
-    const csvRows = [headers.join(',')]
-    aggregated.forEach((record) => {
-      const row = [
-        formatDate(record.timestamp),
-        record.apiKeyName || record.apiKeyId || '',
-        record.model || '',
-        formatServiceTier(record.serviceTier) || record.serviceTier || '',
-        record.inputTokens || 0,
-        record.outputTokens || 0,
-        record.cacheCreateTokens || 0,
-        record.cacheReadTokens || 0,
-        formatCacheHitRate(record),
-        record.totalTokens || 0,
-        record.costFormatted || formatCost(record.cost),
-        record.tokenCountEstimate ? '是' : ''
-      ]
-      csvRows.push(row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
-    })
+    const csvRows = aggregated.map((record) => [
+      formatDate(record.timestamp),
+      record.apiKeyName || record.apiKeyId || '',
+      record.model || '',
+      formatServiceTier(record.serviceTier) || record.serviceTier || '',
+      record.inputTokens || 0,
+      record.outputTokens || 0,
+      record.cacheCreateTokens || 0,
+      record.cacheReadTokens || 0,
+      formatCacheHitRate(record),
+      record.totalTokens || 0,
+      record.costFormatted || formatCost(record.cost),
+      record.tokenCountEstimate ? '是' : ''
+    ])
 
-    const blob = new Blob([`\uFEFF${csvRows.join('\n')}`], {
-      type: 'text/csv;charset=utf-8;'
-    })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `account-${props.accountId}-usage-records.csv`
-    link.click()
-    URL.revokeObjectURL(url)
+    downloadCsv(`account-${props.accountId}-usage-records.csv`, headers, csvRows)
     showToast('导出 CSV 成功', 'success')
   } catch (error) {
     showToast(`导出失败：${error.message || '未知错误'}`, 'error')

@@ -39,7 +39,8 @@ jest.unstable_mockModule('../src/modules/relay/relay_unified_gemini_scheduler.js
   unifiedGeminiScheduler: { selectAccountForApiKey: scheduler }
 }))
 jest.unstable_mockModule('../src/modules/relay/relay_session_helper.js', () => ({
-  sessionHelper: { generateSessionHash: () => null }
+  sessionHelper: { generateSessionHash: () => null },
+  generateRequestSessionHash: () => null,
 }))
 jest.unstable_mockModule('../src/modules/relay/relay_gemini_handlers_routes.js', () => ({
   ...Object.fromEntries(

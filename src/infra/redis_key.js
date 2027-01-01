@@ -290,7 +290,8 @@ export const RedisKeys = {
   session: {
     admin: (sessionId) => `session:${sessionId}`, // Hash: 管理员会话
     adminPattern: 'session:*',
-    adminCredentials: 'session:admin_credentials', // Hash: 固定管理员凭据
+    adminCredentials: 'admin:credentials', // Hash: 固定管理员凭据（独立命名空间，无 TTL）
+    adminCredentialsLegacy: 'session:admin_credentials', // 历史旧键（兼容读取与迁移清理）
     oauth: (sessionId) => `oauth:${sessionId}`, // Hash: OAuth 临时会话
     oauthPrefix: 'oauth:',
     oauthPattern: 'oauth:*',
@@ -439,6 +440,8 @@ export const RedisKeys = {
     errorHistoryPattern: 'error_history:*',
     errorHistoryAllIndex: 'error_history_all:index',
     errorHistoryAllItems: 'error_history_all:items',
+    errorHistoryAllMigrated: 'error_history_all:migrated:v1',
+    errorHistoryAllClearedAt: 'error_history_all:cleared_at',
   },
 
   // === 全站管理操作审计 ===
@@ -449,6 +452,8 @@ export const RedisKeys = {
 
   // === Webhook 告警去重与冷却 ===
   webhook: {
+    configPrefix: 'webhook_config',
+    configDefault: 'webhook_config:default',
     alertCooldown: (key) => `webhook:alert_cooldown:${key}`,
     quotaWarningSent: (keyId, period, threshold) => `webhook:quota_warn:${keyId}:${period}:${threshold}`,
     expiryWarningSent: (keyId, bucket) => `webhook:expiry_warn:${keyId}:${bucket}`,
@@ -490,6 +495,7 @@ export const RedisKeys = {
     providersAll: 'payment:providers:all',
   },
 
+  oemSettings: 'oem:settings', // String(JSON): OEM 站点外观与公告配置
   relayConfig: 'claude_relay_config', // String(JSON): Claude relay 全局配置
   relayRequestResources: {
     config: 'relay:request_resources:config', // Hash: 实例转发容量配置和递增版本

@@ -712,8 +712,8 @@ const ACCOUNT_ROUTE_KEY_MAP = {
 }
 
 const GLOBAL_CONFIG_SNAPSHOT_SPECS = [
-  { re: /^\/oem-settings$/i, key: 'oem:settings', type: 'json' },
-  { re: /^\/webhook(?:\/config)?$/i, key: 'webhook_config:default', type: 'webhookGlobal' },
+  { re: /^\/oem-settings$/i, key: RedisKeys.oemSettings, type: 'json' },
+  { re: /^\/webhook(?:\/config)?$/i, key: RedisKeys.webhook.configDefault, type: 'webhookGlobal' },
   { re: /^\/service-rates$/i, key: RedisKeys.system.serviceRates, type: 'json' },
   { re: /^\/grok-media-pricing(?:\/reset)?$/i, key: RedisKeys.system.grokMediaPricing, type: 'json' },
   { re: /^\/(?:pricing|models\/pricing\/source)$/i, key: RedisKeys.pricingSource, type: 'json' },
@@ -807,7 +807,7 @@ export const captureBeforeSnapshot = async (method, normalizedPath) => {
     const webhookPlatformMatch = /^\/webhook\/platforms\/([^/]+)(?:\/toggle)?$/i.exec(normalizedPath)
     if (webhookPlatformMatch && isCandidateEntityId(webhookPlatformMatch[1])) {
       const platformId = safeDecodeSegment(webhookPlatformMatch[1])
-      const parsed = await readJsonSnapshot(client, 'webhook_config:default')
+      const parsed = await readJsonSnapshot(client, RedisKeys.webhook.configDefault)
       if (parsed && Array.isArray(parsed.platforms)) {
         return parsed.platforms.find((item) => item && item.id === platformId) || null
       }

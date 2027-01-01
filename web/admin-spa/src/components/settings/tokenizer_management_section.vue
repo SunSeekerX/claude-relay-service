@@ -797,7 +797,7 @@ import {
   countTokenizerTextApi
 } from '@/libs/http_apis'
 import { isOk } from '@/libs/http_envelope'
-import { copyText, showToast } from '@/libs/tools'
+import { copyText, formatBytes, showToast } from '@/libs/tools'
 import { formatLocalDateTime } from '@/libs/time'
 
 const props = defineProps({ active: { type: Boolean, default: true } })
@@ -885,9 +885,6 @@ const visibleResources = computed(() =>
     )
     .sort((left, right) => (resourceAscending.value ? 1 : -1) * left.id.localeCompare(right.id))
 )
-
-const formatBytes = (value) =>
-  value >= 1048576 ? `${(value / 1048576).toFixed(1)} MiB` : `${Math.ceil(value / 1024)} KiB`
 
 const latestRevision = (id) =>
   tasks.value.flatMap((task) => task.result?.updates ?? []).find((update) => update.id === id)

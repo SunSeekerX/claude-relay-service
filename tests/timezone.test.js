@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals'
 import { getDateInTimezone, getDateStringInTimezone, getHourInTimezone, getWeekStringInTimezone, getPeriodString, getNextResetTime, getPeriodStartDate } from '../src/common/timezone.js'
 
 describe('timezone utils', () => {
@@ -14,10 +15,15 @@ describe('timezone utils', () => {
     expect(getHourInTimezone(new Date('2026-04-06T20:00:00.000Z'), 8)).toBe(4)
   })
 
-  test('getWeekStringInTimezone uses iso week semantics', () => {
-    expect(getWeekStringInTimezone(new Date('2026-01-01T00:00:00.000Z'), 8)).toMatch(
-      /^2026-W\d{2}$/
-    )
+  test.each([
+    ['2026-12-31T16:00:00.000Z', '2026-W53'],
+    ['2027-01-03T15:59:59.999Z', '2026-W53'],
+    ['2027-01-03T16:00:00.000Z', '2027-W01'],
+    ['2027-01-04T04:00:00.000Z', '2027-W01'],
+    ['2027-01-10T15:59:59.999Z', '2027-W01'],
+    ['2027-01-10T16:00:00.000Z', '2027-W02'],
+  ])('keeps ISO week boundaries in the business timezone at %s', (instant, week) => {
+    expect(getWeekStringInTimezone(new Date(instant), 8)).toBe(week)
   })
 
   test('getPeriodString respects reset day/hour', () => {

@@ -75,33 +75,6 @@ export const normalizeGrokImageBody = (body) => {
  * 对齐 sub2api openai_gateway_grok_* 核心契约
  */
 
-export const stripSsePingFrames = (chunkText) => {
-  if (!chunkText || typeof chunkText !== 'string') {
-    return chunkText
-  }
-  const events = chunkText.split(/\n\n/)
-  const kept = []
-  for (const event of events) {
-    if (!event.trim()) {
-      continue
-    }
-    const lower = event.toLowerCase()
-    if (
-      lower.includes('event: ping') ||
-      lower.includes('"type":"ping"') ||
-      lower.includes('"type": "ping"') ||
-      lower.includes('event: heartbeat')
-    ) {
-      continue
-    }
-    kept.push(event)
-  }
-  if (kept.length === 0) {
-    return ''
-  }
-  return `${kept.join('\n\n')}\n\n`
-}
-
 // 校验工具名：必须是非空字符串
 const isValidToolName = (name) => typeof name === 'string' && name.trim().length > 0
 

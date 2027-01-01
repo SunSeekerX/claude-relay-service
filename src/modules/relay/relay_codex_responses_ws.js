@@ -52,10 +52,6 @@ export const isResponsesWebSocketPath = (pathname) => {
   return false
 }
 
-export const isCodexWebSocketPath = (pathname) =>
-  // realtime 由 codex_realtime 判定；此处仅 responses
-  isResponsesWebSocketPath(pathname)
-
 // 上游 WSS URL
 export const resolveResponsesUpstreamWebSocketUrl = ({ pathname = '', search = '', isChatGptOAuth = true } = {}) => {
   const qs = search && search !== '?' ? search : ''

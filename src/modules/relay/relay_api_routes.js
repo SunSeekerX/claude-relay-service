@@ -25,7 +25,7 @@ import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { claudeRelayConfigService } from './relay_claude_relay_config_service.js'
 import { claudeAccountService } from '../account/account_claude_service.js'
 import { claudeConsoleAccountService } from '../account/account_claude_console_service.js'
-import { dumpAnthropicMessagesRequest } from './relay_anthropic_request_dump.js'
+import { dumpAnthropicMessagesRequest } from './relay_debug_dump.js'
 import { createRequestDetailMeta, buildTokenUsagePayload } from './relay_request_detail_helper.js'
 import { isWarmupRequest, buildMockWarmupResponse, sendMockWarmupStream } from './relay_warmup_interceptor.js'
 import {

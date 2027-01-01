@@ -2,7 +2,6 @@
 // 路由层只查表，不感知具体字段映射
 
 import { buildTranslatorKey, TranslatorQuality } from './relay_translator_formats.js'
-import { logger } from '../../../common/logger.js'
 
 const registry = new Map()
 
@@ -31,10 +30,6 @@ export const registerTranslator = (entry) => {
   return normalized
 }
 
-export const getTranslator = (from, to) => registry.get(buildTranslatorKey(from, to)) || null
-
-export const hasTranslator = (from, to) => registry.has(buildTranslatorKey(from, to))
-
 export const listTranslators = () =>
   Array.from(registry.values()).map((entry) => ({
     key: entry.key,
@@ -45,59 +40,3 @@ export const listTranslators = () =>
     hasResponse: typeof entry.convertResponse === 'function',
     hasStream: typeof entry.convertStreamChunk === 'function',
   }))
-
-export const translateRequest = (from, to, request, options = {}) => {
-  const entry = getTranslator(from, to)
-  if (!entry?.convertRequest) {
-    const error = new Error(`No request translator for ${from} -> ${to}`)
-    error.code = 'TRANSLATOR_NOT_FOUND'
-    throw error
-  }
-  if (entry.quality === TranslatorQuality.discouraged) {
-    logger.warn(`[translator] discouraged path ${entry.key}`)
-  } else if (entry.quality === TranslatorQuality.fair) {
-    logger.debug(`[translator] fair path ${entry.key}`)
-  }
-  logger.info(`[translator] request ${entry.key} quality=${entry.quality}`)
-  return entry.convertRequest(request, options)
-}
-
-export const translateResponse = (from, to, response, options = {}) => {
-  const entry = getTranslator(from, to)
-  if (!entry?.convertResponse) {
-    const error = new Error(`No response translator for ${from} -> ${to}`)
-    error.code = 'TRANSLATOR_NOT_FOUND'
-    throw error
-  }
-  return entry.convertResponse(response, options)
-}
-
-export const createTranslatorStreamState = (from, to, options = {}) => {
-  const entry = getTranslator(from, to)
-  if (entry?.createStreamState) {
-    return entry.createStreamState(options)
-  }
-  return {}
-}
-
-export const translateStreamChunk = (from, to, chunk, state, options = {}) => {
-  const entry = getTranslator(from, to)
-  if (!entry?.convertStreamChunk) {
-    const error = new Error(`No stream translator for ${from} -> ${to}`)
-    error.code = 'TRANSLATOR_NOT_FOUND'
-    throw error
-  }
-  return entry.convertStreamChunk(chunk, state, options)
-}
-
-// 组合路径：A→B→C（仅当直接路径不存在时）
-export const translateRequestVia = (path, request, options = {}) => {
-  if (!Array.isArray(path) || path.length < 2) {
-    throw new Error('translateRequestVia requires path [from, ..., to]')
-  }
-  let current = request
-  for (let index = 0; index < path.length - 1; index += 1) {
-    current = translateRequest(path[index], path[index + 1], current, options)
-  }
-  return current
-}

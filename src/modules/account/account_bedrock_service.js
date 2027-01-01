@@ -1,10 +1,10 @@
 import { buildMantleRequest, relayBedrockMantle } from '../relay/relay_bedrock_mantle.js'
+import { isSubscriptionExpired as checkSubscriptionExpired } from './account_status_helper.js'
 import { normalizeAccountModelRange } from './account_model_policy.js'
 import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
 import { logger } from '../../common/logger.js'
-import { config } from '../../../config/config.js'
-import { LRUCache } from '../../common/lru_cache.js'
+import { createJsonCredentialVault } from '../../common/account_crypto_vault.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { InvokeModelWithResponseStreamCommand } from '@aws-sdk/client-bedrock-runtime'
@@ -24,24 +24,11 @@ const getBedrockRelayService = () => {
 
 class BedrockAccountService {
   constructor() {
-    // 加密相关常量
+    // 加密相关常量（由共享 account_crypto_vault 统一管理密钥缓存、LRU 与定时清理）
     this.ENCRYPTION_ALGORITHM = 'aes-256-cbc'
     this.ENCRYPTION_SALT = 'salt'
-
-    // 性能优化：缓存派生的加密密钥，避免每次重复计算
-    this._encryptionKeyCache = null
-
-    // 解密结果缓存，提高解密性能
-    this._decryptCache = new LRUCache(4096)
-
-    // 定期清理缓存（每10分钟）
-    setInterval(
-      () => {
-        this._decryptCache.cleanup()
-        logger.info('Bedrock decrypt cache cleanup completed', this._decryptCache.getStats())
-      },
-      10 * 60 * 1000,
-    ).unref?.()
+    this._credentialVault = createJsonCredentialVault()
+    this._decryptCache = this._credentialVault.cache
   }
 
   // 创建Bedrock账户
@@ -730,37 +717,18 @@ class BedrockAccountService {
    * @returns {boolean} - true: 已过期, false: 未过期
    */
   isSubscriptionExpired(account) {
-    if (!account.subscriptionExpiresAt) {
-      return false // 未设置视为永不过期
-    }
-    const expiryDate = new Date(account.subscriptionExpiresAt)
-    return expiryDate <= new Date()
+    return checkSubscriptionExpired(account)
   }
 
-  // 生成加密密钥（缓存优化）
+  // 生成加密密钥（复用共享 vault 派生缓存）
   _generateEncryptionKey() {
-    if (!this._encryptionKeyCache) {
-      this._encryptionKeyCache = crypto.createHash('sha256').update(config.security.encryptionKey).digest()
-      logger.info('Bedrock encryption key derived and cached for performance optimization')
-    }
-    return this._encryptionKeyCache
+    return this._credentialVault.getKey()
   }
 
   // 加密AWS凭证
   _encryptAwsCredentials(credentials) {
     try {
-      const key = this._generateEncryptionKey()
-      const iv = crypto.randomBytes(16)
-      const cipher = crypto.createCipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-
-      const credentialsString = JSON.stringify(credentials)
-      let encrypted = cipher.update(credentialsString, 'utf8', 'hex')
-      encrypted += cipher.final('hex')
-
-      return {
-        encrypted,
-        iv: iv.toString('hex'),
-      }
+      return this._credentialVault.encryptObject(credentials)
     } catch (error) {
       logger.error('AWS凭证加密失败', error)
       throw new Error('Credentials encryption failed', { cause: error })
@@ -778,25 +746,7 @@ class BedrockAccountService {
 
       // 检查是否为加密格式 (有 encrypted 和 iv 字段)
       if (encryptedData.encrypted && encryptedData.iv) {
-        // 检查缓存（直接用 iv:encrypted 作为键，跳过每次热路径 JSON.stringify + SHA-256）
-        const cacheKey = `${encryptedData.iv}:${encryptedData.encrypted}`
-        const cached = this._decryptCache.get(cacheKey)
-        if (cached !== undefined) {
-          return cached
-        }
-
-        // 加密数据 - 进行解密
-        const key = this._generateEncryptionKey()
-        const iv = Buffer.from(encryptedData.iv, 'hex')
-        const decipher = crypto.createDecipheriv(this.ENCRYPTION_ALGORITHM, key, iv)
-
-        let decrypted = decipher.update(encryptedData.encrypted, 'hex', 'utf8')
-        decrypted += decipher.final('utf8')
-
-        const result = JSON.parse(decrypted)
-
-        // 存入缓存（5分钟过期）
-        this._decryptCache.set(cacheKey, result, 5 * 60 * 1000)
+        const result = this._credentialVault.decryptObject(encryptedData)
 
         // 定期打印缓存统计
         if ((this._decryptCache.hits + this._decryptCache.misses) % 1000 === 0) {

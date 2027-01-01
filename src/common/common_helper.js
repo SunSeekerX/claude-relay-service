@@ -1,108 +1,15 @@
 import { fileURLToPath } from 'node:url'
-import crypto from 'node:crypto'
-import { config } from '../../config/config.js'
-import { LRUCache } from './lru_cache.js'
-import { RATE_LIMITED_MODEL_FAMILIES } from '../modules/relay/relay_model_helper.js'
+import { createEncryptor, encrypt, decrypt } from './account_crypto_vault.js'
 import fs from 'node:fs'
 import path from 'node:path'
-import { readFileSync } from 'node:fs'
 import { env } from '../../config/env.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
 // 通用工具函数集合
-// 抽取自各服务的重复代码，统一管理
-
-// ===
-// 加密相关 - 工厂模式支持不同 salt
-// ===
-
-const ALGORITHM = 'aes-256-cbc'
-const IV_LENGTH = 16
-
-// 缓存不同 salt 的加密实例
-const _encryptorCache = new Map()
-
-// 创建加密器实例（每个 salt 独立缓存）
-export const createEncryptor = (salt) => {
-  if (_encryptorCache.has(salt)) {
-    return _encryptorCache.get(salt)
-  }
-
-  let keyCache = null
-  const decryptCache = new LRUCache(4096)
-
-  const getKey = () => {
-    if (!keyCache) {
-      keyCache = crypto.scryptSync(config.security.encryptionKey, salt, 32)
-    }
-    return keyCache
-  }
-
-  const encrypt = (text) => {
-    if (!text) {
-      return ''
-    }
-    const key = getKey()
-    const iv = crypto.randomBytes(IV_LENGTH)
-    const cipher = crypto.createCipheriv(ALGORITHM, key, iv)
-    let encrypted = cipher.update(text, 'utf8', 'hex')
-    encrypted += cipher.final('hex')
-    return `${iv.toString('hex')}:${encrypted}`
-  }
-
-  const decrypt = (text, useCache = true) => {
-    if (!text) {
-      return ''
-    }
-    const colonIdx = text.indexOf(':')
-    if (colonIdx === -1) {
-      return text
-    }
-    if (useCache) {
-      const cached = decryptCache.get(text)
-      if (cached !== undefined) {
-        return cached
-      }
-    }
-    try {
-      const key = getKey()
-      const ivHex = text.slice(0, colonIdx)
-      const encrypted = text.slice(colonIdx + 1)
-      const iv = Buffer.from(ivHex, 'hex')
-      const decipher = crypto.createDecipheriv(ALGORITHM, key, iv)
-      let decrypted = decipher.update(encrypted, 'hex', 'utf8')
-      decrypted += decipher.final('utf8')
-      if (useCache) {
-        decryptCache.set(text, decrypted, 5 * 60 * 1000)
-      }
-      return decrypted
-    } catch (e) {
-      return text
-    }
-  }
-
-  const instance = {
-    encrypt,
-    decrypt,
-    getKey,
-    cleanupCache: () => decryptCache.cleanup(),
-    clearCache: () => decryptCache.clear(),
-    getStats: () => decryptCache.getStats?.() || { size: decryptCache.size },
-  }
-
-  _encryptorCache.set(salt, instance)
-  return instance
-}
-
-// 默认加密器（向后兼容）
-const defaultEncryptor = createEncryptor('claude-relay-salt')
-export const { encrypt } = defaultEncryptor
-export const { decrypt } = defaultEncryptor
-export const getEncryptionKey = defaultEncryptor.getKey
-export const clearDecryptCache = defaultEncryptor.clearCache
-export const getDecryptCacheStats = defaultEncryptor.getStats
+// 加密相关实现已统一收拢至 account_crypto_vault.js，此处保留向后兼容导出
+export { createEncryptor, encrypt, decrypt }
 
 // ===
 // 布尔值处理
@@ -147,18 +54,6 @@ export const safeParseJson = (value, fallback = null) => {
   } catch {
     return fallback
   }
-}
-
-// 安全解析 JSON 为对象
-export const safeParseJsonObject = (value, fallback = null) => {
-  const parsed = safeParseJson(value, fallback)
-  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : fallback
-}
-
-// 安全解析 JSON 为数组
-export const safeParseJsonArray = (value, fallback = []) => {
-  const parsed = safeParseJson(value, fallback)
-  return Array.isArray(parsed) ? parsed : fallback
 }
 
 export const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -255,40 +150,6 @@ export const matchModelMapping = (modelMapping, requestedModel) => {
   return bestTarget
 }
 
-// 检查模型是否在映射表中（空表 = 不限制，全部放行；含通配键）
-export const isModelInMapping = (modelMapping, requestedModel) => {
-  if (!modelMapping || Object.keys(modelMapping).length === 0) {
-    return true
-  }
-  if (typeof requestedModel !== 'string' || !requestedModel) {
-    return false
-  }
-  // 命中任意键（精确/大小写/通配）即视为在表中；目标空串的通配键不当命中
-  if (matchModelMapping(modelMapping, requestedModel) !== null) {
-    return true
-  }
-  // 自映射白名单：值等于键或仅作放行标记时，键本身匹配也算支持
-  if (Object.prototype.hasOwnProperty.call(modelMapping, requestedModel)) {
-    return true
-  }
-  const lower = requestedModel.toLowerCase()
-  for (const key of Object.keys(modelMapping)) {
-    if (typeof key !== 'string') {
-      continue
-    }
-    if (!key.endsWith('*') && key.toLowerCase() === lower) {
-      return true
-    }
-    if (key.endsWith('*')) {
-      const prefix = key.slice(0, -1)
-      if (requestedModel.startsWith(prefix) || lower.startsWith(prefix.toLowerCase())) {
-        return true
-      }
-    }
-  }
-  return false
-}
-
 // 获取映射后的模型名称（未命中返回原模型）
 export const getMappedModelName = (modelMapping, requestedModel) => {
   if (!modelMapping || Object.keys(modelMapping).length === 0) {
@@ -330,62 +191,6 @@ export const sortAccountsByPriority = (accounts) => {
   return keyed.map((item) => item.account)
 }
 
-// 生成粘性会话 Key
-export const composeStickySessionKey = (prefix, sessionHash, apiKeyId = null) => {
-  if (!sessionHash) {
-    return null
-  }
-  return `sticky:${prefix}:${apiKeyId || 'default'}:${sessionHash}`
-}
-
-// 过滤可用账户（激活 + 健康 + 可调度）
-export const filterAvailableAccounts = (accounts) =>
-  accounts.filter((acc) => acc && isAccountHealthy(acc) && isSchedulable(acc.schedulable))
-
-// 账户"状态类"字段：仅由系统内部（调度/限流/自动保护）写入，外部更新请求禁止写入，防止伪造自动停用证据
-// [人工决策-2026-06-02 23:30:05] review#3：账户更新入口字段白名单——剥离这些状态字段，只允许写配置类字段
-export const READONLY_ACCOUNT_STATE_FIELDS = new Set([
-  'modelCatalog',
-  'modelIdentityVersion',
-  'status',
-  'errorMessage',
-  'rateLimitStatus',
-  'rateLimitedAt',
-  'rateLimitEndAt',
-  'rateLimitResetAt',
-  'quotaStoppedAt',
-  'overloadStatus',
-  'overloadedAt',
-  'blockedStatus',
-  'blockedAt',
-  'autoStoppedAt',
-  'stoppedReason',
-  'rateLimitAutoStopped',
-  'fiveHourAutoStopped',
-  'fiveHourStoppedAt',
-  'quotaAutoStopped',
-  'tempErrorAutoStopped',
-  'blockedAutoStopped',
-  'unauthorizedAt',
-  // 各模型家族限流字段（opus/sonnet/haiku/fable 的 ${f}RateLimitedAt / ${f}RateLimitEndAt）
-  // 由限流流程写入，外部更新入口禁止伪造/清除，防止排除账号或抹掉真实限流
-  ...RATE_LIMITED_MODEL_FAMILIES.flatMap((family) => [`${family}RateLimitedAt`, `${family}RateLimitEndAt`]),
-])
-
-// 剥离外部更新请求里的状态类字段（不修改原对象），返回新对象
-export const stripReadonlyAccountFields = (updates) => {
-  if (!updates || typeof updates !== 'object') {
-    return updates
-  }
-  const cleaned = {}
-  for (const [key, value] of Object.entries(updates)) {
-    if (!READONLY_ACCOUNT_STATE_FIELDS.has(key)) {
-      cleaned[key] = value
-    }
-  }
-  return cleaned
-}
-
 // ===
 // 字符串处理
 // ===
@@ -398,30 +203,9 @@ export const truncate = (str, maxLen = 100, suffix = '...') => {
   return str.slice(0, maxLen - suffix.length) + suffix
 }
 
-// 掩码敏感信息（保留前后几位）
-export const maskSensitive = (str, keepStart = 4, keepEnd = 4, maskChar = '*') => {
-  if (!str || str.length <= keepStart + keepEnd) {
-    return str
-  }
-  const maskLen = Math.min(str.length - keepStart - keepEnd, 8)
-  return str.slice(0, keepStart) + maskChar.repeat(maskLen) + str.slice(-keepEnd)
-}
-
 // ===
 // 数值处理
 // ===
-
-// 安全解析整数
-export const safeParseInt = (value, fallback = 0) => {
-  const parsed = parseInt(value, 10)
-  return isNaN(parsed) ? fallback : parsed
-}
-
-// 安全解析浮点数
-export const safeParseFloat = (value, fallback = 0) => {
-  const parsed = parseFloat(value)
-  return isNaN(parsed) ? fallback : parsed
-}
 
 // 限制数值范围
 export const clamp = (value, min, max) => Math.min(Math.max(value, min), max)
@@ -432,14 +216,6 @@ export const isExpired = (expiresAt) => {
     return false
   }
   return new Date(expiresAt).getTime() < Date.now()
-}
-
-// 计算剩余时间（秒）
-export const getTimeRemaining = (expiresAt) => {
-  if (!expiresAt) {
-    return Infinity
-  }
-  return Math.max(0, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000))
 }
 
 // ===
@@ -464,7 +240,7 @@ export const getAppVersion = () => {
   }
   try {
     const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../package.json')
-    return JSON.parse(readFileSync(pkgPath, 'utf8')).version
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version
   } catch {
     // ignore
   }
@@ -485,6 +261,3 @@ export const versionGt = (a, b) => {
   }
   return false
 }
-
-// 版本比较: a >= b
-export const versionGte = (a, b) => a === b || versionGt(a, b)

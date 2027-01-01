@@ -1,20 +1,13 @@
 // 分组调度硬门：模型白名单 / Claude Code Only / RPM / 日周月 USD 额度
 //
-// 日/周/月 USD 硬限（预扣 remaining + 单在途）：
+// 日/周/月 USD 按请求预估准入，结算以实付为准，低估时允许超额。
 // - acquire（单 Lua 原子）：
-// · 若 cost_hold 存在 → 拒（同组已有在途）
-// · 若 used >= limit → 拒
-// · 否则 reserved = limit - used，INCRBYFLOAT cost += reserved（预扣占满剩余），
-// SET cost_hold = payload(reserved + day/week/month)，TTL 2h
-// - settle/record（GETDEL hold 后调账）：
-// · cost += (actual - reserved)；hold 已原子摘掉，并发方看不到「无 hold 且旧 used」窗口
-// · 无 hold（已释放/无额度轴）时直接 cost += actual
-// - release 失败路径（GETDEL hold 后）：cost += (-reserved) 退回预扣
-// - hold key 周期无关；payload 固定 acquire 时业务日/周/月，跨零点释放不丢旧窗
-// - 单笔 actual > reserved 仍可能让 used 略超 limit（token 费用事前不可知），但：
-// · 并发堆叠被 hold + 预扣双重挡住
-// · 超限后 used >= limit，后续请求拒绝
-// 采用「预扣剩余 + 单在途 + 结算调账」；非按请求估 token
+// · 惰性清理 holdHash 中已过期的在途预占
+// · 所有启用的周期都能容纳完整预估额才写入 holdHash[holdId]，不提前累加实付计数器
+// - settle/record（Owner-CAS HDEL holdId 后落实付）：
+// · 仅当 expectedHoldId 匹配时摘除对应在途预占，并将真实消耗 actual 累加至实付计数器
+// - release 失败路径（Owner-CAS HDEL holdId）：仅摘除自身预占，绝不误删他人预占；
+//   因实付计数器从未提前预扣，进程宕机（OOM/SIGKILL）后待 TTL 到期自动自愈，零永久预算烧毁。
 
 import crypto from 'node:crypto'
 import { redis } from '../../infra/redis.js'
@@ -23,24 +16,38 @@ import { RedisLua } from '../../infra/redis_lua.js'
 import { logger } from '../../common/logger.js'
 import * as timezone from '../../common/timezone.js'
 import { config } from '../../../config/config.js'
+import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
+import { serviceRatesService } from '../payment/payment_service_rates_service.js'
+import { estimateTokensByLength } from '../tokenizer/tokenizer_text.js'
 import { isModelAllowedByGroup, parseBooleanFlag, parseNonNegativeNumber } from './account_group_constants.js'
 
 const COST_EPSILON = 1e-6
-const HOLD_TTL_SECONDS = 2 * 3600
+const HOLD_EPSILON = 1e-12 // 仅消除累加舍入误差，预占金额按 8 位小数存储
+const HOLD_TTL_SECONDS = 10 * 60
+const DEFAULT_ESTIMATED_HOLD_USD = 0.05
 const COST_WEEKLY_TTL_SECONDS = 40 * 24 * 3600
 const COST_MONTHLY_TTL_SECONDS = 70 * 24 * 3600
 
-const getBusinessParts = (date = new Date()) => {
+export const getBusinessParts = (includeWeek = true, date = new Date()) => {
   const offset = config.system.timezoneOffset
   const day = timezone.getDateStringInTimezone(date, offset)
   const week = timezone.getWeekStringInTimezone(date, offset)
   const tzDate = timezone.getDateInTimezone(date, offset)
+  // 新旧结算都原子写日账（保留 33 天）。按本周日期合计，避免旧周键跨年拆分或混入相邻周。
+  const weekDays = [day]
+  if (includeWeek) {
+    const count = tzDate.getUTCDay() || 7
+    for (let i = 1; i < count; i++) {
+      weekDays.push(timezone.getDateStringInTimezone(new Date(date.getTime() - i * timezone.DAY_MS), offset))
+    }
+  }
   const hour = String(tzDate.getUTCHours()).padStart(2, '0')
   const minute = String(tzDate.getUTCMinutes()).padStart(2, '0')
   return {
     day,
     month: day.slice(0, 7),
     week,
+    weekDays,
     minuteKey: `${day.replace(/-/g, '')}${hour}${minute}`,
   }
 }
@@ -57,29 +64,34 @@ const costTtlSeconds = () => ({
   monthly: COST_MONTHLY_TTL_SECONDS,
 })
 
-const axisCostKeys = (groupId, parts) => ({
-  daily: RedisKeys.accountGroup.costDaily(groupId, parts.day),
-  weekly: RedisKeys.accountGroup.costWeekly(groupId, parts.week),
-  monthly: RedisKeys.accountGroup.costMonthly(groupId, parts.month),
+// 顺序与 groupPolicy.acquire 一致，月账、今天、昨天……本周一。
+export const groupCostKeys = (groupId, parts) => [
+  RedisKeys.accountGroup.costMonthly(groupId, parts.month),
+  ...parts.weekDays.map((day) => RedisKeys.accountGroup.costDaily(groupId, day)),
+]
+
+export const groupUsageCost = ([month, ...days] = []) => ({
+  monthly: Number(month) || 0,
+  daily: Number(days[0]) || 0,
+  weekly: days.reduce((sum, amount) => sum + (Number(amount) || 0), 0),
 })
 
-// hold payload: d|w|m|day|week|month|holdId （预扣额 + 业务周期 + 归属 ID）
+// hold payload: reservedUsd|expiresAtMs|day|week|month|holdId （单请求有界预占 + 过期时间 + 业务周期 + 归属 ID）
 const parseHoldPayload = (raw) => {
   if (!raw || typeof raw !== 'string') {
     return null
   }
   const parts = raw.split('|')
-  if (parts.length < 6) {
+  if (parts.length < 5) {
     return null
   }
   return {
-    dailyReserved: Number(parts[0]) || 0,
-    weeklyReserved: Number(parts[1]) || 0,
-    monthlyReserved: Number(parts[2]) || 0,
-    day: parts[3],
-    week: parts[4],
-    month: parts[5],
-    holdId: parts[6] || null,
+    reservedUsd: Number(parts[0]) || 0,
+    expiresAtMs: Number(parts[1]) || 0,
+    day: parts[2],
+    week: parts[3],
+    month: parts[4],
+    holdId: parts[5] || null,
   }
 }
 
@@ -124,6 +136,42 @@ export const createGroupHoldGuard = (groupId, holdTarget) => {
   }
 }
 
+// 在请求入口只保留预估所需的标量，不让分组预占长期持有消息正文。
+export const groupCostInput = (body, bytes, model, rates) => {
+  const source = body?.request ?? body
+  const generation = source?.generationConfig ?? source?.generation_config
+  const maxOutput = Number(
+    source?.max_output_tokens ?? source?.max_completion_tokens ?? source?.max_tokens ??
+    generation?.maxOutputTokens ?? generation?.max_output_tokens,
+  )
+  const count = Number(source?.n ?? generation?.candidateCount ?? generation?.candidate_count)
+  return {
+    model,
+    input: estimateTokensByLength(Number(bytes) || 0),
+    output: Number.isFinite(maxOutput) && maxOutput > 0 ? maxOutput * (count > 1 ? count : 1) : 0,
+    tier: source?.service_tier,
+    rates,
+  }
+}
+
+const estimateGroupHold = async (group, context) => {
+  const fallback = parseNonNegativeNumber(group.estimatedHoldUsd, 0) || DEFAULT_ESTIMATED_HOLD_USD
+  const supplied = parseNonNegativeNumber(context.estimatedCostUsd, 0)
+  if (supplied > 0) return supplied
+  const input = context.holdTarget?.groupCostInput
+  const model = input?.model || context.requestedModel
+  if (!input || !model) return fallback
+
+  const quote = CostCalculator.calculateCost({ input_tokens: input.input, output_tokens: input.output }, model, input.tier)
+  const base = quote.costs.total
+  if (!(base > 0)) return fallback
+  const service = serviceRatesService.getService(group.platform, model)
+  const globalRate = await serviceRatesService.getServiceRate(service)
+  const rate = (quote.userPromoMultiplier ?? 1) * globalRate * (input.rates?.[service] ?? 1) * (group.rateMultiplier ?? 1)
+  // 未指定输出上限时，输入按模型报价，输出保留该分组的默认预估。
+  return (input.output ? base : base + fallback) * rate
+}
+
 export const assertGroupRequestAllowed = async (group, context = {}) => {
   if (!group || !group.id) {
     return { acquired: false, holdId: null }
@@ -155,29 +203,30 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
   }
 
   const client = redis.getClientSafe()
-  const parts = getBusinessParts()
   const dailyLimit = parseNonNegativeNumber(group.dailyLimitUsd, 0)
   const weeklyLimit = parseNonNegativeNumber(group.weeklyLimitUsd, 0)
   const monthlyLimit = parseNonNegativeNumber(group.monthlyLimitUsd, 0)
   const ttl = costTtlSeconds()
 
-  const keys = axisCostKeys(group.id, parts)
+  const parts = getBusinessParts(weeklyLimit > 0)
   const holdKey = RedisKeys.accountGroup.costHold(group.id)
   let acquiredHoldId = null
 
-  if (dailyLimit > 0 || weeklyLimit > 0 || monthlyLimit > 0) {
+  const limited = dailyLimit > 0 || weeklyLimit > 0 || monthlyLimit > 0
+  const estimate = limited ? await estimateGroupHold(group, context) : 0
+  if (estimate > 0) {
     const candidateHoldId = crypto.randomUUID()
+    const nowMs = Date.now()
+    const estHoldUsd = Math.max(1e-8, Math.ceil((estimate - HOLD_EPSILON) * 1e8) / 1e8)
+    const evalKeys = [holdKey, ...groupCostKeys(group.id, parts)]
     const result = await client.eval(
       RedisLua.groupPolicy.acquire,
-      4,
-      holdKey,
-      keys.daily,
-      keys.weekly,
-      keys.monthly,
+      evalKeys.length,
+      ...evalKeys,
       String(dailyLimit),
       String(weeklyLimit),
       String(monthlyLimit),
-      String(COST_EPSILON),
+      String(HOLD_EPSILON),
       String(HOLD_TTL_SECONDS),
       parts.day,
       parts.week,
@@ -186,14 +235,14 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
       String(ttl.weekly),
       String(ttl.monthly),
       candidateHoldId,
+      String(nowMs),
+      String(estHoldUsd),
+      parts.weekDays.at(-1),
     )
     const status = Number(Array.isArray(result) ? result[0] : result)
     const detail = Array.isArray(result) ? result[1] : ''
     if (status !== 1) {
-      const reason = String(detail || 'busy')
-      if (reason === 'busy') {
-        throw createPolicyError(402, `Group ${group.name} USD limit busy (in-flight request)`)
-      }
+      const reason = String(detail || 'daily')
       throw createPolicyError(402, `Group ${group.name} ${reason} USD limit exceeded`)
     }
 
@@ -251,22 +300,45 @@ export const assertGroupRequestAllowed = async (group, context = {}) => {
 
 export const getGroupSchedulingSnapshot = async (group) => {
   const client = redis.getClientSafe()
-  const parts = getBusinessParts()
-  const keys = axisCostKeys(group.id, parts)
+  const parts = getBusinessParts(parseNonNegativeNumber(group.weeklyLimitUsd, 0) > 0)
   const axes = [
     ['daily', group.dailyLimitUsd],
     ['weekly', group.weeklyLimitUsd],
     ['monthly', group.monthlyLimitUsd],
   ]
-  if (
-    axes.some(([, limit]) => parseNonNegativeNumber(limit, 0) > 0) &&
-    (await client.get(RedisKeys.accountGroup.costHold(group.id)))
-  ) {
-    return { state: 'blocked', reason: '分组限额请求正在处理中' }
+  const activeHolds = { daily: 0, weekly: 0, monthly: 0 }
+  if (axes.some(([, limit]) => parseNonNegativeNumber(limit, 0) > 0) && typeof client.hgetall === 'function') {
+    try {
+      const holdEntries = await client.hgetall(RedisKeys.accountGroup.costHold(group.id))
+      const nowMs = Date.now()
+      for (const raw of Object.values(holdEntries || {})) {
+        const parsed = parseHoldPayload(raw)
+        if (!parsed || parsed.expiresAtMs <= nowMs || parsed.reservedUsd <= HOLD_EPSILON) {
+          continue
+        }
+        if (parsed.day === parts.day) {
+          activeHolds.daily += parsed.reservedUsd
+        }
+        if (parts.weekDays.includes(parsed.day)) {
+          activeHolds.weekly += parsed.reservedUsd
+        }
+        if (parsed.month === parts.month) {
+          activeHolds.monthly += parsed.reservedUsd
+        }
+      }
+    } catch {
+      // 兼容旧类型或只读精简 client
+    }
   }
+  let costs
   for (const [axis, rawLimit] of axes) {
     const limit = parseNonNegativeNumber(rawLimit, 0)
-    if (limit > 0 && Number(await client.get(keys[axis])) >= limit) {
+    if (limit <= 0) {
+      continue
+    }
+    costs ??= groupUsageCost(await client.mget(...groupCostKeys(group.id, parts)))
+    const used = costs[axis] + activeHolds[axis]
+    if (used + HOLD_EPSILON >= limit) {
       return { state: 'blocked', reason: '分组额度不足' }
     }
   }
@@ -277,9 +349,9 @@ export const getGroupSchedulingSnapshot = async (group) => {
   return null
 }
 
-// 失败/结束兜底：仅当归属 holdId 匹配时原子 DEL hold + 按 payload 周期退回预扣
+// 失败/结束兜底：仅当归属 holdId 匹配时原子 HDEL hold，绝不误删他人预占
 export const releaseGroupCostHolds = async (groupId, holdId = null) => {
-  if (!groupId) {
+  if (!groupId || !holdId) {
     return
   }
   try {
@@ -295,7 +367,8 @@ export const releaseGroupCostHolds = async (groupId, holdId = null) => {
       String(ttl.weekly),
       String(ttl.monthly),
       RedisKeys.accountGroup.costPrefix,
-      holdId ? String(holdId) : '',
+      String(holdId),
+      String(Date.now()),
     )
   } catch (error) {
     console.error(error)
@@ -303,7 +376,7 @@ export const releaseGroupCostHolds = async (groupId, holdId = null) => {
   }
 }
 
-// 计费结算：仅当归属 holdId 匹配时原子 DEL hold + cost += (actual - reserved)；否则直接 +actual 不干扰他人 hold
+// 计费结算：仅当归属 holdId 匹配时原子 HDEL hold，并将真实消费 actual 计入各周期计数器
 export const recordGroupUsageCost = async (groupId, ratedCostUsd, holdId = null) => {
   if (!groupId) {
     return
@@ -313,7 +386,7 @@ export const recordGroupUsageCost = async (groupId, ratedCostUsd, holdId = null)
   try {
     const client = redis.getClientSafe()
     const ttl = costTtlSeconds()
-    const parts = getBusinessParts()
+    const parts = getBusinessParts(false)
     await client.eval(
       RedisLua.groupPolicy.settle,
       1,
@@ -329,6 +402,7 @@ export const recordGroupUsageCost = async (groupId, ratedCostUsd, holdId = null)
       parts.month,
       RedisKeys.accountGroup.costPrefix,
       holdId ? String(holdId) : '',
+      String(Date.now()),
     )
   } catch (error) {
     logger.error(`[group-policy] record cost failed groupId=${groupId}:`, error)
@@ -429,11 +503,6 @@ export const extractBoundGroupIdForService = (apiKeyData = {}, service = null) =
     }
   }
   return null
-}
-
-export const extractBoundGroupId = (apiKeyData = {}) => {
-  const ids = extractBoundGroupIds(apiKeyData)
-  return ids.length > 0 ? ids[0] : null
 }
 
 let exclusiveMemberCache = { at: 0, byPlatform: new Map() }

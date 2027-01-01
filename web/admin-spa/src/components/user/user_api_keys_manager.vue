@@ -253,6 +253,7 @@ import { ref, computed, onMounted } from 'vue'
 import { useUserStore } from '@/stores/user'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { showToast, formatNumber, formatDate } from '@/libs/tools'
+import { isKeyExpired } from '@/libs/user_api_key_status'
 import CreateApiKeyModal from './create_api_key_modal.vue'
 import ViewApiKeyModal from './view_api_key_modal.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
@@ -311,15 +312,6 @@ const handleUserSelfRenew = async (key) => {
 
 const isKeyDeleted = (key) =>
   key?.isDeleted === true || key?.isDeleted === 'true' || Boolean(key?.deletedAt)
-
-const isKeyExpired = (key) => {
-  if (!key) return false
-  if (key.isExpired === true) return true
-  if (key.expirationMode === 'activation' && !key.isActivated && !key.expiresAt) return false
-  if (!key.expiresAt) return false
-  const ts = Date.parse(key.expiresAt)
-  return Number.isFinite(ts) && ts <= Date.now()
-}
 
 const sortedApiKeys = computed(() => {
   return [...apiKeys.value].sort((a, b) => {

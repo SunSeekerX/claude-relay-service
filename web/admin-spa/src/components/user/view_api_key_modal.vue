@@ -165,6 +165,7 @@ import { ref, watch } from 'vue'
 
 import AppDialog from '@/components/common/app_dialog.vue'
 import { copyText, formatNumber, formatDate } from '@/libs/tools'
+import { isKeyExpired } from '@/libs/user_api_key_status'
 
 const props = defineProps({
   show: {
@@ -183,15 +184,6 @@ const showFullKey = ref(false)
 
 const isKeyDeleted = (key) =>
   key?.isDeleted === true || key?.isDeleted === 'true' || Boolean(key?.deletedAt)
-
-const isKeyExpired = (key) => {
-  if (!key) return false
-  if (key.isExpired === true) return true
-  if (key.expirationMode === 'activation' && !key.isActivated && !key.expiresAt) return false
-  if (!key.expiresAt) return false
-  const ts = Date.parse(key.expiresAt)
-  return Number.isFinite(ts) && ts <= Date.now()
-}
 
 const copyToClipboard = (text) => {
   copyText(text, 'API Key 已复制到剪贴板')

@@ -9,6 +9,18 @@ import { BasePaymentProvider } from './payment_base_payment_provider.js'
 
 const md5 = (str) => crypto.createHash('md5').update(str, 'utf8').digest('hex')
 
+const timingSafeEqualStr = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) {
+    return false
+  }
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) {
+    return false
+  }
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
 // 参数按 key 升序拼接（排除 sign/sign_type/空值），末尾直接接商户 key 后 MD5
 const notEmpty = (v) => v !== undefined && v !== null && v !== ''
 
@@ -60,8 +72,16 @@ export class EpayProvider extends BasePaymentProvider {
   }
 
   async verifyWebhook(rawBody, headers, config, query) {
+    if (!config || typeof config.key !== 'string' || !config.key) {
+      return { success: false }
+    }
     const data = this._parse(rawBody, query)
-    const success = data.sign === epaySign(data, config.key) && data.trade_status === 'TRADE_SUCCESS'
+    if (typeof data.sign !== 'string' || !data.sign) {
+      return { success: false }
+    }
+    const expected = epaySign(data, config.key)
+    const signed = timingSafeEqualStr(expected.toLowerCase(), data.sign.toLowerCase())
+    const success = signed && data.trade_status === 'TRADE_SUCCESS'
     return {
       outTradeNo: data.out_trade_no,
       tradeNo: data.trade_no || '',

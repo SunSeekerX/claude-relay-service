@@ -90,12 +90,6 @@ export const getSystemTimezoneDayBoundsFromDateStr = (dateStr, systemTimezone = 
   }
 }
 
-export const getSystemTimezoneDay = (localDate, startOfDay = true, systemTimezone = 8) => {
-  const dateStr = getSystemTimezoneDateString(localDate, systemTimezone)
-  const bounds = getSystemTimezoneDayBoundsFromDateStr(dateStr, systemTimezone)
-  return startOfDay ? bounds.start : bounds.end
-}
-
 // 包含式自然日天数：同一天返回 1，12-01 至 12-03 返回 3
 export const calculateInclusiveDaysBetween = (start, end) => {
   const startStr = extractDatePart(start)

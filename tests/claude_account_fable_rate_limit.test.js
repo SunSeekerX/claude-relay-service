@@ -79,7 +79,7 @@ describe('Fable rate-limit isolation (claudeAccountService)', () => {
     // ~3 days out — a weekly-scale limit, exactly the shape that regressed opus.
     const resetTs = Math.floor((Date.now() + 3 * DAY) / 1000)
 
-    await claudeAccountService.markAccountFableRateLimited(ACCOUNT_ID, resetTs)
+    await claudeAccountService.markAccountModelRateLimited(ACCOUNT_ID, 'fable', resetTs)
 
     const stored = mockStore.get(ACCOUNT_ID)
     expect(stored.fableRateLimitedAt).toBeTruthy()
@@ -94,29 +94,29 @@ describe('Fable rate-limit isolation (claudeAccountService)', () => {
 
   it('is fable-limited but NOT general (account-wide) rate-limited', async () => {
     const resetTs = Math.floor((Date.now() + 3 * DAY) / 1000)
-    await claudeAccountService.markAccountFableRateLimited(ACCOUNT_ID, resetTs)
+    await claudeAccountService.markAccountModelRateLimited(ACCOUNT_ID, 'fable', resetTs)
 
-    expect(await claudeAccountService.isAccountFableRateLimited(ACCOUNT_ID)).toBe(true)
+    expect(await claudeAccountService.isAccountModelRateLimited(ACCOUNT_ID, 'fable')).toBe(true)
     // Opus (and every non-fable model) is gated by the GENERAL bucket; a fable limit
     // must leave it false so opus-4-8 keeps scheduling on this account.
     expect(await claudeAccountService.isAccountRateLimited(ACCOUNT_ID)).toBe(false)
     // And it must not leak into the Opus bucket either.
-    expect(await claudeAccountService.isAccountOpusRateLimited(ACCOUNT_ID)).toBe(false)
+    expect(await claudeAccountService.isAccountModelRateLimited(ACCOUNT_ID, 'opus')).toBe(false)
   })
 
   it('auto-clears an expired Fable limit', async () => {
     const pastTs = Math.floor((Date.now() - 60 * 60 * 1000) / 1000)
-    await claudeAccountService.markAccountFableRateLimited(ACCOUNT_ID, pastTs)
+    await claudeAccountService.markAccountModelRateLimited(ACCOUNT_ID, 'fable', pastTs)
 
-    expect(await claudeAccountService.isAccountFableRateLimited(ACCOUNT_ID)).toBe(false)
+    expect(await claudeAccountService.isAccountModelRateLimited(ACCOUNT_ID, 'fable')).toBe(false)
     expect(mockStore.get(ACCOUNT_ID).fableRateLimitEndAt).toBeUndefined()
   })
 
-  it('surfaces fable status via getAccountFableRateLimitInfo', async () => {
+  it('surfaces fable status via getAccountModelRateLimitInfo', async () => {
     const resetTs = Math.floor((Date.now() + 3 * DAY) / 1000)
-    await claudeAccountService.markAccountFableRateLimited(ACCOUNT_ID, resetTs)
+    await claudeAccountService.markAccountModelRateLimited(ACCOUNT_ID, 'fable', resetTs)
 
-    const info = await claudeAccountService.getAccountFableRateLimitInfo(ACCOUNT_ID)
+    const info = await claudeAccountService.getAccountModelRateLimitInfo(ACCOUNT_ID, 'fable')
     expect(info.isRateLimited).toBe(true)
     expect(info.minutesRemaining).toBeGreaterThan(0)
   })

@@ -752,25 +752,14 @@ import {
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { formatLocalDateTime, localDateTimeInputToISOString } from '@/libs/time'
 import { copyText, showToast } from '@/libs/tools'
+import { ACCOUNT_PLATFORM_LABELS as PLATFORM_LABELS } from '@/libs/platform_icons'
+import {
+  ERROR_TYPE_LABELS,
+  REASON_LABELS,
+  formatStructuredText
+} from './account_error_history_constants'
 
 const emit = defineEmits(['open-account-history'])
-
-const PLATFORM_LABELS = {
-  'claude-official': 'Claude OAuth',
-  claude: 'Claude OAuth',
-  'claude-oauth': 'Claude OAuth',
-  'claude-console': 'Claude Console',
-  bedrock: 'AWS Bedrock',
-  ccr: 'CCR Relay',
-  openai: 'OpenAI OAuth',
-  'openai-responses': 'OpenAI Responses',
-  'azure-openai': 'Azure OpenAI',
-  azure_openai: 'Azure OpenAI',
-  gemini: 'Gemini OAuth',
-  'gemini-api': 'Gemini API',
-  droid: 'Droid',
-  grok: 'Grok'
-}
 
 const PLATFORM_BADGE_CLASSES = {
   'claude-official': 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300',
@@ -818,18 +807,6 @@ const STATUS_OPTIONS = [
   { value: '529', label: '529 上游过载' }
 ]
 
-const ERROR_TYPE_LABELS = {
-  rate_limit: '限流',
-  auth_error: '鉴权失败',
-  unauthorized: '鉴权失败',
-  overload: '过载',
-  service_unavailable: '服务不可用',
-  server_error: '上游 5xx',
-  timeout: '超时',
-  token_refresh_failed: 'Token 刷新失败',
-  unknown: '未知'
-}
-
 const ERROR_TYPE_OPTIONS = [
   { value: '', label: '全部错误类型' },
   { value: 'rate_limit', label: '限流 (rate_limit)' },
@@ -841,13 +818,6 @@ const ERROR_TYPE_OPTIONS = [
   { value: 'token_refresh_failed', label: 'Token 刷新失败' },
   { value: 'unknown', label: '未知' }
 ]
-
-const REASON_LABELS = {
-  auto_protection_disabled_rate_limit: '自动防护已关 · 上游限流（仅记历史）',
-  auto_protection_disabled_unauthorized: '自动防护已关 · 上游鉴权失败（仅记历史）',
-  account_auto_protection_disabled: '自动防护已关 · 跳过暂停（仍记历史）',
-  token_refresh_failed: 'Token 刷新失败'
-}
 
 const loading = ref(false)
 const clearing = ref(false)
@@ -964,22 +934,6 @@ const statusBadgeClass = (status) => {
     return 'bg-yellow-100 text-yellow-800 dark:bg-yellow-500/20 dark:text-yellow-300'
   }
   return 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-300'
-}
-
-const formatStructuredText = (value) => {
-  if (value === undefined || value === null) return ''
-  if (typeof value === 'string') {
-    try {
-      return JSON.stringify(JSON.parse(value), null, 2)
-    } catch {
-      return value
-    }
-  }
-  try {
-    return JSON.stringify(value, null, 2)
-  } catch {
-    return String(value)
-  }
 }
 
 const extractSummaryText = (item) => {

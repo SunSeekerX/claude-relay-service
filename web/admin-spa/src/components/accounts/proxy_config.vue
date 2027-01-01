@@ -276,7 +276,7 @@ watch(showAuth, (newVal) => {
 
 // 防抖的更新函数
 let updateTimer = null
-function emitUpdate() {
+const emitUpdate = () => {
   // 清除之前的定时器
   if (updateTimer) {
     clearTimeout(updateTimer)
@@ -297,7 +297,7 @@ function emitUpdate() {
 }
 
 // 解析代理URL
-function parseProxyUrl() {
+const parseProxyUrl = () => {
   parseError.value = ''
   parseSuccess.value = false
 
@@ -377,14 +377,14 @@ function parseProxyUrl() {
 }
 
 // 清空快速配置输入
-function clearProxyUrl() {
+const clearProxyUrl = () => {
   proxyUrl.value = ''
   parseError.value = ''
   parseSuccess.value = false
 }
 
 // 处理粘贴事件
-function handlePaste() {
+const handlePaste = () => {
   // 延迟一下以确保v-model已经更新
   setTimeout(() => {
     parseProxyUrl()
@@ -392,7 +392,7 @@ function handlePaste() {
 }
 
 // 处理输入事件
-function handleInput() {
+const handleInput = () => {
   // 检测是否输入了代理URL格式
   const value = proxyUrl.value.trim()
 

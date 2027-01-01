@@ -1,4 +1,5 @@
 import { resolveSchedulableTarget } from './account_schedulable.js'
+import { isSubscriptionExpired } from './account_status_helper.js'
 import { normalizeAccountApiKeyUpdate } from './account_api_key_update.js'
 import { redis as redisClient } from '../../infra/redis.js'
 import crypto from 'node:crypto'
@@ -8,97 +9,17 @@ import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { accountGroupService } from './account_group_service.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
-import { LRUCache } from '../../common/lru_cache.js'
-// 加密相关常量
-const ALGORITHM = 'aes-256-cbc'
-const IV_LENGTH = 16
+import { createEncryptor } from '../../common/account_crypto_vault.js'
 
-// 安全的加密密钥生成，支持动态salt
 const ENCRYPTION_SALT = config.security?.azureOpenaiSalt || 'azure-openai-account-default-salt'
+const azureEncryptor = createEncryptor(ENCRYPTION_SALT, {
+  fallbackOnError: '',
+  onDecryptError: (error) => logger.error('Azure OpenAI decryption error:', error.message),
+})
 
-class EncryptionKeyManager {
-  constructor() {
-    this.keyCache = new Map()
-  }
+export const encrypt = (text) => azureEncryptor.encrypt(text)
 
-  getKey(version = 'current') {
-    const cached = this.keyCache.get(version)
-    if (cached) {
-      return cached
-    }
-
-    // 密钥与 salt 固定，派生一次后常驻缓存，避免定期同步 scryptSync 阻塞事件循环
-    const key = crypto.scryptSync(config.security.encryptionKey, ENCRYPTION_SALT, 32)
-    this.keyCache.set(version, key)
-
-    logger.debug('Azure OpenAI encryption key generated and cached')
-    return key
-  }
-
-  cleanup() {}
-}
-
-const encryptionKeyManager = new EncryptionKeyManager()
-const decryptCache = new LRUCache(4096)
-
-setInterval(
-  () => {
-    decryptCache.cleanup()
-  },
-  10 * 60 * 1000,
-).unref?.()
-
-// 生成加密密钥 - 使用安全的密钥管理器
-const generateEncryptionKey = () => encryptionKeyManager.getKey()
-
-// 加密函数
-export const encrypt = (text) => {
-  if (!text) {
-    return ''
-  }
-  const key = generateEncryptionKey()
-  const iv = crypto.randomBytes(IV_LENGTH)
-  const cipher = crypto.createCipheriv(ALGORITHM, key, iv)
-  let encrypted = cipher.update(text)
-  encrypted = Buffer.concat([encrypted, cipher.final()])
-  return `${iv.toString('hex')}:${encrypted.toString('hex')}`
-}
-
-// 解密函数（带 5 分钟 TTL 的 LRU 缓存）
-export const decrypt = (text) => {
-  if (!text) {
-    return ''
-  }
-
-  const cached = decryptCache.get(text)
-  if (cached !== undefined) {
-    return cached
-  }
-
-  try {
-    const key = generateEncryptionKey()
-    // IV 是固定长度的 32 个十六进制字符（16 字节）
-    const ivHex = text.substring(0, 32)
-    const encryptedHex = text.substring(33) // 跳过冒号
-
-    if (ivHex.length !== 32 || !encryptedHex) {
-      throw new Error('Invalid encrypted text format')
-    }
-
-    const iv = Buffer.from(ivHex, 'hex')
-    const encryptedText = Buffer.from(encryptedHex, 'hex')
-    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv)
-    let decrypted = decipher.update(encryptedText)
-    decrypted = Buffer.concat([decrypted, decipher.final()])
-    const result = decrypted.toString()
-    decryptCache.set(text, result, 5 * 60 * 1000)
-
-    return result
-  } catch (error) {
-    logger.error('Azure OpenAI decryption error:', error.message)
-    return ''
-  }
-}
+export const decrypt = (text) => azureEncryptor.decrypt(text)
 
 // 创建账户
 export const createAccount = async (accountData) => {
@@ -366,19 +287,6 @@ export const getSharedAccounts = async () => {
   }
 
   return accounts
-}
-
-/**
- * 检查账户订阅是否过期
- * @param {Object} account - 账户对象
- * @returns {boolean} - true: 已过期, false: 未过期
- */
-const isSubscriptionExpired = (account) => {
-  if (!account.subscriptionExpiresAt) {
-    return false // 未设置视为永不过期
-  }
-  const expiryDate = new Date(account.subscriptionExpiresAt)
-  return expiryDate <= new Date()
 }
 
 // All bound, session and shared selections use the same hard gates.

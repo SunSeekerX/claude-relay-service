@@ -10,7 +10,7 @@ import { webhookService } from './webhook_service.js'
 
 // DEC_20261205_163301 Webhook 全部打通 quotaWarning（Key 额度 80%/95% 可配阈值 + 到期前 3 天提醒，周期去重）、securityAlert 与 systemError（冷却去重）
 const CONFIG_CACHE_TTL_MS = 15_000
-const DAY_MS = 86_400_000
+const { DAY_MS } = timezone
 const EXPIRY_SCAN_BATCH_SIZE = 200
 const MAX_EXPIRY_NOTIFICATIONS_PER_SCAN = 20
 const LOCAL_COOLDOWN_MAX_ENTRIES = 500

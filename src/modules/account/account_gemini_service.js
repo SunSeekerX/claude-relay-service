@@ -1,4 +1,5 @@
 import { normalizeAccountModelRange } from './account_model_policy.js'
+import { isSubscriptionExpired, isRateLimited } from './account_status_helper.js'
 import { parseStoredAccountModels } from '../../common/compat_account_models.js'
 import { redis as redisClient } from '../../infra/redis.js'
 import crypto from 'node:crypto'
@@ -9,7 +10,7 @@ import { maskToken } from '../../common/token_mask.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
 import { tokenRefreshService } from './account_token_refresh_service.js'
-import { createEncryptor } from '../../common/common_helper.js'
+import { createEncryptor } from '../../common/account_crypto_vault.js'
 import * as antigravityClient from '../relay/relay_antigravity_client.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
@@ -21,9 +22,9 @@ import {
   normalizeAntigravityModelInput,
 } from '../relay/relay_antigravity_model.js'
 import { env, hasEnv } from '../../../config/env.js'
+import { OAUTH_PROVIDER_GEMINI_CLI, OAUTH_PROVIDER_ANTIGRAVITY } from './account_platform_registry.js'
 // Gemini OAuth 配置 - 支持 Gemini CLI、Antigravity 消费版与 Unified OAuth 客户端
-const OAUTH_PROVIDER_GEMINI_CLI = 'gemini-cli'
-const OAUTH_PROVIDER_ANTIGRAVITY = 'antigravity'
+export { OAUTH_PROVIDER_GEMINI_CLI, OAUTH_PROVIDER_ANTIGRAVITY }
 const ANTIGRAVITY_AICODE_SCOPE = 'https://www.googleapis.com/auth/aicode'
 const GOOGLE_OAUTH_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 
@@ -109,7 +110,7 @@ export const isUnifiedOAuthScopeRefusal = (status, body) => {
   return UNIFIED_OAUTH_SCOPE_REFUSAL_CODES.has(parsed.error.trim().toLowerCase())
 }
 
-const normalizeOauthProvider = (oauthProvider) => {
+export const normalizeOauthProvider = (oauthProvider) => {
   if (!oauthProvider) {
     return OAUTH_PROVIDER_GEMINI_CLI
   }
@@ -298,14 +299,7 @@ export const countTokensAntigravity = async (client, contents, model, proxyConfi
   return response
 }
 
-// 定期清理过期缓存（每10分钟）
-setInterval(
-  () => {
-    encryptor.cleanupCache()
-    logger.info('Gemini decrypt cache cleanup completed', encryptor.getStats())
-  },
-  10 * 60 * 1000,
-).unref?.()
+// 解密缓存清理已由共享 account_crypto_vault 统一调度
 
 // 创建 OAuth2 客户端（支持代理配置）
 // requireCredentials：授权/换 token/刷新 必须 true；持有现成 access_token 的转发可为 false
@@ -1150,31 +1144,6 @@ export const isTokenExpired = (account) => {
   return now >= expiryTime - buffer
 }
 
-/**
- * 检查账户订阅是否过期
- * @param {Object} account - 账户对象
- * @returns {boolean} - true: 已过期, false: 未过期
- */
-const isSubscriptionExpired = (account) => {
-  if (!account.subscriptionExpiresAt) {
-    return false // 未设置视为永不过期
-  }
-  const expiryDate = new Date(account.subscriptionExpiresAt)
-  return expiryDate <= new Date()
-}
-
-// 检查账户是否被限流
-const isRateLimited = (account) => {
-  if (account.rateLimitStatus === 'limited' && account.rateLimitedAt) {
-    const limitedAt = new Date(account.rateLimitedAt).getTime()
-    const now = Date.now()
-    const limitDuration = 60 * 60 * 1000 // 1小时
-
-    return now < limitedAt + limitDuration
-  }
-  return false
-}
-
 // 刷新账户 token
 export const refreshAccountToken = async (accountId) => {
   let lockAcquired = false
@@ -1190,7 +1159,7 @@ export const refreshAccountToken = async (accountId) => {
       throw new Error('No refresh token available')
     }
 
-    // 尝试获取分布式锁
+    // 尝试获取分布式锁（返回本次独占 lockId）
     lockAcquired = await tokenRefreshService.acquireRefreshLock(accountId, 'gemini')
 
     if (!lockAcquired) {
@@ -1220,6 +1189,39 @@ export const refreshAccountToken = async (accountId) => {
       }
 
       throw new Error('Token refresh in progress by another process')
+    }
+
+    // 锁内 Double-Check：重读最新账户数据，避免并发协程重复刷新已更新的 token
+    const prevExpiresAt = account.expiresAt
+    const prevRefreshToken = account.refreshToken
+    const freshAccount = await getAccount(accountId)
+    if (!freshAccount) {
+      throw new Error('Account not found')
+    }
+    account = freshAccount
+    if (
+      !isTokenExpired(account) &&
+      account.accessToken &&
+      (account.expiresAt !== prevExpiresAt || account.refreshToken !== prevRefreshToken)
+    ) {
+      const oauthConfig = getOauthProviderConfig(account.oauthProvider, {
+        requireCredentials: false,
+        accountMeta: account,
+      })
+      logger.info(
+        `Skip token refresh for Gemini account ${account.name} (${accountId}): already refreshed by another worker`,
+      )
+      tokenRefreshLogger.logRefreshSkipped(accountId, account.name, 'gemini', 'already_refreshed')
+      return {
+        access_token: decrypt(account.accessToken),
+        refresh_token: account.refreshToken ? decrypt(account.refreshToken) : '',
+        expiry_date: account.expiresAt ? new Date(account.expiresAt).getTime() : 0,
+        scope: account.scopes || oauthConfig.scopes.join(' '),
+        token_type: 'Bearer',
+      }
+    }
+    if (!account.refreshToken) {
+      throw new Error('No refresh token available')
     }
 
     // 记录开始刷新
@@ -1313,9 +1315,9 @@ export const refreshAccountToken = async (accountId) => {
 
     throw error
   } finally {
-    // 释放锁
+    // Owner-CAS 释放本次持有的锁
     if (lockAcquired) {
-      await tokenRefreshService.releaseRefreshLock(accountId, 'gemini')
+      await tokenRefreshService.releaseRefreshLock(accountId, 'gemini', lockAcquired)
     }
   }
 }

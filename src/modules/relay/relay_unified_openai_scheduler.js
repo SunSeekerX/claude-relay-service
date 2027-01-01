@@ -17,7 +17,11 @@ import {
   getMappedModelName,
 } from '../../common/common_helper.js'
 import { collectOpenAIModelSelectCandidates } from './relay_openai_model_alias.js'
+import { buildStickyScope, scopeStickySessionHash, StickyScopeTracker } from './relay_sticky_scope.js'
 class UnifiedOpenAIScheduler {
+  constructor() {
+    this._stickyTracker = new StickyScopeTracker()
+  }
   // 辅助方法：检查账户是否被限流（兼容字符串和对象格式）
   _isRateLimited(rateLimitStatus) {
     if (!rateLimitStatus) {
@@ -485,20 +489,23 @@ class UnifiedOpenAIScheduler {
         }
       }
 
-      // 如果有会话哈希，检查是否有已映射的账户
+      // 如果有会话哈希，检查是否有已映射的账户（按共享池+API Key命名空间严格隔离）
       const excluded = options.excludedAccountIds
+      const sharedStickyScope = buildStickyScope({ kind: 'shared', apiKeyId: apiKeyData?.id || null })
       if (sessionHash) {
-        const mappedAccount = await this._getSessionMapping(sessionHash)
+        const mappedAccount = await this._getSessionMapping(sessionHash, sharedStickyScope)
         if (mappedAccount && !excluded?.has(mappedAccount.accountId)) {
-          // 验证映射的账户是否仍然可用
-          const isAvailable = await this._isAccountAvailable(
+          // 粘性命中必须复验共享池准入（非独占分组成员、非 dedicated 专属号）+ 模型与可用性策略
+          const isSharedEligible = await this._isAccountEligibleForSharedPool(
             mappedAccount.accountId,
             mappedAccount.accountType,
-            requestedModel,
           )
+          const isAvailable =
+            isSharedEligible &&
+            (await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType, requestedModel))
           if (isAvailable) {
             // 智能会话续期（续期 unified 映射键，按配置）
-            await this._extendSessionMappingTTL(sessionHash)
+            await this._extendSessionMappingTTL(sessionHash, sharedStickyScope)
             logger.debug(
               `Using sticky session account: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`,
             )
@@ -509,8 +516,10 @@ class UnifiedOpenAIScheduler {
             }
             return mappedAccount
           } else {
-            logger.warn(`Mapped account ${mappedAccount.accountId} is no longer available, selecting new account`)
-            await this._deleteSessionMapping(sessionHash)
+            logger.warn(
+              `Mapped account ${mappedAccount.accountId} is no longer eligible/available for shared pool, selecting new account`,
+            )
+            await this._deleteSessionMapping(sessionHash, sharedStickyScope)
           }
         }
       }
@@ -543,9 +552,14 @@ class UnifiedOpenAIScheduler {
         apiKeyData._ops.reason = `候选 ${sortedAccounts.length} 个，按优先级与上次使用时间选择`
       }
 
-      // 如果有会话哈希，建立新的映射
+      // 如果有会话哈希，建立新的隔离映射
       if (sessionHash) {
-        await this._setSessionMapping(sessionHash, selectedAccount.accountId, selectedAccount.accountType)
+        await this._setSessionMapping(
+          sessionHash,
+          selectedAccount.accountId,
+          selectedAccount.accountType,
+          sharedStickyScope,
+        )
         logger.info(
           `Created new sticky session mapping: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`,
         )
@@ -900,13 +914,47 @@ class UnifiedOpenAIScheduler {
     }
   }
 
+  // 校验账号是否允许被共享池粘性命中（严禁命中独占分组成员或 dedicated 专属账号）
+  async _isAccountEligibleForSharedPool(accountId, accountType) {
+    try {
+      const exclusiveMemberIds =
+        typeof groupPolicy.collectExclusiveMemberIds === 'function'
+          ? await groupPolicy.collectExclusiveMemberIds(accountGroupService, 'openai')
+          : new Set()
+      if (exclusiveMemberIds.has(accountId)) {
+        logger.warn(`Blocked shared-pool sticky hit on exclusive OpenAI group account ${accountId} (${accountType})`)
+        return false
+      }
+      const account =
+        accountType === 'openai-responses'
+          ? await openaiResponsesAccountService.getAccount(accountId)
+          : await openaiAccountService.getAccount(accountId)
+      return Boolean(account && (account.accountType === 'shared' || !account.accountType))
+    } catch (error) {
+      logger.warn(`Failed to verify shared-pool eligibility for OpenAI account ${accountId}:`, error)
+      return false
+    }
+  }
+
+  _getSessionMappingKey(sessionHash, scope = null) {
+    if (!sessionHash) {
+      return null
+    }
+    const routeScoped = scopeRouteSession(sessionHash)
+    return RedisKeys.session.unifiedOpenaiMapping(scopeStickySessionHash(routeScoped, scope))
+  }
+
   // 获取会话映射
-  async _getSessionMapping(sessionHash) {
-    sessionHash = scopeRouteSession(sessionHash)
+  async _getSessionMapping(sessionHash, scope = null) {
+    const key = this._getSessionMappingKey(sessionHash, scope)
+    if (!key) {
+      return null
+    }
     const client = redis.getClientSafe()
-    const mappingData = await client.get(RedisKeys.session.unifiedOpenaiMapping(sessionHash))
+    const mappingData = await client.get(key)
 
     if (mappingData) {
+      this._stickyTracker.track(sessionHash, key)
       try {
         return JSON.parse(mappingData)
       } catch (error) {
@@ -919,25 +967,43 @@ class UnifiedOpenAIScheduler {
   }
 
   // 设置会话映射
-  async _setSessionMapping(sessionHash, accountId, accountType) {
-    sessionHash = scopeRouteSession(sessionHash)
+  async _setSessionMapping(sessionHash, accountId, accountType, scope = null) {
+    const key = this._getSessionMappingKey(sessionHash, scope)
+    if (!key) {
+      return
+    }
     const client = redis.getClientSafe()
     const mappingData = JSON.stringify({ accountId, accountType })
     // 依据配置设置TTL（小时）
     const ttlSeconds = Math.max(1, Math.floor(TTL.stickySession()))
-    await client.setex(RedisKeys.session.unifiedOpenaiMapping(sessionHash), ttlSeconds, mappingData)
+    await client.setex(key, ttlSeconds, mappingData)
+    this._stickyTracker.track(sessionHash, key)
   }
 
   // 删除会话映射
-  async _deleteSessionMapping(sessionHash) {
-    sessionHash = scopeRouteSession(sessionHash)
+  async _deleteSessionMapping(sessionHash, scope = null) {
+    if (!sessionHash) {
+      return
+    }
     const client = redis.getClientSafe()
-    await client.del(RedisKeys.session.unifiedOpenaiMapping(sessionHash))
+    if (scope) {
+      const key = this._getSessionMappingKey(sessionHash, scope)
+      if (key) {
+        await client.del(key)
+      }
+      return
+    }
+    const keys = new Set([this._getSessionMappingKey(sessionHash), ...this._stickyTracker.consumeKeys(sessionHash)])
+    const validKeys = [...keys].filter(Boolean)
+    if (validKeys.length === 1) {
+      await client.del(validKeys[0])
+    } else if (validKeys.length > 1) {
+      await client.del(...validKeys)
+    }
   }
 
   // 续期统一调度会话映射TTL（针对 unified_openai_session_mapping:* 键），遵循会话配置
-  async _extendSessionMappingTTL(sessionHash) {
-    sessionHash = scopeRouteSession(sessionHash)
+  async _extendSessionMappingTTL(sessionHash, scope = null) {
     try {
       const ttlHours = appConfig.session.stickyTtlHours
       const { renewalThresholdMinutes } = appConfig.session
@@ -946,7 +1012,10 @@ class UnifiedOpenAIScheduler {
       }
 
       const client = redis.getClientSafe()
-      const key = RedisKeys.session.unifiedOpenaiMapping(sessionHash)
+      const key = this._getSessionMappingKey(sessionHash, scope)
+      if (!key) {
+        return false
+      }
       const remainingTTL = await client.ttl(key)
 
       if (remainingTTL === -2) {
@@ -1137,10 +1206,11 @@ class UnifiedOpenAIScheduler {
       })
       holdGuard.bindFromResult(admission)
 
-      // 如果有会话哈希，检查是否有已映射的账户
+      // 如果有会话哈希，检查是否有已映射的账户（按分组+API Key命名空间严格隔离）
       const excluded = options.excludedAccountIds
+      const groupStickyScope = buildStickyScope({ kind: 'group', groupId, apiKeyId: holdTarget?.id || null })
       if (sessionHash) {
-        const mappedAccount = await this._getSessionMapping(sessionHash)
+        const mappedAccount = await this._getSessionMapping(sessionHash, groupStickyScope)
         if (mappedAccount && !excluded?.has(mappedAccount.accountId)) {
           // 验证映射的账户是否仍然可用并且在分组中
           const isInGroup = await this._isAccountInGroup(mappedAccount.accountId, groupId)
@@ -1152,7 +1222,7 @@ class UnifiedOpenAIScheduler {
             )
             if (isAvailable) {
               // 智能会话续期（续期 unified 映射键，按配置）
-              await this._extendSessionMappingTTL(sessionHash)
+              await this._extendSessionMappingTTL(sessionHash, groupStickyScope)
               logger.debug(
                 `Using sticky session account from group: ${mappedAccount.accountId} (${mappedAccount.accountType})`,
               )
@@ -1165,7 +1235,7 @@ class UnifiedOpenAIScheduler {
             }
           }
           // 如果账户不可用或不在分组中，删除映射
-          await this._deleteSessionMapping(sessionHash)
+          await this._deleteSessionMapping(sessionHash, groupStickyScope)
         }
       }
 
@@ -1222,9 +1292,14 @@ class UnifiedOpenAIScheduler {
         holdTarget._ops.reason = `候选 ${sortedAccounts.length} 个，按优先级与上次使用时间选择`
       }
 
-      // 如果有会话哈希，建立新的映射
+      // 如果有会话哈希，建立新的分组隔离映射
       if (sessionHash) {
-        await this._setSessionMapping(sessionHash, selectedAccount.accountId, selectedAccount.accountType)
+        await this._setSessionMapping(
+          sessionHash,
+          selectedAccount.accountId,
+          selectedAccount.accountType,
+          groupStickyScope,
+        )
         logger.info(
           `Created new sticky session mapping from group: ${selectedAccount.name} (${selectedAccount.accountId})`,
         )

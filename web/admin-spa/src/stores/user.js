@@ -1,53 +1,7 @@
 import { defineStore } from 'pinia'
 
-import { createHttp } from '@/libs/http'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
-import { showToast, APP_CONFIG } from '@/libs/tools'
-
-// 清除前台用户的本地存储
-const clearUserStorage = () => {
-  localStorage.removeItem('userToken')
-  localStorage.removeItem('userData')
-  localStorage.removeItem('userConfig')
-}
-
-// 前台用户专用 fetch 客户端: 注入 x-user-token，非 2xx 抛错（携带 status/data）
-const userHttp = createHttp({
-  baseURL: `${APP_CONFIG.apiPrefix}/users`,
-  onRequest: (_config, init) => {
-    const token = localStorage.getItem('userToken')
-    if (token) init.headers['x-user-token'] = token
-  },
-  onResponse: (res, json) => {
-    // 网络异常 / 超时 / 取消
-    if (!res) throw Object.assign(new Error(msgOf(json, '请求失败')), { status: json.status })
-    // 全局: 仅用户账号本身被停用时清理并跳转登录页（避免把“API Key 已禁用 / 功能未开启”误判为账号停用）
-    if (res.status === 403) {
-      const message = msgOf(json, '')
-      if (
-        message &&
-        (message.includes('Your account has been disabled') ||
-          message.includes('Account disabled') ||
-          message.includes('用户账号已被停用'))
-      ) {
-        clearUserStorage()
-        showToast(message, 'error')
-        // 跳转地址需带上 SPA 的 basePath（生产为 /web/admin/），否则会打到站点根
-        const userLoginPath = APP_CONFIG.basePath.replace(/\/$/, '') + '/user-login'
-        if (window.location.pathname !== userLoginPath) {
-          window.location.href = userLoginPath
-        }
-      }
-    }
-    if (!res.ok) {
-      throw Object.assign(new Error(msgOf(json, `HTTP ${res.status}`)), {
-        status: res.status,
-        data: json
-      })
-    }
-    return json
-  }
-})
+import { clearUserStorage, userHttp } from '@/libs/user_request'
 
 export const useUserStore = defineStore('user', {
   state: () => ({

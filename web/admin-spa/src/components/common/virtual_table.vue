@@ -11,16 +11,19 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, provide, ref, watch } from 'vue'
-import { useVirtualRows } from '@/libs/use_virtual_rows.js'
-import { measureTableAvailableHeight, tableViewportAncestors } from '@/libs/table_viewport.js'
-import { createTableMeasurementCache } from '@/libs/table_measurement_cache.js'
+import { useVirtualRows } from './virtual_table/use_virtual_rows.js'
+import {
+  createTableMeasurementCache,
+  measureTableAvailableHeight,
+  tableViewportAncestors
+} from './virtual_table/table_runtime.js'
 import {
   MAX_AUTO_SINGLE_LINE_WIDTH,
   getFixedCssPxWidth,
   measureActionCell,
   measureDateTimeCell,
   measureSingleLineCell
-} from '@/libs/virtual_table_layout.js'
+} from './virtual_table/table_layout.js'
 import '@/assets/styles/virtual_table.css'
 
 const props = defineProps({

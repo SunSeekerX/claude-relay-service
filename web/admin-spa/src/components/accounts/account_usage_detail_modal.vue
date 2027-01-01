@@ -347,7 +347,7 @@ import Chart from 'chart.js/auto'
 import { useThemeStore } from '@/stores/theme'
 
 import { registerModalEscape } from '@/libs/modal_escape'
-import { formatNumber } from '@/libs/tools'
+import { formatDetailedCost, formatNumber } from '@/libs/tools'
 import { formatLocalDate, formatLocalDateTime } from '@/libs/time'
 
 const props = defineProps({
@@ -404,13 +404,7 @@ const totalTokens = computed(() => props.summary?.totalTokens || 0)
 const overviewInputTokens = computed(() => props.overview?.total?.inputTokens || 0)
 const overviewOutputTokens = computed(() => props.overview?.total?.outputTokens || 0)
 
-const formatCost = (value) => {
-  const num = Number(value || 0)
-  if (Number.isNaN(num)) return '$0.000000'
-  if (num >= 1) return `$${num.toFixed(2)}`
-  if (num >= 0.01) return `$${num.toFixed(3)}`
-  return `$${num.toFixed(6)}`
-}
+const formatCost = (value) => formatDetailedCost(value, { midThreshold: 0.01, midDecimals: 3 })
 
 const roundToTwo = (value) => Math.round((Number(value) || 0) * 100) / 100
 
@@ -656,16 +650,6 @@ onUnmounted(() => {
 <style scoped>
 .loading-spinner {
   border-top-color: transparent;
-  border-radius: 9999px;
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
+  animation-duration: 0.8s;
 }
 </style>

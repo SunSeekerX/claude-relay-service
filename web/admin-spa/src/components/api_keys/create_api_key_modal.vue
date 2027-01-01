@@ -961,14 +961,23 @@ import ModalTransition from '@/components/common/modal_transition.vue'
 import CuteOptionCards from '@/components/common/cute_option_cards.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 import { showToast } from '@/libs/tools'
-import { isOk, msgOf } from '@/libs/http_envelope'
 import {
-  formatLocalDateTime,
-  toStoreDateTime,
-  localDateTimeInputToISOString
-} from '@/libs/time'
+  appendRestrictedModelFromForm,
+  appendTagFromInput,
+  API_KEY_AVAILABLE_SERVICES,
+  fetchApiKeyTags,
+  WEEKLY_RESET_DAY_OPTIONS,
+  WEEKLY_RESET_HOUR_OPTIONS
+} from '@/libs/api_key_form_lists'
+import {
+  loadApiKeyAccountLookup,
+  normalizeModalAccountsSnapshot
+} from '@/libs/account_lookup_cache'
+import { applyCustomExpiryPreview, applyQuickExpiryOption } from '@/libs/expiry_edit'
+import { useConfirmModal } from '@/libs/use_confirm'
+import { isOk, msgOf } from '@/libs/http_envelope'
+import { formatLocalDateTime, toStoreDateTime } from '@/libs/time'
 import { useClientsStore } from '@/stores/clients'
-import { useApiKeysStore } from '@/stores/api_keys'
 import * as httpApis from '@/libs/http_apis'
 import AccountSelector from '@/components/common/account_selector.vue'
 import RouteAuthorizationEditor from './route_authorization_editor.vue'
@@ -1017,42 +1026,17 @@ const onClosed = () => {
 }
 
 const clientsStore = useClientsStore()
-const apiKeysStore = useApiKeysStore()
 const loading = ref(false)
 const accountsLoading = ref(false)
 
 // ConfirmModal 状态
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
-
-const showConfirm = (
-  title,
-  message,
-  confirmText = '确认',
-  cancelText = '取消',
-  type = 'primary'
-) => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-const handleConfirmModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(true)
-}
-const handleCancelModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(false)
-}
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal,
+  handleCancelModal
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 
 const localAccounts = ref({
   claude: [],
@@ -1087,30 +1071,10 @@ const supportedClients = ref([])
 
 // 服务倍率相关
 const enableServiceRates = ref(false)
-const availableServices = [
-  { key: 'claude', label: 'Claude' },
-  { key: 'gemini', label: 'Gemini' },
-  { key: 'codex', label: 'Codex' },
-  { key: 'droid', label: 'Droid' },
-  { key: 'bedrock', label: 'Bedrock' },
-  { key: 'azure', label: 'Azure' },
-  { key: 'ccr', label: 'CCR' }
-]
+const availableServices = API_KEY_AVAILABLE_SERVICES
 
-const weeklyResetDayOptions = [
-  { value: 1, label: '周一' },
-  { value: 2, label: '周二' },
-  { value: 3, label: '周三' },
-  { value: 4, label: '周四' },
-  { value: 5, label: '周五' },
-  { value: 6, label: '周六' },
-  { value: 7, label: '周日' }
-]
-
-const weeklyResetHourOptions = Array.from({ length: 24 }, (_, hour) => ({
-  value: hour,
-  label: `${String(hour).padStart(2, '0')}:00`
-}))
+const weeklyResetDayOptions = WEEKLY_RESET_DAY_OPTIONS
+const weeklyResetHourOptions = WEEKLY_RESET_HOUR_OPTIONS
 
 const expireDurationOptions = [
   { value: '', label: '永不过期' },
@@ -1198,54 +1162,10 @@ const updatePermissions = () => {
 // 加载支持的客户端和已存在的标签
 onMounted(async () => {
   supportedClients.value = await clientsStore.loadSupportedClients()
-  availableTags.value = await apiKeysStore.fetchTags()
+  availableTags.value = await fetchApiKeyTags()
   // 初始化账号数据
   if (props.accounts) {
-    // props.accounts.gemini 已经包含了 OAuth 和 API 两种类型的账号（父组件已合并）
-    // 保留原有的 platform 属性，不要覆盖
-    const geminiAccounts = (props.accounts.gemini || []).map((account) => ({
-      ...account,
-      platform: account.platform || 'gemini' // 保留原有 platform，只在没有时设默认值
-    }))
-
-    // props.accounts.openai 只包含 openai 类型，openaiResponses 需要单独处理
-    const openaiAccounts = []
-    if (props.accounts.openai) {
-      props.accounts.openai.forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: account.platform || 'openai'
-        })
-      })
-    }
-    if (props.accounts.openaiResponses) {
-      props.accounts.openaiResponses.forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: account.platform || 'openai-responses'
-        })
-      })
-    }
-
-    localAccounts.value = {
-      claude: props.accounts.claude || [],
-      gemini: geminiAccounts,
-      openai: openaiAccounts,
-      bedrock: props.accounts.bedrock || [],
-      droid: (props.accounts.droid || []).map((account) => ({
-        ...account,
-        platform: account.platform || 'droid'
-      })),
-      grok: (props.accounts.grok || []).map((account) => ({
-        ...account,
-        platform: account.platform || 'grok'
-      })),
-      claudeGroups: props.accounts.claudeGroups || [],
-      geminiGroups: props.accounts.geminiGroups || [],
-      openaiGroups: props.accounts.openaiGroups || [],
-      droidGroups: props.accounts.droidGroups || [],
-      grokGroups: props.accounts.grokGroups || []
-    }
+    localAccounts.value = normalizeModalAccountsSnapshot(props.accounts)
   }
 
   // 使用缓存的账号数据，不自动刷新（用户可点击"刷新账号"按钮手动刷新）
@@ -1255,139 +1175,8 @@ onMounted(async () => {
 const refreshAccounts = async () => {
   accountsLoading.value = true
   try {
-    const [
-      claudeData,
-      claudeConsoleData,
-      geminiData,
-      geminiApiData,
-      openaiData,
-      openaiResponsesData,
-      bedrockData,
-      droidData,
-      grokData,
-      groupsData
-    ] = await Promise.all([
-      httpApis.getClaudeAccountsApi(),
-      httpApis.getClaudeConsoleAccountsApi(),
-      httpApis.getGeminiAccountsApi(),
-      httpApis.getGeminiApiAccountsApi(), // 获取 Gemini-API 账号
-      httpApis.getOpenAIAccountsApi(),
-      httpApis.getOpenAIResponsesAccountsApi(), // 获取 OpenAI-Responses 账号
-      httpApis.getBedrockAccountsApi(),
-      httpApis.getDroidAccountsApi(),
-      httpApis.getGrokAccountsApi(),
-      httpApis.getAccountGroupsApi()
-    ])
-
-    // 合并Claude OAuth账户和Claude Console账户
-    const claudeAccounts = []
-
-    if (isOk(claudeData)) {
-      claudeData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-oauth',
-          isDedicated: account.accountType === 'dedicated' // 保留以便向后兼容
-        })
-      })
-    }
-
-    if (isOk(claudeConsoleData)) {
-      claudeConsoleData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-console',
-          isDedicated: account.accountType === 'dedicated' // 保留以便向后兼容
-        })
-      })
-    }
-
-    localAccounts.value.claude = claudeAccounts
-
-    // 合并 Gemini OAuth 和 Gemini API 账号
-    const geminiAccounts = []
-
-    if (isOk(geminiData)) {
-      ;(geminiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (isOk(geminiApiData)) {
-      ;(geminiApiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini-api',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    localAccounts.value.gemini = geminiAccounts
-
-    // 合并 OpenAI 和 OpenAI-Responses 账号
-    const openaiAccounts = []
-
-    if (isOk(openaiData)) {
-      ;(openaiData.data || []).forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: 'openai',
-          isDedicated: account.accountType === 'dedicated' // 保留以便向后兼容
-        })
-      })
-    }
-
-    if (isOk(openaiResponsesData)) {
-      ;(openaiResponsesData.data || []).forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: 'openai-responses',
-          isDedicated: account.accountType === 'dedicated' // 保留以便向后兼容
-        })
-      })
-    }
-
-    localAccounts.value.openai = openaiAccounts
-
-    if (isOk(bedrockData)) {
-      localAccounts.value.bedrock = (bedrockData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated' // 保留以便向后兼容
-      }))
-    }
-
-    if (isOk(droidData)) {
-      localAccounts.value.droid = (droidData.data || []).map((account) => ({
-        ...account,
-        platform: 'droid',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(grokData)) {
-      localAccounts.value.grok = (grokData.data || []).map((account) => ({
-        ...account,
-        platform: 'grok',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(groupsData)) {
-      const allGroups = groupsData.data || []
-      localAccounts.value.claudeGroups = allGroups.filter((g) => g.platform === 'claude')
-      localAccounts.value.geminiGroups = allGroups.filter(
-        (g) => g.platform === 'gemini' || g.platform === 'antigravity',
-      )
-      localAccounts.value.openaiGroups = allGroups.filter((g) => g.platform === 'openai')
-      localAccounts.value.droidGroups = allGroups.filter((g) => g.platform === 'droid')
-      localAccounts.value.grokGroups = allGroups.filter((g) => g.platform === 'grok')
-    }
-
+    const snapshot = await loadApiKeyAccountLookup({ forceRefresh: true })
+    localAccounts.value = normalizeModalAccountsSnapshot(snapshot)
     showToast('账号列表已刷新', 'success')
   } catch (error) {
     showToast('刷新账号列表失败', 'error')
@@ -1400,49 +1189,10 @@ const refreshAccounts = async () => {
 const minDateTime = computed(() => toStoreDateTime(new Date(Date.now() + 60_000)))
 
 // 更新过期时间
-const updateExpireAt = () => {
-  if (!form.expireDuration) {
-    form.expiresAt = null
-    return
-  }
-
-  if (form.expireDuration === 'custom') {
-    return
-  }
-
-  const now = new Date()
-  const duration = form.expireDuration
-  const match = duration.match(/(\d+)([dhmy])/)
-
-  if (match) {
-    const [, value, unit] = match
-    const num = parseInt(value)
-
-    switch (unit) {
-      case 'd':
-        now.setDate(now.getDate() + num)
-        break
-      case 'h':
-        now.setHours(now.getHours() + num)
-        break
-      case 'm':
-        now.setMonth(now.getMonth() + num)
-        break
-      case 'y':
-        now.setFullYear(now.getFullYear() + num)
-        break
-    }
-
-    form.expiresAt = now.toISOString()
-  }
-}
+const updateExpireAt = () => applyQuickExpiryOption(form, form.expireDuration)
 
 // 更新自定义过期时间
-const updateCustomExpireAt = () => {
-  if (form.customExpireDate) {
-    form.expiresAt = localDateTimeInputToISOString(form.customExpireDate)
-  }
-}
+const updateCustomExpireAt = () => applyCustomExpiryPreview(form)
 
 // 格式化过期日期
 const formatExpireDate = (dateString) => {
@@ -1451,12 +1201,7 @@ const formatExpireDate = (dateString) => {
 }
 
 // 添加限制的模型
-const addRestrictedModel = () => {
-  if (form.modelInput && !form.restrictedModels.includes(form.modelInput)) {
-    form.restrictedModels.push(form.modelInput)
-    form.modelInput = ''
-  }
-}
+const addRestrictedModel = () => appendRestrictedModelFromForm(form)
 
 // 移除限制的模型
 const removeRestrictedModel = (index) => {
@@ -1479,15 +1224,7 @@ const quickAddRestrictedModel = (model) => {
 }
 
 // 标签管理方法
-const addTag = () => {
-  if (newTag.value && newTag.value.trim()) {
-    const tag = newTag.value.trim()
-    if (!form.tags.includes(tag)) {
-      form.tags.push(tag)
-    }
-    newTag.value = ''
-  }
-}
+const addTag = () => appendTagFromInput(form.tags, newTag)
 
 const selectTag = (tag) => {
   if (!form.tags.includes(tag)) {

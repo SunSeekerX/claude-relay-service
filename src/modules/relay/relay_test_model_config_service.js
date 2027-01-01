@@ -72,11 +72,21 @@ class TestModelConfigService {
     }
   }
 
+  // 严格读取当前配置（用于写前读取，Redis 异常时直接抛错，避免瞬断覆盖生产配置）
+  async getConfigStrict() {
+    const client = redis.getClientSafe()
+    const data = await client.get(CONFIG_KEY)
+    const parsed = this._withDefaults(data ? JSON.parse(data) : null)
+    configCache = parsed
+    configCacheTime = Date.now()
+    return parsed
+  }
+
   // 更新配置（只接受已知平台/服务的 key，值须为非空字符串）
   async updateConfig(newConfig, updatedBy) {
     try {
       const client = redis.getClientSafe()
-      const current = await this.getConfig()
+      const current = await this.getConfigStrict()
 
       const merged = {
         account: { ...current.account },

@@ -8,8 +8,6 @@ import * as thinkingMap from './relay_translator_thinking.js'
 import {
   interactionToGenerateContent,
   generateContentToInteraction,
-  createInteractionStreamState,
-  generateContentToInteractionEvents,
   finishInteractionStream,
   normalizeInteractionInput,
   assertStatelessInteraction
@@ -494,19 +492,4 @@ export const registerInteractionsTranslators = () => {
   for (const entry of pairs) {
     registerTranslator(entry)
   }
-}
-
-// ---------- Gemini generateContent SSE → Interactions 流事件 ----------
-export const createGeminiToInteractionsStreamState = (options = {}) => createInteractionStreamState(options)
-
-// 输入：已解析的 Gemini stream chunk JSON；输出：Interactions 事件对象数组
-export const convertGeminiStreamChunkToInteractionsEvents = (chunk, state) =>
-  generateContentToInteractionEvents(chunk, state)
-
-export const formatInteractionsSse = (events) => {
-  let out = ''
-  for (const event of events) {
-    out += `data: ${JSON.stringify(event)}\n\n`
-  }
-  return out
 }

@@ -240,11 +240,13 @@ import ModalTransition from '@/components/common/modal_transition.vue'
 import ConfirmModal from '@/components/common/confirm_modal.vue'
 import AppDateRangePicker from '@/components/common/app_date_range_picker.vue'
 import { registerModalEscape } from '@/libs/modal_escape'
+import { useConfirmModal } from '@/libs/use_confirm'
+import { formatLocalDateTime, toStoreDateTime } from '@/libs/time'
 import {
-  formatLocalDateTime,
-  toStoreDateTime,
-  localDateTimeInputToISOString
-} from '@/libs/time'
+  applyQuickExpiryOption,
+  applyCustomExpiryPreview,
+  getExpiryStatus
+} from '@/libs/expiry_edit'
 
 const props = defineProps({
   show: {
@@ -262,37 +264,13 @@ const emit = defineEmits(['close', 'save'])
 const saving = ref(false)
 
 // ConfirmModal 状态
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
-
-const showConfirm = (
-  title,
-  message,
-  confirmText = '确认',
-  cancelText = '取消',
-  type = 'primary'
-) => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-const handleConfirmModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(true)
-}
-const handleCancelModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(false)
-}
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal,
+  handleCancelModal
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 
 // 表单数据
 const localForm = reactive({
@@ -384,50 +362,10 @@ watch(
 onUnmounted(clearEsc)
 
 // 选择快捷选项
-const selectQuickOption = (value) => {
-  localForm.expireDuration = value
-
-  if (!value) {
-    localForm.expiresAt = null
-    return
-  }
-
-  if (value === 'custom') {
-    return
-  }
-
-  const now = new Date()
-  const match = value.match(/(\d+)([dhmy])/)
-
-  if (match) {
-    const [, num, unit] = match
-    const amount = parseInt(num)
-
-    switch (unit) {
-      case 'd':
-        now.setDate(now.getDate() + amount)
-        break
-      case 'h':
-        now.setHours(now.getHours() + amount)
-        break
-      case 'm':
-        now.setMonth(now.getMonth() + amount)
-        break
-      case 'y':
-        now.setFullYear(now.getFullYear() + amount)
-        break
-    }
-
-    localForm.expiresAt = now.toISOString()
-  }
-}
+const selectQuickOption = (value) => applyQuickExpiryOption(localForm, value)
 
 // 更新自定义过期时间
-const updateCustomExpiryPreview = () => {
-  if (localForm.customExpireDate) {
-    localForm.expiresAt = localDateTimeInputToISOString(localForm.customExpireDate)
-  }
-}
+const updateCustomExpiryPreview = () => applyCustomExpiryPreview(localForm)
 
 // 格式化过期日期
 const formatExpireDate = (dateString) => {
@@ -439,38 +377,6 @@ const formatExpireDate = (dateString) => {
 const isExpired = (dateString) => {
   if (!dateString) return false
   return new Date(dateString) < new Date()
-}
-
-// 获取过期状态
-const getExpiryStatus = (expiresAt) => {
-  if (!expiresAt) return null
-
-  const now = new Date()
-  const expiryDate = new Date(expiresAt)
-  const diffMs = expiryDate - now
-  const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24))
-
-  if (diffMs < 0) {
-    return {
-      text: '已过期',
-      class: 'text-red-600'
-    }
-  } else if (diffDays <= 7) {
-    return {
-      text: `${diffDays} 天后过期`,
-      class: 'text-orange-600'
-    }
-  } else if (diffDays <= 30) {
-    return {
-      text: `${diffDays} 天后过期`,
-      class: 'text-yellow-600'
-    }
-  } else {
-    return {
-      text: `${Math.ceil(diffDays / 30)} 个月后过期`,
-      class: 'text-green-600'
-    }
-  }
 }
 
 // 保存
@@ -537,19 +443,6 @@ defineExpose({
 .loading-spinner {
   width: 16px;
   height: 16px;
-  border: 2px solid rgba(255, 255, 255, 0.3);
-  border-top: 2px solid white;
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
-  display: inline-block;
-}
-
-@keyframes spin {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
+  animation-duration: 0.8s;
 }
 </style>

@@ -4,11 +4,10 @@ import request from 'supertest'
 import http from 'node:http'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
-import { verifyJsonBody } from '../src/common/json_body.js'
 import { markBodyReady, getRequestTimings } from '../src/common/request_timing.js'
 
 jest.unstable_mockModule('../config/request_resources.js', () => ({ requestResourcesConfig: { maxBodyBytes: 1024 } }))
-const { createRequestBodyParser } = await import('../src/infra/middleware_request_decompress.js')
+const { createRequestBodyParser, verifyJsonBody } = await import('../src/infra/middleware_request_decompress.js')
 
 const compress = {
   identity: (buffer) => buffer,

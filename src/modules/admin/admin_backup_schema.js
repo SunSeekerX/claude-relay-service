@@ -41,8 +41,8 @@ export const ACCOUNT_PLATFORMS = [
 ]
 
 export const SYSTEM_CONFIG_SPECS = [
-  { name: 'oemSettings', key: 'oem:settings', type: 'json' },
-  { name: 'webhookConfig', key: 'webhook_config:default', type: 'json' },
+  { name: 'oemSettings', key: RedisKeys.oemSettings, type: 'json' },
+  { name: 'webhookConfig', key: RedisKeys.webhook.configDefault, type: 'json' },
   { name: 'relayConfig', key: RedisKeys.relayConfig, type: 'json' },
   { name: 'relayRequestResources', key: RedisKeys.relayRequestResources.config, type: 'hash' },
   { name: 'relayRoutes', key: RedisKeys.relayRoutes, type: 'hashJson' },

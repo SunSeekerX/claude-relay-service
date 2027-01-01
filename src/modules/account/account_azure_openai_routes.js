@@ -13,7 +13,7 @@ import { ok, badRequest, notFound, unauthorized, fail } from '../../common/http_
 import { logger } from '../../common/logger.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
 import { formatAccountExpiry, mapExpiryField } from './account_expiry_helper.js'
-import { stripReadonlyAccountFields } from '../../common/common_helper.js'
+import { stripReadonlyAccountFields } from './account_readonly_fields.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import { createChatCompletionsTestPayload, extractErrorMessage } from '../../common/test_payload_helper.js'
 import { testPromptConfigService } from '../relay/relay_test_prompt_config_service.js'

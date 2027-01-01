@@ -14,7 +14,7 @@ jest.unstable_mockModule('../src/common/logger.js', () => ({ logger: new Proxy({
 jest.unstable_mockModule('../src/modules/proxy/proxy_helper.js', () => ({
   ProxyHelper: { createProxyAgent: () => null },
 }))
-jest.unstable_mockModule('../src/modules/relay/relay_antigravity_upstream_dump.js', () => ({
+jest.unstable_mockModule('../src/modules/relay/relay_debug_dump.js', () => ({
   dumpAntigravityUpstreamRequest: async () => {},
 }))
 const { request } = await import('../src/modules/relay/relay_antigravity_client.js')
@@ -81,9 +81,13 @@ jest.unstable_mockModule('../src/modules/relay/relay_unified_gemini_scheduler.js
 jest.unstable_mockModule('../src/modules/relay/relay_upstream_error_helper.js', () => ({ markTempUnavailable }))
 jest.unstable_mockModule('../src/modules/relay/relay_session_helper.js', () => ({
   sessionHelper: { generateSessionHash: () => null },
+  generateRequestSessionHash: () => 'fixture-session',
 }))
 jest.unstable_mockModule('../src/modules/apikey/apikey_service.js', () => ({ apiKeyService: {} }))
-jest.unstable_mockModule('../src/modules/relay/relay_rate_limit_helper.js', () => ({ updateRateLimitCounters: jest.fn() }))
+jest.unstable_mockModule('../src/modules/relay/relay_rate_limit_helper.js', () => ({
+  updateRateLimitCounters: jest.fn(),
+  applyRateLimitTracking: jest.fn(),
+}))
 
 const { handleAnthropicMessagesToGemini } = await import('../src/modules/relay/relay_anthropic_gemini_bridge_service.js')
 

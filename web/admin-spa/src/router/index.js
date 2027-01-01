@@ -1,7 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useUserStore } from '@/stores/user'
-import { APP_CONFIG, showToast } from '@/libs/tools'
+import { APP_CONFIG } from '@/libs/app_config'
+import { showToast } from '@/libs/toast'
 
 // 路由懒加载
 const LoginView = () => import('@/views/login_view.vue')
@@ -29,19 +30,7 @@ const ProxyPoolView = () => import('@/views/proxy_pool_view.vue')
 const routes = [
   {
     path: '/',
-    redirect: () => {
-      // 智能重定向：避免循环
-      const currentPath = window.location.pathname
-      const basePath = APP_CONFIG.basePath.replace(/\/$/, '') // 移除末尾斜杠
-
-      // 如果当前路径已经是 basePath 或 basePath/，重定向到 api-stats
-      if (currentPath === basePath || currentPath === basePath + '/') {
-        return '/api-stats'
-      }
-
-      // 否则保持默认重定向
-      return '/api-stats'
-    }
+    redirect: '/api-stats'
   },
   {
     path: '/login',
@@ -317,15 +306,17 @@ router.beforeEach(async (to, from) => {
   const authStore = useAuthStore()
   const userStore = useUserStore()
 
-  console.log('路由导航:', {
-    to: to.path,
-    from: from.path,
-    fullPath: to.fullPath,
-    requiresAuth: to.meta.requiresAuth,
-    requiresUserAuth: to.meta.requiresUserAuth,
-    isAuthenticated: authStore.isAuthenticated,
-    isUserAuthenticated: userStore.isAuthenticated
-  })
+  if (import.meta.env.DEV) {
+    console.log('路由导航:', {
+      to: to.path,
+      from: from.path,
+      fullPath: to.fullPath,
+      requiresAuth: to.meta.requiresAuth,
+      requiresUserAuth: to.meta.requiresUserAuth,
+      isAuthenticated: authStore.isAuthenticated,
+      isUserAuthenticated: userStore.isAuthenticated
+    })
+  }
 
   // 防止重定向循环：如果已经在目标路径，直接放行
   if (to.path === from.path && to.fullPath === from.fullPath) {

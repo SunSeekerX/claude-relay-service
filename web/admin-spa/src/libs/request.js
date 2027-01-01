@@ -1,5 +1,5 @@
 import { createHttp } from '@/libs/http'
-import { APP_CONFIG, getLoginUrl } from '@/libs/tools'
+import { APP_CONFIG, getLoginUrl } from '@/libs/app_config'
 
 // 401 处理: 清除 token 并跳转登录（公开页面除外）
 const handleUnauthorized = () => {

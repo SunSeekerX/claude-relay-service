@@ -1069,9 +1069,21 @@ import { ref, reactive, computed, onMounted, watch } from 'vue'
 
 import ModalTransition from '@/components/common/modal_transition.vue'
 import { showToast } from '@/libs/tools'
+import {
+  appendRestrictedModelFromForm,
+  appendTagFromInput,
+  API_KEY_AVAILABLE_SERVICES,
+  fetchApiKeyTags,
+  WEEKLY_RESET_DAY_OPTIONS,
+  WEEKLY_RESET_HOUR_OPTIONS
+} from '@/libs/api_key_form_lists'
+import {
+  loadApiKeyAccountLookup,
+  normalizeModalAccountsSnapshot
+} from '@/libs/account_lookup_cache'
+import { useConfirmModal } from '@/libs/use_confirm'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { useClientsStore } from '@/stores/clients'
-import { useApiKeysStore } from '@/stores/api_keys'
 import * as httpApis from '@/libs/http_apis'
 import AccountSelector from '@/components/common/account_selector.vue'
 import RouteAuthorizationEditor from './route_authorization_editor.vue'
@@ -1113,44 +1125,18 @@ const requestClose = () => {
 }
 const onClosed = () => emit('close')
 
-// const authStore = useAuthStore()
 const clientsStore = useClientsStore()
-const apiKeysStore = useApiKeysStore()
 const loading = ref(false)
 const accountsLoading = ref(false)
 
 // ConfirmModal 状态
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
-
-const showConfirm = (
-  title,
-  message,
-  confirmText = '确认',
-  cancelText = '取消',
-  type = 'primary'
-) => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-const handleConfirmModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(true)
-}
-const handleCancelModal = () => {
-  showConfirmModal.value = false
-  confirmResolve.value?.(false)
-}
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal,
+  handleCancelModal
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 
 const localAccounts = ref({
   claude: [],
@@ -1182,20 +1168,8 @@ const ownerDropdownOptions = computed(() =>
   }))
 )
 
-const weeklyResetDayOptions = [
-  { value: 1, label: '周一' },
-  { value: 2, label: '周二' },
-  { value: 3, label: '周三' },
-  { value: 4, label: '周四' },
-  { value: 5, label: '周五' },
-  { value: 6, label: '周六' },
-  { value: 7, label: '周日' }
-]
-
-const weeklyResetHourOptions = Array.from({ length: 24 }, (_, hour) => ({
-  value: hour,
-  label: `${String(hour).padStart(2, '0')}:00`
-}))
+const weeklyResetDayOptions = WEEKLY_RESET_DAY_OPTIONS
+const weeklyResetHourOptions = WEEKLY_RESET_HOUR_OPTIONS
 
 // 标签相关
 const newTag = ref('')
@@ -1208,15 +1182,7 @@ const unselectedTags = computed(() => {
 
 // 服务倍率相关
 const enableServiceRates = ref(false)
-const availableServices = [
-  { key: 'claude', label: 'Claude' },
-  { key: 'gemini', label: 'Gemini' },
-  { key: 'codex', label: 'Codex' },
-  { key: 'droid', label: 'Droid' },
-  { key: 'bedrock', label: 'Bedrock' },
-  { key: 'azure', label: 'Azure' },
-  { key: 'ccr', label: 'CCR' }
-]
+const availableServices = API_KEY_AVAILABLE_SERVICES
 
 const payloadRuleValueTypeOptions = [
   { value: 'string', label: '字符串' },
@@ -1273,12 +1239,7 @@ const updatePermissions = () => {
 }
 
 // 添加限制的模型
-const addRestrictedModel = () => {
-  if (form.modelInput && !form.restrictedModels.includes(form.modelInput)) {
-    form.restrictedModels.push(form.modelInput)
-    form.modelInput = ''
-  }
-}
+const addRestrictedModel = () => appendRestrictedModelFromForm(form)
 
 // 移除限制的模型
 const removeRestrictedModel = (index) => {
@@ -1301,15 +1262,7 @@ const quickAddRestrictedModel = (model) => {
 }
 
 // 标签管理方法
-const addTag = () => {
-  if (newTag.value && newTag.value.trim()) {
-    const tag = newTag.value.trim()
-    if (!form.tags.includes(tag)) {
-      form.tags.push(tag)
-    }
-    newTag.value = ''
-  }
-}
+const addTag = () => appendTagFromInput(form.tags, newTag)
 
 const selectTag = (tag) => {
   if (!form.tags.includes(tag)) {
@@ -1556,141 +1509,8 @@ const updateApiKey = async (closeAfter = false) => {
 const refreshAccounts = async () => {
   accountsLoading.value = true
   try {
-    const [
-      claudeData,
-      claudeConsoleData,
-      geminiData,
-      geminiApiData,
-      openaiData,
-      openaiResponsesData,
-      bedrockData,
-      droidData,
-      grokData,
-      groupsData
-    ] = await Promise.all([
-      httpApis.getClaudeAccountsApi(),
-      httpApis.getClaudeConsoleAccountsApi(),
-      httpApis.getGeminiAccountsApi(),
-      httpApis.getGeminiApiAccountsApi(),
-      httpApis.getOpenAIAccountsApi(),
-      httpApis.getOpenAIResponsesAccountsApi(),
-      httpApis.getBedrockAccountsApi(),
-      httpApis.getDroidAccountsApi(),
-      httpApis.getGrokAccountsApi(),
-      httpApis.getAccountGroupsApi()
-    ])
-
-    // 合并Claude OAuth账户和Claude Console账户
-    const claudeAccounts = []
-
-    if (isOk(claudeData)) {
-      claudeData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-oauth',
-          isDedicated: account.accountType === 'dedicated' // 保留以便向后兼容
-        })
-      })
-    }
-
-    if (isOk(claudeConsoleData)) {
-      claudeConsoleData.data?.forEach((account) => {
-        claudeAccounts.push({
-          ...account,
-          platform: 'claude-console',
-          isDedicated: account.accountType === 'dedicated' // 保留以便向后兼容
-        })
-      })
-    }
-
-    localAccounts.value.claude = claudeAccounts
-
-    // 合并 Gemini OAuth 和 Gemini API 账号
-    const geminiAccounts = []
-
-    if (isOk(geminiData)) {
-      ;(geminiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (isOk(geminiApiData)) {
-      ;(geminiApiData.data || []).forEach((account) => {
-        geminiAccounts.push({
-          ...account,
-          platform: 'gemini-api',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    localAccounts.value.gemini = geminiAccounts
-
-    // 合并 OpenAI 和 OpenAI-Responses 账号
-    const openaiAccounts = []
-
-    if (isOk(openaiData)) {
-      ;(openaiData.data || []).forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: 'openai',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    if (isOk(openaiResponsesData)) {
-      ;(openaiResponsesData.data || []).forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: 'openai-responses',
-          isDedicated: account.accountType === 'dedicated'
-        })
-      })
-    }
-
-    localAccounts.value.openai = openaiAccounts
-
-    if (isOk(bedrockData)) {
-      localAccounts.value.bedrock = (bedrockData.data || []).map((account) => ({
-        ...account,
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(droidData)) {
-      localAccounts.value.droid = (droidData.data || []).map((account) => ({
-        ...account,
-        platform: 'droid',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    if (isOk(grokData)) {
-      localAccounts.value.grok = (grokData.data || []).map((account) => ({
-        ...account,
-        platform: 'grok',
-        isDedicated: account.accountType === 'dedicated'
-      }))
-    }
-
-    // 处理分组数据
-    if (isOk(groupsData)) {
-      const allGroups = groupsData.data || []
-      localAccounts.value.claudeGroups = allGroups.filter((g) => g.platform === 'claude')
-      // Gemini 选择器同时展示 antigravity 分组（绑定字段同为 geminiAccountId）
-      localAccounts.value.geminiGroups = allGroups.filter(
-        (g) => g.platform === 'gemini' || g.platform === 'antigravity',
-      )
-      localAccounts.value.openaiGroups = allGroups.filter((g) => g.platform === 'openai')
-      localAccounts.value.droidGroups = allGroups.filter((g) => g.platform === 'droid')
-      localAccounts.value.grokGroups = allGroups.filter((g) => g.platform === 'grok')
-    }
-
+    const snapshot = await loadApiKeyAccountLookup({ forceRefresh: true })
+    localAccounts.value = normalizeModalAccountsSnapshot(snapshot)
     showToast('账号列表已刷新', 'success')
   } catch (error) {
     showToast('刷新账号列表失败', 'error')
@@ -1726,7 +1546,7 @@ onMounted(async () => {
     // 并行加载所有需要的数据
     const [clients, tags] = await Promise.all([
       clientsStore.loadSupportedClients(),
-      apiKeysStore.fetchTags(),
+      fetchApiKeyTags(),
       loadUsers()
     ])
 
@@ -1741,46 +1561,7 @@ onMounted(async () => {
 
   // 初始化账号数据
   if (props.accounts) {
-    // props.accounts.gemini 已经包含了 OAuth 和 API 两种类型的账号（父组件已合并）
-    // 保留原有的 platform 属性，不要覆盖
-    const geminiAccounts = (props.accounts.gemini || []).map((account) => ({
-      ...account,
-      platform: account.platform || 'gemini' // 保留原有 platform，只在没有时设默认值
-    }))
-
-    // props.accounts.openai 只包含 openai 类型，openaiResponses 需要单独处理
-    const openaiAccounts = []
-    if (props.accounts.openai) {
-      props.accounts.openai.forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: account.platform || 'openai'
-        })
-      })
-    }
-    if (props.accounts.openaiResponses) {
-      props.accounts.openaiResponses.forEach((account) => {
-        openaiAccounts.push({
-          ...account,
-          platform: account.platform || 'openai-responses'
-        })
-      })
-    }
-
-    localAccounts.value = {
-      claude: props.accounts.claude || [],
-      gemini: geminiAccounts,
-      openai: openaiAccounts,
-      bedrock: props.accounts.bedrock || [],
-      droid: (props.accounts.droid || []).map((account) => ({
-        ...account,
-        platform: account.platform || 'droid'
-      })),
-      claudeGroups: props.accounts.claudeGroups || [],
-      geminiGroups: props.accounts.geminiGroups || [],
-      openaiGroups: props.accounts.openaiGroups || [],
-      droidGroups: props.accounts.droidGroups || []
-    }
+    localAccounts.value = normalizeModalAccountsSnapshot(props.accounts)
   }
 
   // 使用缓存的账号数据，不自动刷新（用户可点击"刷新账号"按钮手动刷新）

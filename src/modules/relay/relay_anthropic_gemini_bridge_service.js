@@ -24,13 +24,17 @@ import * as upstreamErrorHelper from './relay_upstream_error_helper.js'
 import { sessionHelper } from './relay_session_helper.js'
 import * as signatureCache from '../../common/signature_cache.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
-import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
+import { applyRateLimitTracking as trackRateLimit } from './relay_rate_limit_helper.js'
 import { IncrementalSSEParser } from './relay_sse_parser.js'
 import { sanitizeUpstreamError as sanitizeProviderError } from '../../common/error_sanitizer.js'
 import { extractSafeMessage, summarizeErrorForLog } from '../../common/client_error_builder.js'
 import { cleanJsonSchemaForGemini } from './relay_gemini_schema_cleaner.js'
-import { dumpAnthropicNonStreamResponse, dumpAnthropicStreamSummary } from './relay_anthropic_response_dump.js'
-import { dumpAntigravityStreamEvent, dumpAntigravityStreamSummary } from './relay_antigravity_upstream_response_dump.js'
+import {
+  dumpAnthropicNonStreamResponse,
+  dumpAnthropicStreamSummary,
+  dumpAntigravityStreamEvent,
+  dumpAntigravityStreamSummary,
+} from './relay_debug_dump.js'
 import { env } from '../../../config/env.js'
 import { ensureAntigravityProjectId } from './relay_antigravity_client.js'
 
@@ -1665,32 +1669,14 @@ const applyRateLimitTracking = async (
   context = '',
   keyId = null,
   preCalculatedCost = null,
-) => {
-  if (!rateLimitInfo) {
-    return
-  }
-
-  const label = context ? ` (${context})` : ''
-
-  try {
-    const { totalTokens, totalCost } = await updateRateLimitCounters(
-      rateLimitInfo,
-      usageSummary,
-      model,
-      keyId,
-      'gemini',
-      preCalculatedCost,
-    )
-    if (totalTokens > 0) {
-      logger.api(`Updated rate limit token count${label}: +${totalTokens} tokens`)
-    }
-    if (typeof totalCost === 'number' && totalCost > 0) {
-      logger.api(`Updated rate limit cost count${label}: +$${totalCost.toFixed(6)}`)
-    }
-  } catch (error) {
-    logger.error(`Failed to update rate limit counters${label}:`, error)
-  }
-}
+) =>
+  trackRateLimit(rateLimitInfo, usageSummary, model, {
+    context,
+    keyId,
+    accountType: 'gemini',
+    preCalculatedCost,
+    logLevel: 'api',
+  })
 
 // ===
 // 主入口函数：API 请求处理

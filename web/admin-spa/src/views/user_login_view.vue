@@ -160,8 +160,7 @@ const handleLogin = async () => {
     router.push('/user-dashboard')
   } catch (err) {
     console.error('Login error:', err)
-    error.value =
-      err.response?.data?.msg || err.response?.data?.message || err.message || '登录失败，请重试'
+    error.value = err.data?.msg || err.data?.message || err.message || '登录失败，请重试'
   } finally {
     loading.value = false
   }

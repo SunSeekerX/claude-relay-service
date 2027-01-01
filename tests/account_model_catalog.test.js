@@ -450,7 +450,7 @@ describe('read-only account scheduling observations', () => {
 
 describe('supported model range policy', () => {
   test('ordinary account edits cannot overwrite discovered state and explicit empty model ranges remain editable', async () => {
-    const { stripReadonlyAccountFields } = await import('../src/common/common_helper.js')
+    const { stripReadonlyAccountFields } = await import('../src/modules/account/account_readonly_fields.js')
     expect(
       stripReadonlyAccountFields({ modelCatalog: 'stale-client-copy', supportedModels: [], allowedModels: [] }),
     ).toEqual({ supportedModels: [], allowedModels: [] })

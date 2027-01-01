@@ -1,4 +1,4 @@
-import { stripReadonlyAccountFields } from '../src/common/common_helper.js'
+import { stripReadonlyAccountFields } from '../src/modules/account/account_readonly_fields.js'
 /**
  * stripReadonlyAccountFields 只读状态字段白名单测试
  *

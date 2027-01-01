@@ -10,8 +10,14 @@ import { config } from '../../../config/config.js'
 import { inputValidator } from '../../common/input_validator.js'
 import { RateLimiterRedis } from 'rate-limiter-flexible'
 import { redis } from '../../infra/redis.js'
+import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { authenticateUser, authenticateUserOrAdmin, requireAdmin } from '../../infra/middleware_auth.js'
 import { quotaCardService } from '../payment/payment_quota_card_service.js'
+import {
+  isRedeemCardFailLocked,
+  recordRedeemCardFail,
+  clearRedeemCardFail,
+} from '../payment/payment_redeem_card_lock_service.js'
 import { asyncRoute } from '../../common/route_handler.js'
 import {
   ok,
@@ -441,6 +447,150 @@ router.get(
   }),
 )
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 额度卡核销相关路由（静态 GET 路径必须位于 /:userId 之前，避免路由遮蔽）
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 核销额度卡（与 /apiStats/api/redeem-card 保持一致的 IP 限流与连续失败锁定）
+router.post(
+  '/redeem-card',
+  authenticateUser,
+  asyncRoute('Redeem failed', async (req) => {
+    const { code, apiKeyId } = parseObjectBody(req.body, '额度卡核销')
+    const clientIP = req.ip || req.connection?.remoteAddress || 'unknown'
+    const hour = new Date().toISOString().slice(0, 13)
+
+    // 防暴力破解：检查失败锁定
+    if (await isRedeemCardFailLocked(clientIP)) {
+      logger.security(`Card redemption locked for IP: ${clientIP}`)
+      throw forbidden('失败次数过多，请1小时后再试')
+    }
+
+    // 防暴力破解：检查 IP 速率限制
+    const ipKey = RedisKeys.redeemCard.ip(clientIP, hour)
+    const ipCount = await redis.client.incr(ipKey)
+    await redis.client.expire(ipKey, TTL.redeemCardWindow)
+    if (ipCount > 10) {
+      logger.security(`Card redemption rate limit for IP: ${clientIP}`)
+      throw tooManyRequests('请求过于频繁，请稍后再试')
+    }
+
+    if (!code) {
+      throw badRequest('Card code is required')
+    }
+
+    if (!apiKeyId) {
+      throw badRequest('API key ID is required')
+    }
+
+    // 验证 API Key 属于当前用户
+    const keyData = await redis.getApiKey(apiKeyId)
+    if (!keyData || Object.keys(keyData).length === 0) {
+      throw notFound('The specified API key does not exist')
+    }
+
+    if (keyData.userId !== req.user.id) {
+      throw forbidden('You can only redeem cards to your own API keys')
+    }
+
+    try {
+      // 执行核销
+      const result = await quotaCardService.redeemCard(code, apiKeyId, req.user.id, req.user.username)
+
+      // 成功时清除失败计数（静默处理，不影响成功响应）
+      clearRedeemCardFail(clientIP).catch((e) => logger.warn('Failed to clear redeem card fail counter:', e))
+
+      logger.success(`User ${req.user.username} redeemed card ${code} to key ${apiKeyId}`)
+
+      return result
+    } catch (error) {
+      // 失败时增加失败计数（静默处理，不影响错误响应）
+      recordRedeemCardFail(clientIP).catch((e) => logger.warn('Failed to record redeem card fail counter:', e))
+
+      logger.warn(`User ${req.user.username} failed to redeem card: ${error?.message || error}`)
+      if (error instanceof HttpError) {
+        throw error
+      }
+      throw badRequest(error?.message || 'Redeem failed')
+    }
+  }),
+)
+
+// 获取用户的核销历史
+router.get(
+  '/redemption-history',
+  authenticateUser,
+  asyncRoute('Failed to get redemption history', async (req) => {
+    const { limit = 50, offset = 0 } = req.query
+
+    return quotaCardService.getRedemptions({
+      userId: req.user.id,
+      limit: parseInt(limit),
+      offset: parseInt(offset),
+    })
+  }),
+)
+
+// 获取用户的额度信息
+router.get(
+  '/quota-info',
+  authenticateUser,
+  asyncRoute('Failed to get quota info', async (req) => {
+    const { apiKeyId } = req.query
+
+    if (!apiKeyId) {
+      throw badRequest('API key ID is required')
+    }
+
+    // 验证 API Key 属于当前用户
+    const keyData = await redis.getApiKey(apiKeyId)
+    if (!keyData || Object.keys(keyData).length === 0) {
+      throw notFound('The specified API key does not exist')
+    }
+
+    if (keyData.userId !== req.user.id) {
+      throw forbidden('You can only view your own API key quota')
+    }
+
+    // 检查是否为聚合 Key
+    if (keyData.isAggregated !== 'true') {
+      return {
+        isAggregated: false,
+        message: 'This is a traditional API key, not using quota system',
+      }
+    }
+
+    // 解析聚合 Key 数据
+    let permissions
+    let serviceQuotaLimits = {}
+    let serviceQuotaUsed = {}
+
+    try {
+      permissions = JSON.parse(keyData.permissions || '[]')
+    } catch (e) {
+      permissions = [keyData.permissions]
+    }
+
+    try {
+      serviceQuotaLimits = JSON.parse(keyData.serviceQuotaLimits || '{}')
+      serviceQuotaUsed = JSON.parse(keyData.serviceQuotaUsed || '{}')
+    } catch (e) {
+      // 解析失败使用默认值
+    }
+
+    return {
+      isAggregated: true,
+      quotaLimit: parseFloat(keyData.quotaLimit || 0),
+      quotaUsed: parseFloat(keyData.quotaUsed || 0),
+      quotaRemaining: parseFloat(keyData.quotaLimit || 0) - parseFloat(keyData.quotaUsed || 0),
+      permissions,
+      serviceQuotaLimits,
+      serviceQuotaUsed,
+      expiresAt: keyData.expiresAt,
+    }
+  }),
+)
+
 // === 管理员用户管理端点 ===
 
 // 获取用户列表（管理员）
@@ -695,124 +845,6 @@ router.get(
     return {
       ldapTest: testResult,
       config: ldapService.getConfigInfo(),
-    }
-  }),
-)
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 额度卡核销相关路由
-// ═══════════════════════════════════════════════════════════════════════════
-
-// 核销额度卡
-router.post(
-  '/redeem-card',
-  authenticateUser,
-  asyncRoute('Redeem failed', async (req) => {
-    const { code, apiKeyId } = parseObjectBody(req.body, '额度卡核销')
-
-    if (!code) {
-      throw badRequest('Card code is required')
-    }
-
-    if (!apiKeyId) {
-      throw badRequest('API key ID is required')
-    }
-
-    // 验证 API Key 属于当前用户
-    const keyData = await redis.getApiKey(apiKeyId)
-    if (!keyData || Object.keys(keyData).length === 0) {
-      throw notFound('The specified API key does not exist')
-    }
-
-    if (keyData.userId !== req.user.id) {
-      throw forbidden('You can only redeem cards to your own API keys')
-    }
-
-    try {
-      // 执行核销
-      const result = await quotaCardService.redeemCard(code, apiKeyId, req.user.id, req.user.username)
-
-      logger.success(`User ${req.user.username} redeemed card ${code} to key ${apiKeyId}`)
-
-      return result
-    } catch (error) {
-      console.error(error)
-      throw badRequest(error.message)
-    }
-  }),
-)
-
-// 获取用户的核销历史
-router.get(
-  '/redemption-history',
-  authenticateUser,
-  asyncRoute('Failed to get redemption history', async (req) => {
-    const { limit = 50, offset = 0 } = req.query
-
-    return quotaCardService.getRedemptions({
-      userId: req.user.id,
-      limit: parseInt(limit),
-      offset: parseInt(offset),
-    })
-  }),
-)
-
-// 获取用户的额度信息
-router.get(
-  '/quota-info',
-  authenticateUser,
-  asyncRoute('Failed to get quota info', async (req) => {
-    const { apiKeyId } = req.query
-
-    if (!apiKeyId) {
-      throw badRequest('API key ID is required')
-    }
-
-    // 验证 API Key 属于当前用户
-    const keyData = await redis.getApiKey(apiKeyId)
-    if (!keyData || Object.keys(keyData).length === 0) {
-      throw notFound('The specified API key does not exist')
-    }
-
-    if (keyData.userId !== req.user.id) {
-      throw forbidden('You can only view your own API key quota')
-    }
-
-    // 检查是否为聚合 Key
-    if (keyData.isAggregated !== 'true') {
-      return {
-        isAggregated: false,
-        message: 'This is a traditional API key, not using quota system',
-      }
-    }
-
-    // 解析聚合 Key 数据
-    let permissions
-    let serviceQuotaLimits = {}
-    let serviceQuotaUsed = {}
-
-    try {
-      permissions = JSON.parse(keyData.permissions || '[]')
-    } catch (e) {
-      permissions = [keyData.permissions]
-    }
-
-    try {
-      serviceQuotaLimits = JSON.parse(keyData.serviceQuotaLimits || '{}')
-      serviceQuotaUsed = JSON.parse(keyData.serviceQuotaUsed || '{}')
-    } catch (e) {
-      // 解析失败使用默认值
-    }
-
-    return {
-      isAggregated: true,
-      quotaLimit: parseFloat(keyData.quotaLimit || 0),
-      quotaUsed: parseFloat(keyData.quotaUsed || 0),
-      quotaRemaining: parseFloat(keyData.quotaLimit || 0) - parseFloat(keyData.quotaUsed || 0),
-      permissions,
-      serviceQuotaLimits,
-      serviceQuotaUsed,
-      expiresAt: keyData.expiresAt,
     }
   }),
 )

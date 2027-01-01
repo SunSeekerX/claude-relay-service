@@ -16,7 +16,7 @@ import { ok, badRequest, notFound, unauthorized, fail, HttpError } from '../../c
 import { logger } from '../../common/logger.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
 import { formatAccountExpiry, mapExpiryField } from './account_expiry_helper.js'
-import { stripReadonlyAccountFields } from '../../common/common_helper.js'
+import { stripReadonlyAccountFields } from './account_readonly_fields.js'
 import { createOpenAITestPayload, extractErrorMessage } from '../../common/test_payload_helper.js'
 import { parseObjectBody } from '../../common/parse_body.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'

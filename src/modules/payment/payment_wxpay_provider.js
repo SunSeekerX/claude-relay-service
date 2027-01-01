@@ -82,15 +82,24 @@ export class WxpayProvider extends BasePaymentProvider {
   }
 
   _decryptResource(rawBody, config) {
-    const body = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody
-    const res = body && body.resource
-    if (!res || !config.apiV3Key) {
+    if (!config || typeof config.apiV3Key !== 'string' || !config.apiV3Key) {
       return null
     }
     const key = Buffer.from(config.apiV3Key, 'utf8')
+    if (key.length !== 32) {
+      return null
+    }
+    const body = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody
+    const res = body && body.resource
+    if (!res || typeof res.nonce !== 'string' || typeof res.ciphertext !== 'string') {
+      return null
+    }
     const nonce = Buffer.from(res.nonce, 'utf8')
     const aad = Buffer.from(res.associated_data || '', 'utf8')
     const ciphertext = Buffer.from(res.ciphertext, 'base64')
+    if (ciphertext.length < 16) {
+      return null
+    }
     const authTag = ciphertext.subarray(ciphertext.length - 16)
     const payload = ciphertext.subarray(0, ciphertext.length - 16)
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce)
@@ -100,11 +109,42 @@ export class WxpayProvider extends BasePaymentProvider {
     return JSON.parse(decrypted.toString('utf8'))
   }
 
+  _mapRefundStatus(status) {
+    if (status === 'SUCCESS') {
+      return 'succeeded'
+    }
+    if (status === 'PROCESSING') {
+      return 'processing'
+    }
+    if (status === 'CLOSED' || status === 'ABNORMAL') {
+      return 'failed'
+    }
+    return ''
+  }
+
   async verifyWebhook(rawBody, headers, config) {
     try {
-      const decrypted = this._decryptResource(rawBody, config)
+      const body = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody
+      const decrypted = this._decryptResource(body, config)
       if (!decrypted) {
         return { success: false }
+      }
+      const isRefundEvent =
+        Boolean(decrypted.refund_status) ||
+        Boolean(body && typeof body.event_type === 'string' && body.event_type.startsWith('REFUND.'))
+      if (isRefundEvent) {
+        const refundStatus = this._mapRefundStatus(decrypted.refund_status)
+        return {
+          eventKind: 'refund',
+          outTradeNo: decrypted.out_trade_no,
+          tradeNo: decrypted.transaction_id || '',
+          refundId: decrypted.refund_id || '',
+          outRefundNo: decrypted.out_refund_no || '',
+          refundAmount: ((decrypted.amount && decrypted.amount.refund) || 0) / 100,
+          refundStatus,
+          message: decrypted.refund_status || '',
+          success: Boolean(refundStatus),
+        }
       }
       return {
         outTradeNo: decrypted.out_trade_no,
@@ -134,7 +174,32 @@ export class WxpayProvider extends BasePaymentProvider {
     }
   }
 
+  async queryRefund(order, config) {
+    const outRefundNo = order.channelOutRefundNo || `RF${order.outTradeNo}`
+    try {
+      const data = await this._request(
+        'GET',
+        `/v3/refund/domestic/refunds/${encodeURIComponent(outRefundNo)}`,
+        null,
+        config,
+      )
+      const refundStatus = this._mapRefundStatus(data && data.status)
+      if (!refundStatus) {
+        return null
+      }
+      return {
+        status: refundStatus,
+        refundId: data.refund_id || '',
+        outRefundNo: data.out_refund_no || outRefundNo,
+        message: data.status || '',
+      }
+    } catch (e) {
+      return null
+    }
+  }
+
   async refund(order, amount, config) {
+    const outRefundNo = `RF${order.outTradeNo}`
     let data
     try {
       data = await this._request(
@@ -142,7 +207,7 @@ export class WxpayProvider extends BasePaymentProvider {
         '/v3/refund/domestic/refunds',
         {
           out_trade_no: order.outTradeNo,
-          out_refund_no: `RF${order.outTradeNo}`,
+          out_refund_no: outRefundNo,
           amount: {
             refund: Math.round(Number(amount) * 100),
             total: Math.round(Number(order.payAmount) * 100),
@@ -164,7 +229,33 @@ export class WxpayProvider extends BasePaymentProvider {
       }
       throw e
     }
-    return { success: ['SUCCESS', 'PROCESSING'].includes(data.status), message: data.status }
+    const refundStatus = this._mapRefundStatus(data && data.status)
+    if (refundStatus === 'succeeded') {
+      return {
+        success: true,
+        refundId: data.refund_id || '',
+        outRefundNo: data.out_refund_no || outRefundNo,
+        message: data.status,
+      }
+    }
+    if (refundStatus === 'processing') {
+      return {
+        success: false,
+        pending: true,
+        refundId: data.refund_id || '',
+        outRefundNo: data.out_refund_no || outRefundNo,
+        message: data.status,
+      }
+    }
+    if (refundStatus === 'failed') {
+      return {
+        success: false,
+        refundId: data.refund_id || '',
+        outRefundNo: data.out_refund_no || outRefundNo,
+        message: data.status,
+      }
+    }
+    throw new Error(`wxpay refund status unknown: ${(data && data.status) || 'empty'}`)
   }
 
   // 微信 V3 要求回调应答 JSON

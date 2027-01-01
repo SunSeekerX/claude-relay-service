@@ -2,7 +2,7 @@ import { expect, describe, test, beforeAll, afterAll } from '@jest/globals'
 import Redis from 'ioredis'
 import express from 'express'
 import request from 'supertest'
-import { randomUUID } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { RedisKeys, TTL, LIMITS } from '../src/infra/redis_key.js'
 import { createOpsBuffer, aggregateHealth } from '../src/modules/relay/relay_ops_metrics.js'
 import { attach } from '../src/infra/redis_relay_ops_store.js'
@@ -339,7 +339,7 @@ suite('isolated local Redis operations', () => {
     redis.client = client
     redis.isConnected = true
     try {
-      const session = randomUUID()
+      const session = randomBytes(32).toString('hex')
       await redis.setSession(session, { username: 'fixture', loginTime: new Date().toISOString() }, 3600)
       const auth = { authorization: `Bearer ${session}` }
       const endpoint = '/admin/relay-ops'

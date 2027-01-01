@@ -167,7 +167,10 @@ const modules = {
     },
   },
   '../src/modules/user/user_message_queue_service.js': { userMessageQueueService: {} },
-  '../src/modules/relay/relay_rate_limit_helper.js': { updateRateLimitCounters: jest.fn() },
+  '../src/modules/relay/relay_rate_limit_helper.js': {
+    updateRateLimitCounters: jest.fn(),
+    applyRateLimitTracking: jest.fn(),
+  },
   '../src/modules/relay/relay_upstream_protocol_guard.js': {
     isNonProtocolUpstreamBody: jest.fn(),
     handleNonProtocolUpstream: jest.fn(),
@@ -182,6 +185,7 @@ const modules = {
   },
   '../src/modules/relay/relay_session_helper.js': {
     sessionHelper: { generateSessionHash: () => 'fixture-session' },
+    generateRequestSessionHash: () => 'fixture-session',
   },
   '../src/modules/relay/translator/relay_translator_interactions.js': {},
 }

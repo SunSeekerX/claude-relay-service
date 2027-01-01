@@ -152,4 +152,14 @@ class SessionHelper {
   }
 }
 
+export const generateRequestSessionHash = (req, { includeAuthorization = false, prefixLength = 10 } = {}) => {
+  const authSource = includeAuthorization
+    ? req.headers['authorization'] || req.headers['x-api-key'] || req.headers['x-goog-api-key']
+    : req.headers['x-api-key'] || req.headers['x-goog-api-key']
+  const sessionData = [req.headers['user-agent'], req.ip, authSource?.substring(0, prefixLength)]
+    .filter(Boolean)
+    .join(':')
+  return crypto.createHash('sha256').update(sessionData).digest('hex')
+}
+
 export const sessionHelper = new SessionHelper()

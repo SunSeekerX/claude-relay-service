@@ -780,6 +780,9 @@ const runOneTurn = async (args) => {
     throw Object.assign(new Error(lease.message), { statusCode: lease.status, code: lease.code })
   }
   try {
+    auth.keyData.groupCostInput = groupPolicy.groupCostInput(
+      args.body, args.turn.inputBytes, reqMeta._crsBillingModel, auth.keyData.serviceRates,
+    )
     await unifiedOpenAIScheduler.assertAccountForWebSocket(
       auth.keyData,
       args.accountId,
@@ -951,6 +954,7 @@ export const createHttpBridgeLanes = ({
       requestedServiceTier: message.response?.service_tier ?? message.service_tier,
     }
     const bytes = Buffer.byteLength(text)
+    turn.inputBytes = bytes
     pendingBytes += bytes
     pendingCount += 1
     const task = lane.queue

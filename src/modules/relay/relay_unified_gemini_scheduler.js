@@ -11,27 +11,27 @@ import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { config as appConfig } from '../../../config/config.js'
 import * as commonHelper from '../../common/common_helper.js'
 import { parseStoredAccountModels } from '../../common/compat_account_models.js'
-const OAUTH_PROVIDER_GEMINI_CLI = 'gemini-cli'
-const OAUTH_PROVIDER_ANTIGRAVITY = 'antigravity'
+import { OAUTH_PROVIDER_GEMINI_CLI, OAUTH_PROVIDER_ANTIGRAVITY } from '../account/account_platform_registry.js'
+import { buildStickyScope, scopeStickySessionHash, StickyScopeTracker } from './relay_sticky_scope.js'
 const KNOWN_OAUTH_PROVIDERS = [OAUTH_PROVIDER_GEMINI_CLI, OAUTH_PROVIDER_ANTIGRAVITY]
 
-const normalizeOauthProvider = (oauthProvider) => {
-  if (!oauthProvider) {
-    return OAUTH_PROVIDER_GEMINI_CLI
-  }
-  return oauthProvider === OAUTH_PROVIDER_ANTIGRAVITY ? OAUTH_PROVIDER_ANTIGRAVITY : OAUTH_PROVIDER_GEMINI_CLI
-}
+const normalizeOauthProvider = (oauthProvider) => geminiAccountService.normalizeOauthProvider(oauthProvider)
 
 class UnifiedGeminiScheduler {
-  _getSessionMappingKey(sessionHash, oauthProvider = null) {
+  constructor() {
+    this._stickyTracker = new StickyScopeTracker()
+  }
+
+  _getSessionMappingKey(sessionHash, oauthProvider = null, scope = null) {
     if (!sessionHash) {
       return null
     }
+    const effectiveHash = scopeStickySessionHash(sessionHash, scope)
     if (!oauthProvider) {
-      return RedisKeys.session.unifiedGeminiMapping(sessionHash)
+      return RedisKeys.session.unifiedGeminiMapping(effectiveHash)
     }
     const normalized = normalizeOauthProvider(oauthProvider)
-    return RedisKeys.session.unifiedGeminiMappingByProvider(normalized, sessionHash)
+    return RedisKeys.session.unifiedGeminiMappingByProvider(normalized, effectiveHash)
   }
 
   // 辅助方法：检查账户是否可调度（兼容字符串和布尔值）
@@ -213,15 +213,53 @@ class UnifiedGeminiScheduler {
         }
       }
 
-      // 如果有会话哈希，检查是否有已映射的账户
+      // 如果有会话哈希，检查是否有已映射的账户（按共享池+API Key命名空间严格隔离，并复验全部策略）
+      const sharedStickyScope = buildStickyScope({ kind: 'shared', apiKeyId: apiKeyData?.id || null })
       if (sessionHash) {
-        const mappedAccount = await this._getSessionMapping(sessionHash, normalizedOauthProvider)
-        if (mappedAccount && !excludedAccountIds?.has(mappedAccount.accountId)) {
-          // 验证映射的账户是否仍然可用
-          const isAvailable = await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType)
+        const mappedAccount = await this._getSessionMapping(sessionHash, normalizedOauthProvider, sharedStickyScope)
+        if (
+          mappedAccount &&
+          !excludedAccountIds?.has(mappedAccount.accountId) &&
+          (!pinnedAccountId || mappedAccount.accountId === pinnedAccountId)
+        ) {
+          // 粘性命中必须复验：allowApiAccounts / 非独占分组成员 / 共享账号类型 / 模型支持 / oauthProvider / 可用性
+          let policyEligible = true
+          if (mappedAccount.accountType === 'gemini-api' && !allowApiAccounts) {
+            policyEligible = false
+          }
+          if (policyEligible) {
+            const exclusiveMemberIds =
+              typeof groupPolicy.collectExclusiveMemberIds === 'function'
+                ? await groupPolicy.collectExclusiveMemberIds(accountGroupService, ['gemini', 'antigravity'])
+                : new Set()
+            if (exclusiveMemberIds.has(mappedAccount.accountId)) {
+              logger.warn(
+                `Blocked shared-pool Gemini sticky hit on exclusive group account ${mappedAccount.accountId} (${mappedAccount.accountType})`,
+              )
+              policyEligible = false
+            }
+          }
+          if (policyEligible) {
+            const mappedRecord =
+              mappedAccount.accountType === 'gemini-api'
+                ? await geminiApiAccountService.getAccount(mappedAccount.accountId)
+                : await geminiAccountService.getAccount(mappedAccount.accountId)
+            const isSharedType = Boolean(
+              mappedRecord && (mappedRecord.accountType === 'shared' || !mappedRecord.accountType),
+            )
+            const providerMatches =
+              mappedAccount.accountType === 'gemini-api' ||
+              !normalizedOauthProvider ||
+              normalizeOauthProvider(mappedRecord?.oauthProvider) === normalizedOauthProvider
+            const modelSupported = Boolean(mappedRecord && this._isGeminiModelSupported(mappedRecord, requestedModel))
+            policyEligible = isSharedType && providerMatches && modelSupported
+          }
+
+          const isAvailable =
+            policyEligible && (await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType))
           if (isAvailable) {
             // 智能会话续期（续期 unified 映射键，按配置）
-            await this._extendSessionMappingTTL(sessionHash, normalizedOauthProvider)
+            await this._extendSessionMappingTTL(sessionHash, normalizedOauthProvider, sharedStickyScope)
             logger.debug(
               `Using sticky session account: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`,
             )
@@ -233,8 +271,10 @@ class UnifiedGeminiScheduler {
             }
             return mappedAccount
           } else {
-            logger.warn(`Mapped account ${mappedAccount.accountId} is no longer available, selecting new account`)
-            await this._deleteSessionMapping(sessionHash)
+            logger.warn(
+              `Mapped account ${mappedAccount.accountId} failed sticky policy/availability check, selecting new account`,
+            )
+            await this._deleteSessionMapping(sessionHash, sharedStickyScope)
           }
         }
       }
@@ -266,13 +306,14 @@ class UnifiedGeminiScheduler {
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]
 
-      // 如果有会话哈希，建立新的映射
+      // 如果有会话哈希，建立新的隔离映射
       if (sessionHash) {
         await this._setSessionMapping(
           sessionHash,
           selectedAccount.accountId,
           selectedAccount.accountType,
           normalizedOauthProvider,
+          sharedStickyScope,
         )
         logger.info(
           `Created new sticky session mapping: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`,
@@ -577,12 +618,13 @@ class UnifiedGeminiScheduler {
   }
 
   // 获取会话映射
-  async _getSessionMapping(sessionHash, oauthProvider = null) {
+  async _getSessionMapping(sessionHash, oauthProvider = null, scope = null) {
     const client = redis.getClientSafe()
-    const key = this._getSessionMappingKey(sessionHash, oauthProvider)
+    const key = this._getSessionMappingKey(sessionHash, oauthProvider, scope)
     const mappingData = key ? await client.get(key) : null
 
     if (mappingData) {
+      this._stickyTracker.track(sessionHash, key)
       try {
         return JSON.parse(mappingData)
       } catch (error) {
@@ -595,34 +637,49 @@ class UnifiedGeminiScheduler {
   }
 
   // 设置会话映射
-  async _setSessionMapping(sessionHash, accountId, accountType, oauthProvider = null) {
+  async _setSessionMapping(sessionHash, accountId, accountType, oauthProvider = null, scope = null) {
     const client = redis.getClientSafe()
     const mappingData = JSON.stringify({ accountId, accountType })
     // 依据配置设置TTL（小时）
     const ttlSeconds = Math.max(1, Math.floor(TTL.stickySession()))
-    const key = this._getSessionMappingKey(sessionHash, oauthProvider)
+    const key = this._getSessionMappingKey(sessionHash, oauthProvider, scope)
     if (!key) {
       return
     }
     await client.setex(key, ttlSeconds, mappingData)
+    this._stickyTracker.track(sessionHash, key)
   }
 
   // 删除会话映射
-  async _deleteSessionMapping(sessionHash) {
+  async _deleteSessionMapping(sessionHash, scope = null) {
     const client = redis.getClientSafe()
     if (!sessionHash) {
       return
     }
 
-    const keys = [this._getSessionMappingKey(sessionHash)]
-    for (const provider of KNOWN_OAUTH_PROVIDERS) {
-      keys.push(this._getSessionMappingKey(sessionHash, provider))
+    const keys = new Set()
+    if (scope) {
+      keys.add(this._getSessionMappingKey(sessionHash, null, scope))
+      for (const provider of KNOWN_OAUTH_PROVIDERS) {
+        keys.add(this._getSessionMappingKey(sessionHash, provider, scope))
+      }
+    } else {
+      keys.add(this._getSessionMappingKey(sessionHash))
+      for (const provider of KNOWN_OAUTH_PROVIDERS) {
+        keys.add(this._getSessionMappingKey(sessionHash, provider))
+      }
+      for (const trackedKey of this._stickyTracker.consumeKeys(sessionHash)) {
+        keys.add(trackedKey)
+      }
     }
-    await client.del(keys.filter(Boolean))
+    const validKeys = [...keys].filter(Boolean)
+    if (validKeys.length > 0) {
+      await client.del(validKeys)
+    }
   }
 
   // 续期统一调度会话映射TTL（针对 unified_gemini_session_mapping:* 键），遵循会话配置
-  async _extendSessionMappingTTL(sessionHash, oauthProvider = null) {
+  async _extendSessionMappingTTL(sessionHash, oauthProvider = null, scope = null) {
     try {
       const ttlHours = appConfig.session.stickyTtlHours
       const { renewalThresholdMinutes } = appConfig.session
@@ -631,7 +688,7 @@ class UnifiedGeminiScheduler {
       }
 
       const client = redis.getClientSafe()
-      const key = this._getSessionMappingKey(sessionHash, oauthProvider)
+      const key = this._getSessionMappingKey(sessionHash, oauthProvider, scope)
       if (!key) {
         return false
       }
@@ -789,28 +846,37 @@ class UnifiedGeminiScheduler {
       const admission = await groupPolicy.assertGroupRequestAllowed(group, { requestedModel, holdTarget })
       holdGuard.bindFromResult(admission)
 
-      // 如果有会话哈希，检查是否有已映射的账户
+      // 如果有会话哈希，检查是否有已映射的账户（按分组+API Key命名空间隔离，并复验全部策略）
+      const groupStickyScope = buildStickyScope({ kind: 'group', groupId, apiKeyId: holdTarget?.id || null })
+      const stickyProvider = routeOptions.oauthProvider || null
       if (sessionHash) {
-        const mappedAccount = await this._getSessionMapping(sessionHash)
-        if (mappedAccount && !routeOptions.excludedAccountIds?.has(mappedAccount.accountId)) {
+        const mappedAccount = await this._getSessionMapping(sessionHash, stickyProvider, groupStickyScope)
+        if (
+          mappedAccount &&
+          !routeOptions.excludedAccountIds?.has(mappedAccount.accountId) &&
+          (!routeOptions.pinnedAccountId || mappedAccount.accountId === routeOptions.pinnedAccountId)
+        ) {
           // 验证映射的账户是否属于这个分组
           const memberIds = await accountGroupService.getGroupMembers(groupId)
           if (memberIds.includes(mappedAccount.accountId)) {
-            let routeEligible = true
-            if (restrictProvider) {
-              const mapped =
-                mappedAccount.accountType === 'gemini-api'
-                  ? await geminiApiAccountService.getAccount(mappedAccount.accountId)
-                  : await geminiAccountService.getAccount(mappedAccount.accountId)
-              routeEligible =
-                routeMemberAllowed(mapped, mappedAccount.accountType) &&
-                this._isGeminiModelSupported(mapped, requestedModel)
-            }
+            const mapped =
+              mappedAccount.accountType === 'gemini-api'
+                ? await geminiApiAccountService.getAccount(mappedAccount.accountId)
+                : await geminiAccountService.getAccount(mappedAccount.accountId)
+            const providerEligible = restrictProvider
+              ? routeMemberAllowed(mapped, mappedAccount.accountType)
+              : (mappedAccount.accountType !== 'gemini-api' || routeOptions.allowApiAccounts !== false) &&
+                (!stickyProvider ||
+                  mappedAccount.accountType === 'gemini-api' ||
+                  normalizeOauthProvider(mapped?.oauthProvider) === normalizeOauthProvider(stickyProvider))
+            const routeEligible = Boolean(
+              mapped && providerEligible && this._isGeminiModelSupported(mapped, requestedModel),
+            )
             const isAvailable =
               routeEligible && (await this._isAccountAvailable(mappedAccount.accountId, mappedAccount.accountType))
             if (isAvailable) {
               // 智能会话续期（续期 unified 映射键，按配置）
-              await this._extendSessionMappingTTL(sessionHash)
+              await this._extendSessionMappingTTL(sessionHash, stickyProvider, groupStickyScope)
               logger.debug(
                 `Using sticky session account from group: ${mappedAccount.accountId} (${mappedAccount.accountType}) for session ${sessionHash}`,
               )
@@ -824,7 +890,7 @@ class UnifiedGeminiScheduler {
             }
           }
           // 如果映射的账户不可用或不在分组中，删除映射
-          await this._deleteSessionMapping(sessionHash)
+          await this._deleteSessionMapping(sessionHash, groupStickyScope)
         }
       }
 
@@ -888,9 +954,15 @@ class UnifiedGeminiScheduler {
       // 选择第一个账户
       const selectedAccount = sortedAccounts[0]
 
-      // 如果有会话哈希，建立新的映射
+      // 如果有会话哈希，建立新的分组隔离映射
       if (sessionHash) {
-        await this._setSessionMapping(sessionHash, selectedAccount.accountId, selectedAccount.accountType)
+        await this._setSessionMapping(
+          sessionHash,
+          selectedAccount.accountId,
+          selectedAccount.accountType,
+          stickyProvider,
+          groupStickyScope,
+        )
         logger.info(
           `Created new sticky session mapping in group: ${selectedAccount.name} (${selectedAccount.accountId}, ${selectedAccount.accountType}) for session ${sessionHash}`,
         )

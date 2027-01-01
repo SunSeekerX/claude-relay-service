@@ -272,7 +272,8 @@ async function createInitialAdmin() {
       updatedAt: new Date().toISOString(),
     }
 
-    await redis.setSession('admin_credentials', credentials, 0) // 永不过期
+    await redis.setAdminCredentials(credentials)
+    await redis.clearAllAdminSessions()
 
     spinner.succeed('管理员账户创建成功')
     console.log(styles.success(`用户名: ${adminData.username}`))

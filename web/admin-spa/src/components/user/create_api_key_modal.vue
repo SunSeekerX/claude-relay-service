@@ -179,8 +179,7 @@ const handleSubmit = async (closeAfter = false) => {
     }
   } catch (err) {
     console.error('Create API key error:', err)
-    error.value =
-      err.response?.data?.msg || err.response?.data?.message || err.message || '创建 API Key 失败'
+    error.value = msgOf(err.data, err.message || '创建 API Key 失败')
   } finally {
     loading.value = false
   }

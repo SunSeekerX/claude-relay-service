@@ -110,7 +110,7 @@ const handleSubmit = async (closeAfter = false) => {
     }
   } catch (err) {
     console.error('Update user role error:', err)
-    error.value = err.response?.data?.message || err.message || '修改用户角色失败'
+    error.value = err.message || '修改用户角色失败'
   } finally {
     loading.value = false
   }

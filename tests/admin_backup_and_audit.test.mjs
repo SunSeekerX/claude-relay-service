@@ -615,7 +615,7 @@ describe('数据备份、脱敏安全与全站审计回归验证 (#6 #7 #8 #9 #1
   })
 
   test('#7 审计日志保存 Webhook/SMTP/Bark/Telegram 配置时不落盘任何明文凭据', async () => {
-    const adminToken = 'a'.repeat(40)
+    const adminToken = 'a'.repeat(64)
     await fakeClient.hset(RedisKeys.session.admin(adminToken), {
       username: 'ssx',
       loginTime: new Date().toISOString(),
@@ -1099,7 +1099,7 @@ describe('数据备份、脱敏安全与全站审计回归验证 (#6 #7 #8 #9 #1
 
   test('#20 /users 管理员写操作全部进入全站审计且含前值快照，普通用户自助请求不误录', async () => {
     // 预置管理员会话、目标用户、普通用户会话
-    const adminToken = 'c'.repeat(40)
+    const adminToken = 'c'.repeat(64)
     await fakeClient.hset(RedisKeys.session.admin(adminToken), {
       username: 'ssx-admin',
       loginTime: new Date().toISOString(),
@@ -1209,5 +1209,66 @@ describe('数据备份、脱敏安全与全站审计回归验证 (#6 #7 #8 #9 #1
     assert.equal(disableLog.action, 'users_disable_keys')
     assert.equal(disableLog.detail.before.username, 'alice')
     assert.equal(disableLog.detail.before.role, 'admin')
+  })
+
+  test('#21 /users 静态路径 /redemption-history 与 /quota-info 不被 /:userId 遮蔽，且 /redeem-card 具备 IP 限流与失败锁定', async () => {
+    const regularToken = 'd'.repeat(64)
+    const regularUser = {
+      id: 'u-redeem-01',
+      username: 'redeemer',
+      email: 'redeemer@example.com',
+      displayName: 'Redeemer',
+      role: 'user',
+      isActive: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }
+    await fakeClient.set(RedisKeys.user.byId(regularUser.id), JSON.stringify(regularUser))
+    await fakeClient.set(
+      RedisKeys.user.session(regularToken),
+      JSON.stringify({
+        userId: regularUser.id,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+    )
+    const apiKeyId = 'key-redeem-own-01'
+    await fakeClient.hset(RedisKeys.apiKey.byId(apiKeyId), {
+      id: apiKeyId,
+      userId: regularUser.id,
+      name: 'Own Key',
+      isActive: 'true',
+      isAggregated: 'false',
+    })
+
+    const app = express()
+    app.use(express.json())
+    app.use('/users', userRoutes)
+
+    // 1. 静态 GET 路由不再被 /:userId (requireAdmin) 拦截返回 403
+    const historyRes = await supertest(app)
+      .get('/users/redemption-history')
+      .set('x-user-token', regularToken)
+    assert.equal(historyRes.status, 200)
+
+    const quotaRes = await supertest(app)
+      .get(`/users/quota-info?apiKeyId=${apiKeyId}`)
+      .set('x-user-token', regularToken)
+    assert.equal(quotaRes.status, 200)
+    assert.equal(quotaRes.body.data.isAggregated, false)
+
+    // 2. POST /users/redeem-card 连续失败 5 次触发 IP 锁定（返回 403）
+    for (let i = 0; i < 5; i += 1) {
+      const failRes = await supertest(app)
+        .post('/users/redeem-card')
+        .set('x-user-token', regularToken)
+        .send({ code: `INVALID-CODE-${i}`, apiKeyId })
+      assert.equal(failRes.status, 400)
+    }
+    const lockedRes = await supertest(app)
+      .post('/users/redeem-card')
+      .set('x-user-token', regularToken)
+      .send({ code: 'INVALID-CODE-6', apiKeyId })
+    assert.equal(lockedRes.status, 403)
   })
 })

@@ -297,6 +297,11 @@ import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
 import { registerModalEscape } from '@/libs/modal_escape'
 import { formatLocalDateTime } from '@/libs/time'
 import { copyText as copyToClipboard, showToast } from '@/libs/tools'
+import {
+  ERROR_TYPE_LABELS,
+  REASON_LABELS,
+  formatStructuredText as formatBody
+} from './account_error_history_constants'
 
 const props = defineProps({
   show: Boolean,
@@ -483,17 +488,6 @@ const itemKey = (item, idx) => `${item.time || ''}-${item.status || ''}-${idx}`
 
 const formatTime = (time) => formatLocalDateTime(time) || '-'
 
-const formatBody = (body) => {
-  if (typeof body === 'string') {
-    try {
-      return JSON.stringify(JSON.parse(body), null, 2)
-    } catch {
-      return body
-    }
-  }
-  return JSON.stringify(body, null, 2)
-}
-
 const shortUrl = (url) => {
   if (!url) return ''
   return url.length > 60 ? `${url.slice(0, 60)}…` : url
@@ -503,24 +497,6 @@ const shortText = (text) => {
   if (!text) return ''
   const normalized = String(text).replace(/\s+/g, ' ').trim()
   return normalized.length > 120 ? `${normalized.slice(0, 120)}…` : normalized
-}
-
-const ERROR_TYPE_LABELS = {
-  rate_limit: '限流',
-  auth_error: '鉴权失败',
-  overload: '过载',
-  service_unavailable: '服务不可用',
-  server_error: '上游 5xx',
-  timeout: '超时',
-  token_refresh_failed: 'Token 刷新失败',
-  unknown: '未知'
-}
-
-const REASON_LABELS = {
-  auto_protection_disabled_rate_limit: '自动防护已关 · 上游限流（仅记历史）',
-  auto_protection_disabled_unauthorized: '自动防护已关 · 上游鉴权失败（仅记历史）',
-  account_auto_protection_disabled: '自动防护已关 · 跳过暂停（仍记历史）',
-  token_refresh_failed: 'Token 刷新失败'
 }
 
 const errorTypeLabel = (type) => ERROR_TYPE_LABELS[type] || type || '-'

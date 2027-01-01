@@ -5,8 +5,8 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 import fs from 'node:fs'
 import { redis } from '../../infra/redis.js'
+import { isValidAdminSessionToken } from '../../infra/redis_session_store.js'
 import { logger } from '../../common/logger.js'
-import { RedisKeys } from '../../infra/redis_key.js'
 import { asyncRoute } from '../../common/route_handler.js'
 import { ok, badRequest, unauthorized } from '../../common/http_result.js'
 import { parseObjectBody } from '../../common/parse_body.js'
@@ -39,8 +39,8 @@ router.post(
       throw badRequest('请输入用户名和密码')
     }
 
-    // 从Redis获取管理员信息
-    let adminData = await redis.getSession('admin_credentials')
+    // 从Redis获取管理员信息（独立 admin:credentials 键，兼容迁移旧键）
+    let adminData = await redis.getAdminCredentials()
 
     // 如果Redis中没有管理员凭据，尝试从init.json重新加载
     // DEC_20260902_171157 模块迁到 src/modules/admin 后回退路径要三级到仓库根 data/
@@ -61,8 +61,8 @@ router.post(
             updatedAt: initData.updatedAt || null,
           }
 
-          // 重新存储到Redis，不设置过期时间
-          await redis.getClient().hset(RedisKeys.session.adminCredentials, adminData)
+          // 重新存储到Redis独立凭据键，不设置过期时间
+          await redis.setAdminCredentials(adminData)
 
           logger.info('Admin credentials reloaded from init.json')
         } catch (error) {
@@ -116,9 +116,13 @@ router.post(
 router.post(
   '/auth/logout',
   asyncRoute('Logout error', async (req) => {
-    const token = req.headers['authorization']?.replace('Bearer ', '') || req.cookies?.adminToken
+    const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '') || req.cookies?.adminToken
 
     if (token) {
+      if (!isValidAdminSessionToken(token)) {
+        logger.security(`Rejected logout with invalid admin session token format from ${req.ip || 'unknown'}`)
+        throw badRequest('会话令牌格式无效')
+      }
       await redis.deleteSession(token)
       logger.success('Admin logout successful')
     }
@@ -131,9 +135,9 @@ router.post(
 router.post(
   '/auth/change-password',
   asyncRoute('Change password error', async (req) => {
-    const token = req.headers['authorization']?.replace('Bearer ', '') || req.cookies?.adminToken
+    const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '') || req.cookies?.adminToken
 
-    if (!token) {
+    if (!token || !isValidAdminSessionToken(token)) {
       throw unauthorized('请先登录')
     }
 
@@ -154,8 +158,8 @@ router.post(
     await assertAdminSessionActive(token, sessionData)
 
     // 获取当前管理员信息
-    const adminData = await redis.getSession('admin_credentials')
-    if (!adminData) {
+    const adminData = await redis.getAdminCredentials()
+    if (!adminData || !adminData.passwordHash) {
       throw new Error('Administrator credentials not found')
     }
 
@@ -186,7 +190,7 @@ router.post(
       // 先写入文件（如果失败则不会影响 Redis）
       fs.writeFileSync(initFilePath, JSON.stringify(initData, null, 2))
 
-      // 文件写入成功后，更新 Redis 缓存
+      // 文件写入成功后，更新 Redis 缓存（独立无 TTL 键）
       const saltRounds = 10
       const newPasswordHash = await bcrypt.hash(newPassword, saltRounds)
 
@@ -198,14 +202,17 @@ router.post(
         updatedAt: new Date().toISOString(),
       }
 
-      await redis.setSession('admin_credentials', updatedAdminData)
+      await redis.setAdminCredentials(updatedAdminData)
     } catch (fileError) {
       logger.error('Failed to update init.json:', fileError)
       throw new Error('Failed to update configuration file', { cause: fileError })
     }
 
-    // 清除当前会话（强制用户重新登录）
+    // 清除当前会话及全部旧的管理员 session:* 会话（强制所有终端重新登录）
     await redis.deleteSession(token)
+    if (typeof redis.clearAllAdminSessions === 'function') {
+      await redis.clearAllAdminSessions()
+    }
 
     logger.success(`Admin password changed successfully for user: ${updatedUsername}`)
 
@@ -226,9 +233,9 @@ router.post(
 router.get(
   '/auth/user',
   asyncRoute('Get user info error', async (req) => {
-    const token = req.headers['authorization']?.replace('Bearer ', '') || req.cookies?.adminToken
+    const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '') || req.cookies?.adminToken
 
-    if (!token) {
+    if (!token || !isValidAdminSessionToken(token)) {
       throw unauthorized('请先登录')
     }
 
@@ -238,8 +245,8 @@ router.get(
     await assertAdminSessionActive(token, sessionData)
 
     // 获取管理员信息
-    const adminData = await redis.getSession('admin_credentials')
-    if (!adminData) {
+    const adminData = await redis.getAdminCredentials()
+    if (!adminData || !adminData.username) {
       throw new Error('Administrator credentials not found')
     }
 
@@ -257,9 +264,9 @@ router.get(
 router.post(
   '/auth/refresh',
   asyncRoute('Token refresh error', async (req) => {
-    const token = req.headers['authorization']?.replace('Bearer ', '') || req.cookies?.adminToken
+    const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '') || req.cookies?.adminToken
 
-    if (!token) {
+    if (!token || !isValidAdminSessionToken(token)) {
       throw unauthorized('请先登录')
     }
 

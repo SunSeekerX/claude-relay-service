@@ -242,50 +242,35 @@ export const filterForClaude = (headers) => {
   return filtered
 }
 
-/**
- * 为 Gemini API 过滤请求 headers
- */
-export const filterForGemini = (headers) => {
-  const skipHeaders = new Set([
-    'host',
-    'content-length',
-    'connection',
-    ...credentialStripHeaders,
-    ...cdnHeaders,
-    ...hopByHopHeaders,
-  ])
+const defaultBlacklistSkipHeaders = new Set([
+  'host',
+  'content-length',
+  'connection',
+  ...credentialStripHeaders,
+  ...cdnHeaders,
+  ...hopByHopHeaders,
+])
 
+const filterBlacklistRequestHeaders = (headers) => {
   const filtered = {}
   for (const [key, value] of Object.entries(toHeaderMap(headers))) {
-    if (!skipHeaders.has(key.toLowerCase())) {
+    if (!defaultBlacklistSkipHeaders.has(key.toLowerCase())) {
       filtered[key] = value
     }
   }
   return filtered
 }
+
+/**
+ * 为 Gemini API 过滤请求 headers
+ */
+export const filterForGemini = (headers) => filterBlacklistRequestHeaders(headers)
 
 /**
  * 为 Grok / xAI 过滤请求 headers
  * 黑名单 + 确保官方关键头可透传（与 xaiHelper 注入互补）
  */
-export const filterForGrok = (headers) => {
-  const skipHeaders = new Set([
-    'host',
-    'content-length',
-    'connection',
-    ...credentialStripHeaders,
-    ...cdnHeaders,
-    ...hopByHopHeaders,
-  ])
-
-  const filtered = {}
-  for (const [key, value] of Object.entries(toHeaderMap(headers))) {
-    if (!skipHeaders.has(key.toLowerCase())) {
-      filtered[key] = value
-    }
-  }
-  return filtered
-}
+export const filterForGrok = (headers) => filterBlacklistRequestHeaders(headers)
 
 /**
  * 响应侧剥离：hop-by-hop + 网关指纹

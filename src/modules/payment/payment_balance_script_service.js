@@ -113,6 +113,7 @@ class BalanceScriptService {
       method: (request.method || 'GET').toUpperCase(),
       headers: request.headers || {},
       timeout: timeoutMs,
+      maxRedirects: 0,
     }
 
     if (request.params) {

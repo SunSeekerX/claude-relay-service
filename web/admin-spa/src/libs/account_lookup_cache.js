@@ -1,7 +1,7 @@
 import * as httpApis from '@/libs/http_apis'
 import { isOk } from '@/libs/http_envelope'
 
-// API Keys 页面关联账号查找缓存（60s TTL + 并发去重），避免切换路由时反复并发 9 个接口
+// API Keys 页面关联账号查找缓存（60s TTL + 并发去重），避免切换路由时反复并发 10 个接口
 const ACCOUNT_LOOKUP_TTL_MS = 60 * 1000
 
 let cachedSnapshot = null
@@ -18,6 +18,7 @@ const fetchAccountLookupSnapshot = async () => {
     openaiResponsesData,
     bedrockData,
     droidData,
+    grokData,
     groupsData
   ] = await Promise.all([
     httpApis.getClaudeAccountsApi(),
@@ -28,6 +29,7 @@ const fetchAccountLookupSnapshot = async () => {
     httpApis.getOpenAIResponsesAccountsApi(),
     httpApis.getBedrockAccountsApi(),
     httpApis.getDroidAccountsApi(),
+    httpApis.getGrokAccountsApi(),
     httpApis.getAccountGroupsApi()
   ])
 
@@ -74,6 +76,7 @@ const fetchAccountLookupSnapshot = async () => {
   const openai = isOk(openaiData)
     ? (openaiData.data || []).map((account) => ({
         ...account,
+        platform: 'openai',
         isDedicated: account.accountType === 'dedicated'
       }))
     : []
@@ -81,6 +84,7 @@ const fetchAccountLookupSnapshot = async () => {
   const openaiResponses = isOk(openaiResponsesData)
     ? (openaiResponsesData.data || []).map((account) => ({
         ...account,
+        platform: 'openai-responses',
         isDedicated: account.accountType === 'dedicated'
       }))
     : []
@@ -100,6 +104,14 @@ const fetchAccountLookupSnapshot = async () => {
       }))
     : []
 
+  const grok = isOk(grokData)
+    ? (grokData.data || []).map((account) => ({
+        ...account,
+        platform: 'grok',
+        isDedicated: account.accountType === 'dedicated'
+      }))
+    : []
+
   const allGroups = isOk(groupsData) ? groupsData.data || [] : []
 
   return {
@@ -110,10 +122,53 @@ const fetchAccountLookupSnapshot = async () => {
     openaiResponses,
     bedrock,
     droid,
+    grok,
     claudeGroups: allGroups.filter((g) => g.platform === 'claude'),
-    geminiGroups: allGroups.filter((g) => g.platform === 'gemini'),
+    geminiGroups: allGroups.filter(
+      (g) => g.platform === 'gemini' || g.platform === 'antigravity'
+    ),
     openaiGroups: allGroups.filter((g) => g.platform === 'openai'),
-    droidGroups: allGroups.filter((g) => g.platform === 'droid')
+    droidGroups: allGroups.filter((g) => g.platform === 'droid'),
+    grokGroups: allGroups.filter((g) => g.platform === 'grok')
+  }
+}
+
+// 归一化弹窗账号快照（合并 openai + openaiResponses 到 openai 供 AccountSelector 使用）
+export const normalizeModalAccountsSnapshot = (source = {}) => {
+  const gemini = (source.gemini || []).map((account) => ({
+    ...account,
+    platform: account.platform || 'gemini'
+  }))
+
+  const openai = [
+    ...(source.openai || []).map((account) => ({
+      ...account,
+      platform: account.platform || 'openai'
+    })),
+    ...(source.openaiResponses || []).map((account) => ({
+      ...account,
+      platform: account.platform || 'openai-responses'
+    }))
+  ]
+
+  return {
+    claude: source.claude || [],
+    gemini,
+    openai,
+    bedrock: source.bedrock || [],
+    droid: (source.droid || []).map((account) => ({
+      ...account,
+      platform: account.platform || 'droid'
+    })),
+    grok: (source.grok || []).map((account) => ({
+      ...account,
+      platform: account.platform || 'grok'
+    })),
+    claudeGroups: source.claudeGroups || [],
+    geminiGroups: source.geminiGroups || [],
+    openaiGroups: source.openaiGroups || [],
+    droidGroups: source.droidGroups || [],
+    grokGroups: source.grokGroups || []
   }
 }
 

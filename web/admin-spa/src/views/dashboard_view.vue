@@ -802,7 +802,7 @@ import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
 import { useDashboardStore } from '@/stores/dashboard'
 import { useThemeStore } from '@/stores/theme'
 import { PLATFORM_ICONS } from '@/libs/platform_icons'
-import { formatNumber, showToast } from '@/libs/tools'
+import { formatDetailedCost, formatNumber, showToast } from '@/libs/tools'
 import { formatLocalDateTime } from '@/libs/time'
 import { isOk, msgOf } from '@/libs/http_envelope'
 import { getBalanceSummaryApi } from '@/libs/http_apis'
@@ -955,12 +955,6 @@ const refreshCountdown = ref(0)
 const countdownTimer = ref(null)
 const isRefreshing = ref(false)
 
-// 计算倒计时显示
-// const refreshCountdownDisplay = computed(() => {
-// if (!autoRefreshEnabled.value || refreshCountdown.value <= 0) return ''
-// return `${refreshCountdown.value}秒后刷新`
-// })
-
 // 图表颜色配置（根据主题动态调整）
 const chartColors = computed(() => ({
   text: themeStore.currentColors.textSecondary,
@@ -968,21 +962,11 @@ const chartColors = computed(() => ({
   legend: themeStore.currentColors.textSecondary
 }))
 
-function formatCostValue(cost) {
-  if (!Number.isFinite(cost)) {
-    return '$0.000000'
-  }
-  if (cost >= 1) {
-    return `$${cost.toFixed(2)}`
-  }
-  if (cost >= 0.01) {
-    return `$${cost.toFixed(3)}`
-  }
-  return `$${cost.toFixed(6)}`
-}
+const formatCostValue = (cost) =>
+  formatDetailedCost(cost, { midThreshold: 0.01, midDecimals: 3 })
 
 // 计算百分比
-function calculatePercentage(value, stats) {
+const calculatePercentage = (value, stats) => {
   if (!stats || stats.length === 0) return 0
   const total = stats.reduce((sum, stat) => sum + stat.allTokens, 0)
   if (total === 0) return 0
@@ -990,7 +974,7 @@ function calculatePercentage(value, stats) {
 }
 
 // 创建模型使用饼图
-function createModelUsageChart() {
+const createModelUsageChart = () => {
   if (!modelUsageChart.value) return
 
   if (modelUsageChartInstance) {
@@ -1056,7 +1040,7 @@ function createModelUsageChart() {
 }
 
 // 创建使用趋势图
-function createUsageTrendChart() {
+const createUsageTrendChart = () => {
   if (!usageTrendChart.value) return
 
   if (usageTrendChartInstance) {
@@ -1293,7 +1277,7 @@ function createUsageTrendChart() {
 }
 
 // 创建API Keys使用趋势图
-function createApiKeysUsageTrendChart() {
+const createApiKeysUsageTrendChart = () => {
   if (!apiKeysUsageTrendChart.value) return
 
   if (apiKeysUsageTrendChartInstance) {
@@ -1495,13 +1479,13 @@ const onApiKeysTrendMetricChange = async (metric) => {
 }
 
 // 更新API Keys使用趋势图
-async function updateApiKeysUsageTrendChart() {
+const updateApiKeysUsageTrendChart = async () => {
   await loadApiKeysTrend(apiKeysTrendMetric.value)
   await nextTick()
   createApiKeysUsageTrendChart()
 }
 
-function createAccountUsageTrendChart() {
+const createAccountUsageTrendChart = () => {
   if (!accountUsageTrendChart.value) return
 
   if (accountUsageTrendChartInstance) {
@@ -1670,7 +1654,7 @@ function createAccountUsageTrendChart() {
   })
 }
 
-async function handleAccountUsageGroupChange(group) {
+const handleAccountUsageGroupChange = async (group) => {
   if (accountUsageGroup.value === group || accountTrendUpdating.value) {
     return
   }
@@ -1702,7 +1686,7 @@ watch(accountUsageTrendData, () => {
 })
 
 // 刷新所有数据
-async function refreshAllData() {
+const refreshAllData = async () => {
   if (isRefreshing.value) return
 
   isRefreshing.value = true
@@ -1717,7 +1701,7 @@ async function refreshAllData() {
 }
 
 // 启动自动刷新
-function startAutoRefresh() {
+const startAutoRefresh = () => {
   if (!autoRefreshEnabled.value) return
 
   // 重置倒计时
@@ -1750,7 +1734,7 @@ function startAutoRefresh() {
 }
 
 // 停止自动刷新
-function stopAutoRefresh() {
+const stopAutoRefresh = () => {
   if (countdownTimer.value) {
     clearInterval(countdownTimer.value)
     countdownTimer.value = null
@@ -1761,16 +1745,6 @@ function stopAutoRefresh() {
   }
   refreshCountdown.value = 0
 }
-
-// 切换自动刷新
-// function toggleAutoRefresh() {
-// autoRefreshEnabled.value = !autoRefreshEnabled.value
-// if (autoRefreshEnabled.value) {
-// startAutoRefresh()
-// } else {
-// stopAutoRefresh()
-// }
-// }
 
 // 监听自动刷新状态变化
 watch(autoRefreshEnabled, (newVal) => {
@@ -1830,17 +1804,6 @@ onUnmounted(() => {
 /* 日期选择器基本样式调整 - 让Element Plus官方暗黑模式生效 */
 .custom-date-picker {
   font-size: 14px;
-}
-
-/* 旋转动画 */
-@keyframes spin {
-  from {
-    transform: rotate(0deg);
-  }
-
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 .animate-spin {

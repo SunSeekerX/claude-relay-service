@@ -277,7 +277,7 @@ import LimitProgressBar from './limit_progress_bar.vue'
 import WindowCountdown from './window_countdown.vue'
 import { registerModalEscape } from '@/libs/modal_escape'
 
-import { formatCost, formatNumber } from '@/libs/tools'
+import { formatCost, formatNumber, formatTokenCount } from '@/libs/tools'
 
 const props = defineProps({
   show: {
@@ -391,16 +391,6 @@ const opusUsagePercentage = computed(() => {
   if (!weeklyOpusCostLimit.value || weeklyOpusCostLimit.value === 0) return 0
   return (weeklyOpusCost.value / weeklyOpusCostLimit.value) * 100
 })
-
-// 格式化Token数量（使用K/M单位）
-const formatTokenCount = (count) => {
-  if (count >= 1000000) {
-    return (count / 1000000).toFixed(1) + 'M'
-  } else if (count >= 1000) {
-    return (count / 1000).toFixed(1) + 'K'
-  }
-  return String(count || 0)
-}
 
 const formatPercent = (value) => {
   const num = Number(value || 0)

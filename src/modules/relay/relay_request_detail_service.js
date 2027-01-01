@@ -3,16 +3,11 @@ import { isUnmeteredStreamFailure } from '../../common/http_request_stats.js'
 import { logger } from '../../common/logger.js'
 import { normalizeRequestTimings } from '../../common/request_timing.js'
 import { claudeRelayConfigService } from './relay_claude_relay_config_service.js'
-import { claudeAccountService } from '../account/account_claude_service.js'
-import { claudeConsoleAccountService } from '../account/account_claude_console_service.js'
-import { ccrAccountService } from '../account/account_ccr_service.js'
-import * as geminiAccountService from '../account/account_gemini_service.js'
-import { geminiApiAccountService } from '../account/account_gemini_api_service.js'
-import * as openaiAccountService from '../account/account_openai_service.js'
-import { openaiResponsesAccountService } from '../account/account_openai_responses_service.js'
-import * as azureOpenaiAccountService from '../account/account_azure_openai_service.js'
-import { droidAccountService } from '../account/account_droid_service.js'
-import { bedrockAccountService } from '../account/account_bedrock_service.js'
+import {
+  ACCOUNT_TYPE_NAMES,
+  getAccountTypeName,
+  resolveAccountByPlatform,
+} from '../account/account_platform_registry.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { parseDateTimeQuery } from '../../common/date_time.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
@@ -26,33 +21,7 @@ const REQUEST_DETAIL_SCAN_BATCH_SIZE = 200
 const MAX_REQUEST_DETAIL_SNAPSHOT_POINTERS = 25000
 const MAX_REQUEST_DETAIL_SNAPSHOT_BYTES = 2 * 1024 * 1024
 
-const accountTypeNames = {
-  claude: 'Claude官方',
-  'claude-official': 'Claude官方',
-  'claude-console': 'Claude Console',
-  ccr: 'Claude Console Relay',
-  openai: 'OpenAI',
-  'openai-responses': 'OpenAI Responses',
-  'azure-openai': 'Azure OpenAI',
-  gemini: 'Gemini',
-  'gemini-api': 'Gemini API',
-  droid: 'Droid',
-  bedrock: 'AWS Bedrock',
-  unknown: '未知渠道',
-}
-
-const accountServices = {
-  claude: claudeAccountService,
-  'claude-console': claudeConsoleAccountService,
-  ccr: ccrAccountService,
-  openai: openaiAccountService,
-  'openai-responses': openaiResponsesAccountService,
-  'azure-openai': azureOpenaiAccountService,
-  gemini: geminiAccountService,
-  'gemini-api': geminiApiAccountService,
-  droid: droidAccountService,
-  bedrock: bedrockAccountService,
-}
+const accountTypeNames = ACCOUNT_TYPE_NAMES
 
 const clampRetentionHours = (value) => {
   const parsed = Number.parseInt(value, 10)
@@ -1008,40 +977,24 @@ class RequestDetailService {
       return cache.get(cacheKey)
     }
 
-    const preferredService = accountServices[normalizedType]
-    const servicesToTry = preferredService
-      ? [
-          [normalizedType, preferredService],
-          ...Object.entries(accountServices).filter(([type]) => type !== normalizedType),
-        ]
-      : Object.entries(accountServices)
-
-    for (const [type, service] of servicesToTry) {
-      try {
-        let account = await service.getAccount(accountId)
-        if (account && typeof account === 'object' && 'success' in account) {
-          account = account.success ? account.data : null
-        }
-        if (account) {
-          const info = {
-            accountId,
-            accountName: account.name || account.email || accountId,
-            accountType: type,
-            accountTypeName: accountTypeNames[type] || accountTypeNames.unknown,
-          }
-          cache.set(cacheKey, info)
-          return info
-        }
-      } catch (error) {
-        logger.debug(`Failed to resolve account ${accountId} from ${type}: ${error.message}`)
+    const account = await resolveAccountByPlatform(accountId, accountType)
+    if (account) {
+      const resolvedType = account.platform || normalizedType
+      const info = {
+        accountId,
+        accountName: account.name || account.email || accountId,
+        accountType: resolvedType,
+        accountTypeName: getAccountTypeName(resolvedType),
       }
+      cache.set(cacheKey, info)
+      return info
     }
 
     const fallback = {
       accountId,
       accountName: accountId,
       accountType: normalizedType,
-      accountTypeName: accountTypeNames[normalizedType] || accountTypeNames.unknown,
+      accountTypeName: getAccountTypeName(normalizedType),
     }
     cache.set(cacheKey, fallback)
     return fallback

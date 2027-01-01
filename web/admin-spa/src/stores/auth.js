@@ -26,7 +26,7 @@ export const useAuthStore = defineStore('auth', () => {
   const user = computed(() => ({ username: username.value }))
 
   // 方法
-  async function login(credentials) {
+  const login = async (credentials) => {
     loginLoading.value = true
     loginError.value = ''
 
@@ -60,14 +60,14 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('authToken')
   }
 
-  function logout() {
+  const logout = () => {
     clearAuthLocal()
     router.push('/login')
   }
 
   // 从 localStorage 恢复并校验 token；返回是否仍有效
   // 路由守卫会 await 本方法，避免刷新后 isLoggedIn 仍为 false 导致进登录页/被踢回
-  async function checkAuth() {
+  const checkAuth = async () => {
     if (!authToken.value) {
       authToken.value = localStorage.getItem('authToken') || ''
     }
@@ -98,7 +98,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   // 把 OEM 数据应用到状态/页头/标题/favicon；保存成功后可用 PUT 返回的归一化数据直接同步，无需二次 GET（也就没有 GET 失败却提示成功的窗口）
-  function applyOemSettings(data) {
+  const applyOemSettings = (data) => {
     if (!data) {
       return
     }
@@ -126,7 +126,7 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  async function loadOemSettings() {
+  const loadOemSettings = async () => {
     oemLoading.value = true
     try {
       const result = await getOemSettingsApi()

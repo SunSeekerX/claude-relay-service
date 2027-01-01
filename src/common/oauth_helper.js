@@ -520,24 +520,6 @@ export const exchangeSetupTokenCode = async (authorizationCode, codeVerifier, st
 }
 
 /**
- * 格式化为Claude标准格式
- * @param {object} tokenData - token数据
- * @returns {object} claudeAiOauth格式的数据
- */
-export const formatClaudeCredentials = (tokenData) => ({
-  claudeAiOauth: {
-    accessToken: tokenData.accessToken,
-    refreshToken: tokenData.refreshToken,
-    expiresAt: tokenData.expiresAt,
-    scopes: tokenData.scopes,
-    isMax: tokenData.isMax,
-    organization: tokenData.organization || null,
-    account: tokenData.account || null,
-    extInfo: tokenData.extInfo || null,
-  },
-})
-
-/**
  * 从令牌响应中提取扩展信息
  * @param {object} data - 令牌响应
  * @returns {object|null} 包含组织与账户UUID的扩展信息

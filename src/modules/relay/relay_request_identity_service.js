@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { logger } from '../../common/logger.js'
+import { safeParseJson as parseJsonSafe } from '../../common/common_helper.js'
 import { redis as redisService } from '../../infra/redis.js'
 import { RedisKeys } from '../../infra/redis_key.js'
 import * as metadataUserIdHelper from './relay_metadata_user_id_helper.js'
@@ -50,16 +51,8 @@ const formatUuidFromSeed = (seed) => {
 }
 
 const safeParseJson = (value) => {
-  if (typeof value !== 'string' || !value.trim()) {
-    return null
-  }
-
-  try {
-    const parsed = JSON.parse(value)
-    return parsed && typeof parsed === 'object' ? parsed : null
-  } catch (error) {
-    return null
-  }
+  const parsed = typeof value === 'string' && value.trim() ? parseJsonSafe(value, null) : null
+  return parsed && typeof parsed === 'object' ? parsed : null
 }
 
 const getRedisClient = () => {

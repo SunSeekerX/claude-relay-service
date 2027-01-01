@@ -19,7 +19,7 @@ import { proxyResolver } from '../proxy/proxy_resolver.js'
 import { CostCalculator } from '../pricing/pricing_cost_calculator.js'
 import { webhookNotifier } from '../webhook/webhook_notifier.js'
 import { formatAccountExpiry, mapExpiryField } from './account_expiry_helper.js'
-import { stripReadonlyAccountFields } from '../../common/common_helper.js'
+import { stripReadonlyAccountFields } from './account_readonly_fields.js'
 import { parseObjectBody } from '../../common/parse_body.js'
 import {
   isEmptyValue,

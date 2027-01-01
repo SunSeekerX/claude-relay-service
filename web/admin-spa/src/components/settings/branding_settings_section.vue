@@ -222,7 +222,8 @@ import { ref, computed, onMounted } from 'vue'
 import { storeToRefs } from 'pinia'
 
 import { isOk, msgOf } from '@/libs/http_envelope'
-import { showToast } from '@/libs/tools'
+import { formatDateTime, showToast } from '@/libs/tools'
+import { useConfirmModal } from '@/libs/use_confirm'
 import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore } from '@/stores/auth'
 import AppSwitch from '@/components/common/app_switch.vue'
@@ -333,39 +334,13 @@ const hideAdminButton = computed({
   }
 })
 
-const showConfirmModal = ref(false)
-const confirmModalConfig = ref({
-  title: '',
-  message: '',
-  type: 'primary',
-  confirmText: '确认',
-  cancelText: '取消'
-})
-const confirmResolve = ref(null)
-
-const showConfirm = (title, message, confirmText = '确认', cancelText = '取消', type = 'primary') => {
-  return new Promise((resolve) => {
-    confirmModalConfig.value = { title, message, confirmText, cancelText, type }
-    confirmResolve.value = resolve
-    showConfirmModal.value = true
-  })
-}
-
-const handleConfirmModal = () => {
-  showConfirmModal.value = false
-  const resolve = confirmResolve.value
-  confirmResolve.value = null
-  resolve?.(true)
-}
-
-const handleCancelModal = () => {
-  showConfirmModal.value = false
-  const resolve = confirmResolve.value
-  confirmResolve.value = null
-  resolve?.(false)
-}
-
-const formatDateTime = settingsStore.formatDateTime
+const {
+  showConfirmModal,
+  confirmModalConfig,
+  showConfirm,
+  handleConfirmModal,
+  handleCancelModal
+} = useConfirmModal({ confirmText: '确认', cancelText: '取消', type: 'primary' })
 
 const saveOemSettings = async () => {
   if (saving.value) return

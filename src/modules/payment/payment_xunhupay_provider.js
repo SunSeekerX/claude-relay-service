@@ -7,6 +7,18 @@ import { BasePaymentProvider } from './payment_base_payment_provider.js'
 
 const md5 = (str) => crypto.createHash('md5').update(str, 'utf8').digest('hex')
 
+const timingSafeEqualStr = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) {
+    return false
+  }
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) {
+    return false
+  }
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
 // 虎皮椒签名：参数按 key 升序 url 拼接（排除 hash 和空值）+ appSecret，MD5
 const notEmpty = (v) => v !== undefined && v !== null && v !== ''
 
@@ -72,8 +84,16 @@ export class XunhupayProvider extends BasePaymentProvider {
   }
 
   async verifyWebhook(rawBody, headers, config, query) {
+    if (!config || typeof config.appSecret !== 'string' || !config.appSecret) {
+      return { success: false }
+    }
     const data = this._parseForm(rawBody, query)
-    const success = data.hash === xunhuSign(data, config.appSecret) && data.status === 'OD'
+    if (typeof data.hash !== 'string' || !data.hash) {
+      return { success: false }
+    }
+    const expected = xunhuSign(data, config.appSecret)
+    const signed = timingSafeEqualStr(expected.toLowerCase(), data.hash.toLowerCase())
+    const success = signed && data.status === 'OD'
     return {
       outTradeNo: data.trade_order_id,
       tradeNo: data.transaction_id || data.open_order_id || '',

@@ -113,11 +113,7 @@ import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 
 import { isOk, msgOf } from '@/libs/http_envelope'
 import * as httpApis from '@/libs/http_apis'
-import { showToast } from '@/libs/tools'
-import { useSettingsStore } from '@/stores/settings'
-
-const settingsStore = useSettingsStore()
-const formatDateTime = settingsStore.formatDateTime
+import { formatDateTime, showToast } from '@/libs/tools'
 
 const isMounted = ref(true)
 const abortController = ref(new AbortController())

@@ -1,7 +1,16 @@
 import { logger } from '../common/logger.js'
 import { getAppVersion, versionGt } from '../common/common_helper.js'
-import * as ledger from './migration_ledger.js'
+import { RedisKeys } from './redis_key.js'
 import { registry } from './migration_registry.js'
+
+// 迁移台账：记录 marker 型一次性迁移的应用状态（system:migrations:applied Hash）
+export const LEDGER_KEY = RedisKeys.system.migrationsApplied
+
+export const isApplied = async (client, id) => (await client.hexists(LEDGER_KEY, id)) === 1
+
+export const markApplied = async (client, id, completedAt) => client.hset(LEDGER_KEY, id, String(completedAt))
+
+export const getAll = async (client) => client.hgetall(LEDGER_KEY)
 
 // 首次接管:把存量等价旧 marker 平滑导入 applied 台账(只读旧 marker,绝不删)。
 // per-migration 判断(不用全局 guard):将来新增带 legacyMarkerKey 的迁移,其存量旧 marker 仍会被接管。
@@ -10,12 +19,12 @@ export const importLegacyMarkers = async (client) => {
     if (!migration.legacyMarkerKey) {
       continue
     }
-    if (await ledger.isApplied(client, migration.id)) {
+    if (await isApplied(client, migration.id)) {
       continue
     }
     const legacyValue = await client.get(migration.legacyMarkerKey)
     if (legacyValue) {
-      await ledger.markApplied(client, migration.id, legacyValue)
+      await markApplied(client, migration.id, legacyValue)
     }
   }
 }
@@ -45,7 +54,7 @@ export const runVersionGated = async (redis) => {
 export const runMarker = async (redis, id) => {
   const client = redis.getClientSafe()
   await importLegacyMarkers(client)
-  if (await ledger.isApplied(client, id)) {
+  if (await isApplied(client, id)) {
     return
   }
   const migration = registry.find((item) => item.id === id)
@@ -57,7 +66,7 @@ export const runMarker = async (redis, id) => {
   await migration.up(redis)
   // applied 台账是去重优化:写失败不中断启动,下次重跑 up(契约要求 up 幂等,故重跑无害)
   try {
-    await ledger.markApplied(client, id, Date.now())
+    await markApplied(client, id, Date.now())
     logger.success(`一次性迁移 ${id} 完成`)
   } catch (e) {
     logger.error(`迁移 ${id} 完成但台账写入失败(下次将重跑,依赖 up 幂等):`, e)

@@ -308,13 +308,9 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
 import * as httpApis from '@/libs/http_apis'
-import { showToast } from '@/libs/tools'
-import { useSettingsStore } from '@/stores/settings'
+import { formatDateTime, showToast } from '@/libs/tools'
 import AppSwitch from '@/components/common/app_switch.vue'
 import ConfigSaveGroup from './config_save_group.vue'
-
-const settingsStore = useSettingsStore()
-const formatDateTime = settingsStore.formatDateTime
 
 const isMounted = ref(true)
 const abortController = ref(new AbortController())

@@ -95,6 +95,7 @@ export const createRequestResourceBudget = ({ maxRequests, maxBodyBytes, maxInfl
       }
       activeBodyBytes += bytes - reservedBytes
       reservedBytes = bytes
+      req._crsRequestBodyBytes = bytes
     }
     res.once('finish', onResponseDone)
     res.once('close', onResponseDone)

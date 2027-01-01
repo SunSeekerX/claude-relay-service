@@ -277,6 +277,7 @@ import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
 import { useUserStore } from '@/stores/user'
 import { showToast, formatNumber } from '@/libs/tools'
+import { isKeyExpired } from '@/libs/user_api_key_status'
 
 const userStore = useUserStore()
 
@@ -294,15 +295,6 @@ let loadSeq = 0
 
 const isKeyDeleted = (key) =>
   key?.isDeleted === true || key?.isDeleted === 'true' || Boolean(key?.deletedAt)
-
-const isKeyExpired = (key) => {
-  if (!key) return false
-  if (key.isExpired === true) return true
-  if (key.expirationMode === 'activation' && !key.isActivated && !key.expiresAt) return false
-  if (!key.expiresAt) return false
-  const ts = Date.parse(key.expiresAt)
-  return Number.isFinite(ts) && ts <= Date.now()
-}
 
 const loadUsageStats = async () => {
   const seq = ++loadSeq

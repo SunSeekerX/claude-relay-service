@@ -1,4 +1,5 @@
 import { grokAccountService } from '../account/account_grok_service.js'
+import { isSubscriptionExpired as checkSubscriptionExpired } from '../account/account_status_helper.js'
 import { assertModelAccess } from './relay_model_access.js'
 import { accountGroupService } from '../account/account_group_service.js'
 import * as groupPolicy from '../account/account_group_policy.js'
@@ -68,13 +69,8 @@ class GrokScheduler {
   }
 
   _isSubscriptionExpired(account) {
-    const expiresAt = account.subscriptionExpiresAt || account.expiresAt
     // OAuth token expiresAt 不是订阅到期；仅 subscriptionExpiresAt 作订阅硬门
-    if (!account.subscriptionExpiresAt) {
-      return false
-    }
-    const ts = Date.parse(expiresAt)
-    return Number.isFinite(ts) && ts <= Date.now()
+    return checkSubscriptionExpired(account)
   }
 
   _isDailyQuotaBlocked(account) {

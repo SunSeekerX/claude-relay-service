@@ -5,7 +5,7 @@ import { logger } from '../../common/logger.js'
 import { config } from '../../../config/config.js'
 import { ProxyHelper } from '../proxy/proxy_helper.js'
 import * as upstreamErrorHelper from '../relay/relay_upstream_error_helper.js'
-import { createEncryptor } from '../../common/common_helper.js'
+import { createEncryptor } from '../../common/account_crypto_vault.js'
 import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { tokenRefreshService } from './account_token_refresh_service.js'
 import {
@@ -31,14 +31,6 @@ const { encrypt, decrypt } = encryptor
 
 const DEFAULT_ACCESS_TOKEN_TTL_MS = 6 * 60 * 60 * 1000
 const OAUTH_SESSION_TTL_SECONDS = Math.floor((xaiHelper.XAI_DEFAULTS.sessionTtlMs || 30 * 60 * 1000) / 1000)
-
-setInterval(
-  () => {
-    encryptor.cleanupCache()
-    logger.info('Grok decrypt cache cleanup completed', encryptor.getStats())
-  },
-  10 * 60 * 1000,
-).unref?.()
 
 const boolToStr = (value, defaultTrue = true) => {
   if (value === undefined || value === null || value === '') {
@@ -753,12 +745,12 @@ class GrokAccountService {
 
   // === Token 刷新 ===
 
-  async refreshAccountToken(accountId) {
-    let lockAcquired = false
+  async refreshAccountToken(accountId, options = {}) {
+    let lockToken = null
     let account = null
     try {
-      lockAcquired = await tokenRefreshService.acquireRefreshLock(accountId, 'grok')
-      if (!lockAcquired) {
+      lockToken = await tokenRefreshService.acquireRefreshLock(accountId, 'grok')
+      if (!lockToken) {
         logger.debug(`[GrokAccount] refresh lock busy id=${accountId}`)
         account = await this.getAccount(accountId, { decryptSecrets: true })
         return account
@@ -769,6 +761,12 @@ class GrokAccountService {
         throw new Error('Account not found')
       }
       if (account.authType === 'apikey') {
+        return account
+      }
+      // 锁内 Double-Check：token 已被并发刷新且处于有效窗口内时直接复用
+      const freshExpiryMs = account.expiresAt ? Date.parse(account.expiresAt) : 0
+      if (options?.force !== true && account.accessToken && freshExpiryMs > Date.now() + 5 * 60 * 1000) {
+        logger.debug(`[GrokAccount] token already fresh inside lock id=${accountId}`)
         return account
       }
       if (!account.refreshToken) {
@@ -798,8 +796,8 @@ class GrokAccountService {
       console.error(error)
       throw error
     } finally {
-      if (lockAcquired) {
-        await tokenRefreshService.releaseRefreshLock(accountId, 'grok')
+      if (lockToken) {
+        await tokenRefreshService.releaseRefreshLock(accountId, 'grok', lockToken)
       }
     }
   }

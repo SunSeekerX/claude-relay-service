@@ -2411,9 +2411,27 @@ import VirtualTable from '@/components/common/virtual_table.vue'
 import VirtualTableRows from '@/components/common/virtual_table_rows.vue'
 import { showToast, copyText, formatNumber, formatRelativeTime } from '@/libs/tools'
 import { formatLocalDate } from '@/libs/time'
-import { PLATFORM_ICONS } from '@/libs/platform_icons'
+import {
+  ACCOUNT_PLATFORM_LABELS,
+  GROUP_PLATFORM_LABELS,
+  PLATFORM_ICONS
+} from '@/libs/platform_icons'
 import { isOk, msgOf, dataOf } from '@/libs/http_envelope'
 import { useIsMobileViewport } from '@/libs/use_viewport'
+import { useConfirmModal } from '@/libs/use_confirm'
+import {
+  formatProxyDisplay,
+  formatRateLimitTime,
+  formatRemainingTime,
+  formatSessionWindow,
+  formatTempUnavailableRecoveryAt,
+  formatTempUnavailableTime,
+  getTempUnavailableCooldownSeconds,
+  getTempUnavailableRecoveryAt,
+  hasActiveTempUnavailableAccount,
+  normalizeProxyData,
+  toPositiveInteger
+} from '@/components/accounts/account_view_helpers'
 
 import * as httpApis from '@/libs/http_apis'
 import AccountForm from '@/components/accounts/account_form.vue'
@@ -2438,43 +2456,13 @@ import AppTooltip from '@/components/common/app_tooltip.vue'
 const isMobile = useIsMobileViewport()
 
 // 确认弹窗状态
-const showConfirmModal = ref(false)
-const confirmOptions = ref({
-  title: '',
-  message: '',
-  confirmText: '继续',
-  cancelText: '取消',
-  type: 'primary'
-})
-let confirmResolve = null
-const showConfirm = (
-  title,
-  message,
-  confirmText = '继续',
-  cancelText = '取消',
-  type = 'primary'
-) => {
-  return new Promise((resolve) => {
-    confirmOptions.value = { title, message, confirmText, cancelText, type }
-    confirmResolve = resolve
-    showConfirmModal.value = true
-  })
-}
-
-const ACCOUNT_PLATFORM_LABELS = {
-  claude: 'Claude OAuth',
-  'claude-oauth': 'Claude OAuth',
-  'claude-console': 'Claude Console',
-  gemini: 'Gemini OAuth',
-  'gemini-api': 'Gemini API',
-  openai: 'OpenAI OAuth',
-  'openai-responses': 'OpenAI Responses',
-  azure_openai: 'Azure OpenAI',
-  bedrock: 'AWS Bedrock',
-  ccr: 'CCR Relay',
-  droid: 'Droid',
-  grok: 'Grok'
-}
+const {
+  showConfirmModal,
+  confirmModalConfig: confirmOptions,
+  showConfirm,
+  handleConfirmModal: handleConfirm,
+  handleCancelModal: handleCancel
+} = useConfirmModal({ confirmText: '继续', cancelText: '取消', type: 'primary' })
 
 const getAccountPlatformDisplay = (account) => {
   if (account?.platform === 'gemini' && account?.oauthProvider === 'antigravity') {
@@ -2507,16 +2495,6 @@ const resetAccountFilters = () => {
 const clearAccountSelection = () => {
   selectedAccounts.value = []
   updateSelectAllState()
-}
-const handleConfirm = () => {
-  showConfirmModal.value = false
-  confirmResolve?.(true)
-  confirmResolve = null
-}
-const handleCancel = () => {
-  showConfirmModal.value = false
-  confirmResolve?.(false)
-  confirmResolve = null
 }
 
 // 数据状态
@@ -2875,15 +2853,6 @@ const statusOptions = ref([
   { value: 'all', label: '全部状态', icon: 'i-lucide-list' }
 ])
 
-// 分组平台 → 展示文案/图标映射
-const GROUP_PLATFORM_LABELS = {
-  claude: 'Claude',
-  gemini: 'Gemini',
-  antigravity: 'Antigravity',
-  openai: 'OpenAI',
-  droid: 'Droid',
-  grok: 'Grok'
-}
 const GROUP_PLATFORM_ICONS = PLATFORM_ICONS
 
 // 分组类型选项：从现有分组动态去重平台，仅展示实际存在分组的类型
@@ -4001,166 +3970,6 @@ const filterByGroupType = () => {
   loadAccounts()
 }
 
-// 规范化代理配置，支持字符串与对象
-function normalizeProxyData(proxy) {
-  if (!proxy) {
-    return null
-  }
-
-  let proxyObject = proxy
-  if (typeof proxy === 'string') {
-    try {
-      proxyObject = JSON.parse(proxy)
-    } catch (error) {
-      return null
-    }
-  }
-
-  if (!proxyObject || typeof proxyObject !== 'object') {
-    return null
-  }
-
-  const candidate =
-    proxyObject.proxy && typeof proxyObject.proxy === 'object' ? proxyObject.proxy : proxyObject
-
-  const host =
-    typeof candidate.host === 'string'
-      ? candidate.host.trim()
-      : candidate.host !== undefined && candidate.host !== null
-        ? String(candidate.host).trim()
-        : ''
-
-  const port =
-    candidate.port !== undefined && candidate.port !== null ? String(candidate.port).trim() : ''
-
-  if (!host || !port) {
-    return null
-  }
-
-  const type =
-    typeof candidate.type === 'string' && candidate.type.trim() ? candidate.type.trim() : 'socks5'
-
-  const username =
-    typeof candidate.username === 'string'
-      ? candidate.username
-      : candidate.username !== undefined && candidate.username !== null
-        ? String(candidate.username)
-        : ''
-
-  const password =
-    typeof candidate.password === 'string'
-      ? candidate.password
-      : candidate.password !== undefined && candidate.password !== null
-        ? String(candidate.password)
-        : ''
-
-  return {
-    type,
-    host,
-    port,
-    username,
-    password
-  }
-}
-
-// 格式化代理信息显示
-const formatProxyDisplay = (proxy) => {
-  const parsed = normalizeProxyData(proxy)
-  if (!parsed) {
-    return null
-  }
-
-  const typeShort = parsed.type.toLowerCase() === 'socks5' ? 'S5' : parsed.type.toUpperCase()
-
-  let host = parsed.host
-  if (host.length > 15) {
-    host = host.substring(0, 12) + '...'
-  }
-
-  let display = `${typeShort}://${host}:${parsed.port}`
-
-  if (parsed.username) {
-    display = `${typeShort}://***@${host}:${parsed.port}`
-  }
-
-  return display
-}
-
-// 格式化会话窗口时间
-const formatSessionWindow = (windowStart, windowEnd) => {
-  if (!windowStart || !windowEnd) return '--'
-
-  const start = new Date(windowStart)
-  const end = new Date(windowEnd)
-
-  const startHour = start.getHours().toString().padStart(2, '0')
-  const startMin = start.getMinutes().toString().padStart(2, '0')
-  const endHour = end.getHours().toString().padStart(2, '0')
-  const endMin = end.getMinutes().toString().padStart(2, '0')
-
-  return `${startHour}:${startMin} - ${endHour}:${endMin}`
-}
-
-// 格式化剩余时间
-const formatRemainingTime = (minutes) => {
-  if (!minutes || minutes <= 0) return '已结束'
-
-  const hours = Math.floor(minutes / 60)
-  const mins = minutes % 60
-
-  if (hours > 0) {
-    return `${hours}小时${mins}分钟`
-  }
-  return `${mins}分钟`
-}
-
-// 格式化限流时间（支持显示天数）
-const formatRateLimitTime = (minutes) => {
-  if (!minutes || minutes <= 0) return ''
-
-  // 转换为整数，避免小数
-  minutes = Math.floor(minutes)
-
-  // 计算天数、小时和分钟
-  const days = Math.floor(minutes / 1440) // 1天 = 1440分钟
-  const remainingAfterDays = minutes % 1440
-  const hours = Math.floor(remainingAfterDays / 60)
-  const mins = remainingAfterDays % 60
-
-  // 根据时间长度返回不同格式
-  if (days > 0) {
-    // 超过1天，显示天数和小时
-    if (hours > 0) {
-      return `${days}天${hours}小时`
-    }
-    return `${days}天`
-  } else if (hours > 0) {
-    // 超过1小时但不到1天，显示小时和分钟
-    if (mins > 0) {
-      return `${hours}小时${mins}分钟`
-    }
-    return `${hours}小时`
-  } else {
-    // 不到1小时，只显示分钟
-    return `${mins}分钟`
-  }
-}
-
-// 格式化临时暂停剩余时间（秒 → 可读格式）
-const formatTempUnavailableTime = (seconds) => {
-  if (!seconds || seconds <= 0) return ''
-  seconds = Math.floor(seconds)
-  const mins = Math.floor(seconds / 60)
-  const secs = seconds % 60
-  if (mins > 0) return `${mins}m${secs > 0 ? secs + 's' : ''}`
-  return `${secs}s`
-}
-
-const toPositiveInteger = (value) => {
-  const parsed = Number(value)
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0
-}
-
 const getTempUnavailableRemainingSeconds = (tempUnavailable) => {
   if (!tempUnavailable) return 0
   const serverRemainingSeconds = toPositiveInteger(
@@ -4186,47 +3995,6 @@ const getTempUnavailableRemainingSeconds = (tempUnavailable) => {
     return liveRemainingSeconds
   }
   return Math.min(serverRemainingSeconds, liveRemainingSeconds)
-}
-
-const getTempUnavailableCooldownSeconds = (tempUnavailable) => {
-  if (!tempUnavailable) return 0
-  return toPositiveInteger(tempUnavailable.cooldownSeconds)
-}
-
-const getTempUnavailableRecoveryAt = (tempUnavailable) => {
-  if (!tempUnavailable) return ''
-
-  if (tempUnavailable.expiresAt) {
-    const expiresAt = new Date(tempUnavailable.expiresAt)
-    if (!Number.isNaN(expiresAt.getTime())) {
-      return tempUnavailable.expiresAt
-    }
-  }
-
-  if (tempUnavailable.markedAt) {
-    const markedAt = new Date(tempUnavailable.markedAt)
-    const cooldownSeconds = getTempUnavailableCooldownSeconds(tempUnavailable)
-    if (!Number.isNaN(markedAt.getTime()) && cooldownSeconds > 0) {
-      return new Date(markedAt.getTime() + cooldownSeconds * 1000).toISOString()
-    }
-  }
-
-  return ''
-}
-
-const formatTempUnavailableRecoveryAt = (tempUnavailable) => {
-  const recoveryAt = getTempUnavailableRecoveryAt(tempUnavailable)
-  if (!recoveryAt) return ''
-
-  const recoveryDate = new Date(recoveryAt)
-  if (Number.isNaN(recoveryDate.getTime())) return ''
-
-  const month = `${recoveryDate.getMonth() + 1}`.padStart(2, '0')
-  const day = `${recoveryDate.getDate()}`.padStart(2, '0')
-  const hours = `${recoveryDate.getHours()}`.padStart(2, '0')
-  const minutes = `${recoveryDate.getMinutes()}`.padStart(2, '0')
-  const seconds = `${recoveryDate.getSeconds()}`.padStart(2, '0')
-  return `${month}-${day} ${hours}:${minutes}:${seconds}`
 }
 
 const getTempUnavailableTooltipContent = (tempUnavailable) => {
@@ -5686,25 +5454,41 @@ const handleSaveAccountExpiry = async ({ accountId, expiresAt, closeAfter }) => 
 
 let tempUnavailableCountdownTimer = null
 
-onMounted(() => {
-  // 首次加载时强制刷新所有数据
-  loadAccounts(true)
-
-  // 让临时不可用剩余时间在页面停留时也可见地递减
-  tempUnavailableCountdownTimer = setInterval(() => {
-    tempUnavailableNowTs.value = Date.now()
-  }, 1000)
-
-
-
-})
-
-onUnmounted(() => {
+const stopTempUnavailableTimer = () => {
   if (tempUnavailableCountdownTimer) {
     clearInterval(tempUnavailableCountdownTimer)
     tempUnavailableCountdownTimer = null
   }
+}
 
+const syncTempUnavailableTimer = () => {
+  const now = Date.now()
+  if (hasActiveTempUnavailableAccount(accounts.value, now)) {
+    if (!tempUnavailableCountdownTimer) {
+      tempUnavailableNowTs.value = now
+      tempUnavailableCountdownTimer = setInterval(() => {
+        const tickNow = Date.now()
+        tempUnavailableNowTs.value = tickNow
+        if (!hasActiveTempUnavailableAccount(accounts.value, tickNow)) {
+          stopTempUnavailableTimer()
+        }
+      }, 1000)
+    }
+  } else {
+    stopTempUnavailableTimer()
+  }
+}
+
+watch(accounts, syncTempUnavailableTimer)
+
+onMounted(() => {
+  // 首次加载时强制刷新所有数据
+  loadAccounts(true)
+  syncTempUnavailableTimer()
+})
+
+onUnmounted(() => {
+  stopTempUnavailableTimer()
 })
 </script>
 
@@ -5720,19 +5504,8 @@ onUnmounted(() => {
 .loading-spinner {
   width: 24px;
   height: 24px;
-  border: 2px solid #e5e7eb;
-  border-top: 2px solid #3b82f6;
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
+  border-color: #e5e7eb;
+  border-top-color: #3b82f6;
 }
 
 /* 表格外层包装器 - 圆角和边框 */

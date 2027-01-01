@@ -7,11 +7,11 @@ import * as geminiAccountService from '../account/account_gemini_service.js'
 import { geminiApiAccountService } from '../account/account_gemini_api_service.js'
 import { relayGeminiChatResponse } from './relay_gemini_relay_service.js'
 import crypto from 'node:crypto'
-import { sessionHelper } from './relay_session_helper.js'
+import { sessionHelper, generateRequestSessionHash } from './relay_session_helper.js'
 import { unifiedGeminiScheduler } from './relay_unified_gemini_scheduler.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { redis } from '../../infra/redis.js'
-import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
+import { applyRateLimitTracking as trackRateLimit } from './relay_rate_limit_helper.js'
 import { IncrementalSSEParser, parseSSELine } from './relay_sse_parser.js'
 import { buildGeminiGenerateBody } from './relay_gemini_request.js'
 import axios from 'axios'
@@ -188,13 +188,7 @@ export const buildGeminiApiUrl = (baseUrl, model, action, apiKey, options = {}) 
 /**
  * 生成会话哈希
  */
-export const generateSessionHash = (req) => {
-  const apiKeyPrefix = req.headers['x-api-key']?.substring(0, 10) || req.headers['x-goog-api-key']?.substring(0, 10)
-
-  const sessionData = [req.headers['user-agent'], req.ip, apiKeyPrefix].filter(Boolean).join(':')
-
-  return crypto.createHash('sha256').update(sessionData).digest('hex')
-}
+export const generateSessionHash = (req) => generateRequestSessionHash(req)
 
 /**
  * 检查 API Key 权限
@@ -235,33 +229,14 @@ export const ensureGeminiPermissionMiddleware = (req, res, next) => {
 /**
  * 应用速率限制跟踪
  */
-export const applyRateLimitTracking = async (req, usageSummary, model, context = '', preCalculatedCost = null) => {
-  if (!req.rateLimitInfo) {
-    return
-  }
-
-  const label = context ? ` (${context})` : ''
-
-  try {
-    const { totalTokens, totalCost } = await updateRateLimitCounters(
-      req.rateLimitInfo,
-      usageSummary,
-      model,
-      req.apiKey?.id,
-      'gemini',
-      preCalculatedCost,
-    )
-
-    if (totalTokens > 0) {
-      logger.debug(`Updated rate limit token count${label}: +${totalTokens} tokens`)
-    }
-    if (typeof totalCost === 'number' && totalCost > 0) {
-      logger.debug(`Updated rate limit cost count${label}: +$${totalCost.toFixed(6)}`)
-    }
-  } catch (error) {
-    logger.error(`Failed to update rate limit counters${label}:`, error)
-  }
-}
+export const applyRateLimitTracking = async (req, usageSummary, model, context = '', preCalculatedCost = null) =>
+  trackRateLimit(req.rateLimitInfo, usageSummary, model, {
+    context,
+    keyId: req.apiKey?.id,
+    accountType: 'gemini',
+    preCalculatedCost,
+    logLevel: 'debug',
+  })
 
 /**
  * 判断对象是否为可读流

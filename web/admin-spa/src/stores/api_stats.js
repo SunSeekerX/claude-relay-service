@@ -3,6 +3,7 @@ import { ref, computed } from 'vue'
 
 import * as httpApis from '@/libs/http_apis'
 import { isOk, msgOf } from '@/libs/http_envelope'
+import { formatDetailedCost } from '@/libs/tools'
 
 export const useApiStatsStore = defineStore('apistats', () => {
   // 状态
@@ -123,7 +124,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
 
   // 查询统计数据
   let querySequence = 0
-  async function queryStats() {
+  const queryStats = async () => {
     // 多 Key 模式处理
     if (multiKeyMode.value) {
       return queryBatchStats()
@@ -294,7 +295,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 使用 apiId 直接加载数据
-  async function loadStatsWithApiId() {
+  const loadStatsWithApiId = async () => {
     if (!apiId.value) return
 
     loading.value = true
@@ -336,7 +337,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 加载 OEM 设置
-  async function loadOemSettings() {
+  const loadOemSettings = async () => {
     oemLoading.value = true
     try {
       const result = await httpApis.getOemSettingsApi()
@@ -357,7 +358,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 加载服务倍率配置
-  async function loadServiceRates() {
+  const loadServiceRates = async () => {
     try {
       const result = await httpApis.getServiceRatesApi()
       if (result && isOk(result) && result.data) {
@@ -372,23 +373,13 @@ export const useApiStatsStore = defineStore('apistats', () => {
   // 工具函数
 
   // 格式化费用
-  function formatCost(cost) {
-    if (typeof cost !== 'number' || cost === 0) {
-      return '$0.000000'
-    }
-
-    // 根据数值大小选择精度
-    if (cost >= 1) {
-      return '$' + cost.toFixed(2)
-    } else if (cost >= 0.01) {
-      return '$' + cost.toFixed(4)
-    } else {
-      return '$' + cost.toFixed(6)
-    }
-  }
+  const formatCost = (cost) =>
+    typeof cost === 'number' && cost !== 0
+      ? formatDetailedCost(cost, { midThreshold: 0.01, midDecimals: 4 })
+      : '$0.000000'
 
   // 更新 URL
-  function updateURL() {
+  const updateURL = () => {
     if (apiId.value) {
       const url = new URL(window.location)
       url.searchParams.set('apiId', apiId.value)
@@ -400,19 +391,19 @@ export const useApiStatsStore = defineStore('apistats', () => {
   // [人工决策-2026-06-03 14:36:59] 完整 apiKey 持久化在 localStorage 维持现状（统计页「记住我的 Key」特性）。
   // 已知取舍：明文强凭证长期留浏览器（XSS 可窃取）。支付侧已用短期 token 把每次上送降到一次（规避问题1），
   // 但未根治"长期持有"——用户主动接受。若改方向（只存 apiId / 开关 / sessionStorage），改这里及 loadApiKeyFromStorage。
-  function saveApiKeyToStorage() {
+  const saveApiKeyToStorage = () => {
     if (apiKey.value) {
       localStorage.setItem('lastApiKey', apiKey.value)
     }
   }
 
   // 从 localStorage 加载 API Key
-  function loadApiKeyFromStorage() {
+  const loadApiKeyFromStorage = () => {
     return localStorage.getItem('lastApiKey')
   }
 
   // 批量查询统计数据
-  async function queryBatchStats() {
+  const queryBatchStats = async () => {
     const keys = parseApiKeys()
     if (keys.length === 0) {
       error.value = '请输入至少一个有效的 API Key'
@@ -483,7 +474,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 加载批量模型统计
-  async function loadBatchModelStats(period = 'daily') {
+  const loadBatchModelStats = async (period = 'daily') => {
     if (apiIds.value.length === 0) return
 
     modelStatsLoading.value = true
@@ -505,7 +496,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 解析 API Keys
-  function parseApiKeys() {
+  const parseApiKeys = () => {
     if (!apiKey.value) return []
 
     const keys = apiKey.value
@@ -519,7 +510,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 更新批量查询 URL
-  function updateBatchURL() {
+  const updateBatchURL = () => {
     if (apiIds.value.length > 0) {
       const url = new URL(window.location)
       url.searchParams.set('apiIds', apiIds.value.join(','))
@@ -529,12 +520,12 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 清空输入
-  function clearInput() {
+  const clearInput = () => {
     apiKey.value = ''
   }
 
   // 清除数据
-  function clearData() {
+  const clearData = () => {
     statsData.value = null
     modelStats.value = []
     dailyModelStats.value = []
@@ -556,7 +547,7 @@ export const useApiStatsStore = defineStore('apistats', () => {
   }
 
   // 重置
-  function reset() {
+  const reset = () => {
     verifiedApiKeyIdentity.value = null
     apiKey.value = ''
     multiKeyMode.value = false

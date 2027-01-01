@@ -51,25 +51,6 @@ export const isOpenAIGPT6AstraModel = (model) => {
   return normalized === 'gpt-6' || normalized === 'gpt-6-astra' || normalized.startsWith('gpt-6-astra-')
 }
 
-export const isOpenAIGPT56Model = (model) => {
-  const normalized = canonicalizeOpenAIModelAliasSpelling(model)
-  if (!normalized) {
-    return false
-  }
-  if (normalized === 'gpt-5.6') {
-    return true
-  }
-  return (
-    normalized === 'gpt-5.6-sol' ||
-    normalized.startsWith('gpt-5.6-sol-') ||
-    normalized === 'gpt-5.6-terra' ||
-    normalized.startsWith('gpt-5.6-terra-') ||
-    normalized === 'gpt-5.6-luna' ||
-    normalized.startsWith('gpt-5.6-luna-') ||
-    normalized.startsWith('gpt-5.6-')
-  )
-}
-
 // 已知 Codex/ChatGPT 模型归一到目录 slug；未知返回原小写段或空
 export const normalizeKnownOpenAICodexModel = (model) => {
   const normalized = canonicalizeOpenAIModelAliasSpelling(model)

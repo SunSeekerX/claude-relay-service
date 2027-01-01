@@ -5,6 +5,7 @@ import { parseWsClientMessage } from '../../common/gateway_ws_frame_sniffer.js'
 import * as wsAuth from '../../common/gateway_ws_api_key_auth.js'
 import { updateRateLimitCounters } from './relay_rate_limit_helper.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
+import { groupCostInput } from '../account/account_group_policy.js'
 import { hasGrokChargeDetails } from '../pricing/pricing_grok_tool_pricing.js'
 import * as openaiAccountService from '../account/account_openai_service.js'
 import { createRealtimeUsageAccumulator } from './relay_codex_realtime.js'
@@ -92,6 +93,7 @@ export const createResponsesWsBilling = ({
           }
           successor.release = lease.release
           successor.keyData = auth.keyData
+          auth.keyData.groupCostInput = parent.keyData.groupCostInput
           try {
             await accountValidator?.(parent.model, auth.keyData)
           } catch (error) {
@@ -398,6 +400,7 @@ export const createResponsesWsBilling = ({
       }
       const source = message.response ?? message
       const serviceTier = source.service_tier ?? message.service_tier
+      auth.keyData.groupCostInput = groupCostInput(source, text.length, model, auth.keyData.serviceRates)
       let billingModel
       const lease = await wsAuth.acquireWsTurnConcurrency(auth.keyData, {
         onLeaseExpired,

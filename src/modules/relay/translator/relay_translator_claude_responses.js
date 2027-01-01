@@ -5,6 +5,7 @@ import * as thinkingMap from './relay_translator_thinking.js'
 import { mergeClaudeMessageTurns } from '../relay_claude_message_turns.js'
 import { extractSessionId } from '../relay_metadata_user_id_helper.js'
 import { resolveResponsesConfiguration } from '../relay_responses_configuration.js'
+import { normalizeCacheControl, attachCacheControl } from '../relay_cache_control.js'
 import { responsesTextToClaudeOutputConfig } from './relay_translator_response_format.js'
 import { TranslatorFormat, TranslatorQuality } from './relay_translator_formats.js'
 import { registerTranslator } from './relay_translator_registry.js'
@@ -22,28 +23,6 @@ export {
 } from './relay_translator_responses_stream.js'
 
 const generateId = (prefix) => `${prefix}_${Math.random().toString(36).slice(2, 12)}`
-
-const normalizeCacheControl = (cacheControl) => {
-  if (!cacheControl || typeof cacheControl !== 'object') {
-    return null
-  }
-  const normalized = { type: cacheControl.type || 'ephemeral' }
-  if (typeof cacheControl.ttl === 'string' && cacheControl.ttl) {
-    normalized.ttl = cacheControl.ttl
-  }
-  if (typeof cacheControl.scope === 'string' && cacheControl.scope) {
-    normalized.scope = cacheControl.scope
-  }
-  return normalized
-}
-
-const attachCacheControl = (target, cacheControl) => {
-  const normalized = normalizeCacheControl(cacheControl)
-  if (normalized && target && typeof target === 'object') {
-    target.cache_control = normalized
-  }
-  return target
-}
 
 const derivePromptCacheKey = (body, instructions) => {
   if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.trim()) {

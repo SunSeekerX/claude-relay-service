@@ -1,11 +1,13 @@
+import crypto from 'node:crypto'
 import express from 'express'
+import { redis } from '../../infra/redis.js'
+import { RedisKeys, TTL } from '../../infra/redis_key.js'
 import { asyncRoute } from '../../common/route_handler.js'
 import { badRequest, unauthorized, notFound } from '../../common/http_result.js'
 import { apiKeyService } from '../apikey/apikey_service.js'
 import { planRepository } from './payment_plan_repository.js'
 import { paymentConfig } from './payment_config.js'
-import { paymentOrderService } from './payment_order_service.js'
-import { paymentSession } from './payment_session.js'
+import { paymentOrderService, sanitizePublicOrder } from './payment_order_service.js'
 import {
   parseCreatePaymentSessionBody,
   parsePaymentTokenBody,
@@ -16,6 +18,35 @@ import {
 // 用户支付路由：充值商品展示（公开只读，仅定价信息）+ 余额/下单/订单/查单/取消。
 // 身份模型：首次用【完整 apiKey】换取短期会话 token（POST /session），之后所有涉及具体 key 的
 // 操作只携带 token（绑定 keyId、滑动续期），避免明文 apiKey 在每个请求体反复上行。
+
+const PAYMENT_SESSION_KEY = (token) => RedisKeys.payment.session(token)
+const PAYMENT_SESSION_TTL = TTL.paymentSession // 30 分钟，滑动续期（每次校验命中刷新）
+
+const paymentSession = {
+  async issue(keyId) {
+    const token = crypto.randomBytes(32).toString('hex')
+    await redis.client.set(PAYMENT_SESSION_KEY(token), keyId, 'EX', PAYMENT_SESSION_TTL)
+    return { token, expiresIn: PAYMENT_SESSION_TTL }
+  },
+
+  async resolve(token) {
+    if (!token) {
+      return null
+    }
+    const keyId = await redis.client.get(PAYMENT_SESSION_KEY(token))
+    if (!keyId) {
+      return null
+    }
+    await redis.client.expire(PAYMENT_SESSION_KEY(token), PAYMENT_SESSION_TTL)
+    return keyId
+  },
+
+  async revoke(token) {
+    if (token) {
+      await redis.client.del(PAYMENT_SESSION_KEY(token))
+    }
+  },
+}
 
 export const router = express.Router()
 
@@ -92,12 +123,16 @@ router.post(
     const input = parseCreateOrderBody(req.body)
     const { keyId } = await resolveKeyId(input.token)
     try {
-      return await paymentOrderService.createOrder({
+      const created = await paymentOrderService.createOrder({
         apiKeyId: keyId,
         planId: input.planId,
         customQuota: input.customQuota,
         paymentType: input.paymentType,
       })
+      return {
+        ...created,
+        order: sanitizePublicOrder(created?.order),
+      }
     } catch (error) {
       throw badRequest(error.message)
     }
@@ -109,10 +144,14 @@ router.post(
   asyncRoute('[payment] list orders error', async (req) => {
     const input = parseListOrdersBody(req.body)
     const { keyId } = await resolveKeyId(input.token)
-    return paymentOrderService.listOrdersByApiKey(keyId, {
+    const result = await paymentOrderService.listOrdersByApiKey(keyId, {
       offset: input.offset || 0,
       limit: input.limit || 20,
     })
+    return {
+      ...result,
+      orders: Array.isArray(result?.orders) ? result.orders.map(sanitizePublicOrder) : [],
+    }
   }),
 )
 
@@ -121,7 +160,7 @@ router.post(
   asyncRoute('[payment] get order error', async (req) => {
     const { token } = parseOrderActionBody(req.body)
     const { order } = await guardOrder(req.params.id, token)
-    return order
+    return sanitizePublicOrder(order)
   }),
 )
 
@@ -130,7 +169,7 @@ router.post(
   asyncRoute('[payment] verify order error', async (req) => {
     const { token } = parseOrderActionBody(req.body)
     await guardOrder(req.params.id, token)
-    return paymentOrderService.verifyOrder(req.params.id)
+    return sanitizePublicOrder(await paymentOrderService.verifyOrder(req.params.id))
   }),
 )
 
